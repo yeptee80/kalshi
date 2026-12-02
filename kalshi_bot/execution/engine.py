@@ -16,6 +16,7 @@ import json
 import logging
 import signal as _signal
 import sqlite3
+import httpx
 from collections import Counter
 
 from kalshi_bot.api.client import PROD_BASE, KalshiClient
@@ -195,6 +196,16 @@ class ExecutionEngine:
         state.set_status(
             self.conn, "market_counts", json.dumps(dict(market_counts), sort_keys=True)
         )
+        crypto_markets = [m for m in markets if any(
+            word in " ".join(str(m.get(k) or "") for k in ("ticker", "title", "subtitle", "yes_sub_title")).lower()
+            for word in ("btc", "bitcoin", "eth", "ethereum")
+        )]
+        crypto_15m = [m for m in crypto_markets if m.get("_paper_market_type") == "15_minute"]
+        log.info(
+            "paper scan discovery: total=%d types=%s crypto_total=%d crypto_15m=%d btc_eth_tickers=%s",
+            len(markets), dict(market_counts), len(crypto_markets), len(crypto_15m),
+            [m.get("ticker") for m in crypto_markets[:20]],
+        )
 
         # Read-only public exchange/cross-market data; no credentials or orders.
         try:
@@ -220,8 +231,18 @@ class ExecutionEngine:
                     self.conn, self.settings.odds_api_key, markets,
                     daily_credit_limit=self.settings.sports_odds_daily_credits,
                 )
-                if odds_status.get("updated"):
-                    log.info("sports references: %s", odds_status)
+                log.info(
+                    "sportsbook refresh: status=%s reason=%s sports_market_candidates=%d sports_requested=%d api_calls=%d "
+                    "matched_markets=%d credits_used_today=%s daily_credit_limit=%d",
+                    "updated" if odds_status.get("updated") else "skipped",
+                    odds_status.get("reason", "completed"),
+                    odds_status.get("sports_market_candidates", 0),
+                    len(odds_status.get("sports", [])),
+                    len(odds_status.get("requests", [])),
+                    odds_status.get("matched_markets", 0),
+                    odds_status.get("credits_used", "unknown"),
+                    self.settings.sports_odds_daily_credits,
+                )
                 self.conn.execute(
                     "INSERT INTO bot_external_source_health(source,checked_at,status,detail) VALUES(?,?,?,?) "
                     "ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,status=excluded.status,detail=excluded.detail",
@@ -229,8 +250,18 @@ class ExecutionEngine:
                      str(odds_status.get("reason") or f"matched {odds_status.get('matched_markets', 0)} markets")[:180]),
                 )
                 self.conn.commit()
-            except Exception:
-                log.exception("sportsbook reference refresh failed; continuing paper scan")
+            except httpx.HTTPStatusError as exc:
+                # Never log request URLs: The Odds API key is passed as a query parameter.
+                log.error("sportsbook reference request failed: HTTP %s; key value redacted", exc.response.status_code)
+                state.set_status(self.conn, "sports_odds_last_refresh", now.isoformat())
+                self.conn.execute(
+                    "INSERT INTO bot_external_source_health(source,checked_at,status,detail) VALUES(?,?,?,?) "
+                    "ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,status=excluded.status,detail=excluded.detail",
+                    ("the_odds_api", now.isoformat(), "error", f"HTTP {exc.response.status_code}; key value redacted"),
+                )
+                self.conn.commit()
+            except Exception as exc:
+                log.error("sportsbook reference refresh failed (%s); continuing paper scan; details redacted", type(exc).__name__)
                 state.set_status(self.conn, "sports_odds_last_refresh", now.isoformat())
                 self.conn.execute(
                     "INSERT INTO bot_external_source_health(source,checked_at,status,detail) VALUES(?,?,?,?) "
@@ -238,6 +269,8 @@ class ExecutionEngine:
                     ("the_odds_api", now.isoformat(), "error", "Provider request failed; see engine log"),
                 )
                 self.conn.commit()
+        else:
+            log.info("sportsbook refresh skipped: ODDS_API_KEY is not configured in the running service environment")
 
         # Build market states from public orderbooks.
         books: dict[str, Book] = {}
