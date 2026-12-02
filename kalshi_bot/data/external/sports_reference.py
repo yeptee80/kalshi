@@ -22,6 +22,21 @@ from kalshi_bot.data.collector import sports_market_kind
 ODDS_API_BASE = "https://api.the-odds-api.com/v4"
 STANDARD_MARKETS = ("h2h", "spreads", "totals")
 ALTERNATE_MARKETS = ("alternate_spreads", "alternate_totals")
+PLAYER_PROP_MARKETS = {
+    "points/rebounds/assists": "player_points_rebounds_assists",
+    "points + rebounds + assists": "player_points_rebounds_assists",
+    "points + rebounds": "player_points_rebounds",
+    "points + assists": "player_points_assists",
+    "rebounds + assists": "player_rebounds_assists",
+    "passing yards": "player_pass_yds", "pass yards": "player_pass_yds",
+    "passing touchdowns": "player_pass_tds", "pass touchdowns": "player_pass_tds",
+    "rushing yards": "player_rush_yds", "receiving yards": "player_reception_yds",
+    "receptions": "player_receptions", "strikeouts": "pitcher_strikeouts",
+    "shots on goal": "player_shots_on_goal", "three pointers": "player_threes",
+    "3 pointers": "player_threes", "threes": "player_threes",
+    "rebounds": "player_rebounds", "assists": "player_assists",
+    "points": "player_points", "goals": "player_goals", "shots": "player_shots",
+}
 SPORT_SERIES = {
     "KXNFL": "americanfootball_nfl",
     "KXNCAAF": "americanfootball_ncaaf",
@@ -48,18 +63,19 @@ def decimal_probability(decimal_odds: float) -> float | None:
     return 1.0 / decimal_odds
 
 
-def _market_group_key(market_key: str, outcome: dict[str, Any]) -> tuple[str, float | None]:
+def _market_group_key(market_key: str, outcome: dict[str, Any]) -> tuple[str, float | None, str]:
     point = outcome.get("point")
     try:
         point = float(point) if point is not None else None
     except (TypeError, ValueError):
         point = None
     if market_key == "h2h":
-        return market_key, None
+        return market_key, None, ""
+    player = normalize_name(str(outcome.get("description") or "")) if market_key.startswith(("player_", "pitcher_", "batter_")) else ""
     if point is None:
-        return market_key, None
+        return market_key, None, player
     line = abs(point) if market_key in ("spreads", "alternate_spreads") else point
-    return market_key, round(line, 4)
+    return market_key, round(line, 4), player
 
 
 def flatten_event_odds(event: dict[str, Any]) -> list[dict[str, Any]]:
@@ -71,9 +87,9 @@ def flatten_event_odds(event: dict[str, Any]) -> list[dict[str, Any]]:
     for book in event.get("bookmakers") or []:
         for market in book.get("markets") or []:
             key = str(market.get("key") or "")
-            if key not in STANDARD_MARKETS + ALTERNATE_MARKETS:
+            if key not in STANDARD_MARKETS + ALTERNATE_MARKETS and not key.startswith(("player_", "pitcher_", "batter_")):
                 continue
-            groups: dict[tuple[str, float | None], list[dict[str, Any]]] = defaultdict(list)
+            groups: dict[tuple[str, float | None, str], list[dict[str, Any]]] = defaultdict(list)
             for outcome in market.get("outcomes") or []:
                 try:
                     odds = float(outcome.get("price"))
@@ -84,7 +100,7 @@ def flatten_event_odds(event: dict[str, Any]) -> list[dict[str, Any]]:
                     continue
                 group_key = _market_group_key(key, outcome)
                 groups[group_key].append({**outcome, "decimal_odds": odds, "implied": implied})
-            for (market_key, line), outcomes in groups.items():
+            for (market_key, line, _), outcomes in groups.items():
                 if len(outcomes) < 2:
                     continue
                 # Only complete paired groups are valid references. H2H can be 2 or 3 way.
@@ -108,6 +124,7 @@ def flatten_event_odds(event: dict[str, Any]) -> list[dict[str, Any]]:
                         "line": line,
                         "point": float(raw_point) if raw_point is not None else None,
                         "outcome": str(outcome["name"]),
+                        "player_name": str(outcome.get("description") or "") or None,
                         "decimal_odds": outcome["decimal_odds"],
                         "implied_probability": outcome["implied"],
                         "devig_probability": outcome["implied"] / total,
@@ -213,12 +230,24 @@ def _selected_outcome_name(market: dict[str, Any], event: dict[str, Any], kind: 
     matches = [team for team in candidates if team and _team_is_named(team, title)]
     if len(matches) == 1:
         return str(matches[0])
-    if kind in ("total", "alternative_total"):
+    if kind in ("total", "alternative_total", "player_prop"):
         if "over" in normalized:
             return "Over"
         if "under" in normalized:
             return "Under"
     return None
+
+
+def _player_prop_key(market: dict[str, Any]) -> str | None:
+    raw = " ".join(str(market.get(k) or "") for k in
+                    ("ticker", "title", "subtitle", "yes_sub_title", "event_title"))
+    text = normalize_name(raw)
+    alternative = any(word in text.split() for word in ("alt", "alternate", "alternative")) or bool(re.search(r"\d\s*\+", raw))
+    base = next((value for needle, value in sorted(PLAYER_PROP_MARKETS.items(), key=lambda p: -len(p[0]))
+                 if normalize_name(needle) in text), None)
+    if not base:
+        return None
+    return base + "_alternate" if alternative else base
 
 
 def match_market_reference(
@@ -234,10 +263,10 @@ def match_market_reference(
         "moneyline": ("h2h",), "spread": ("spreads",),
         "alternative_spread": ("alternate_spreads",),
         "total": ("totals",), "alternative_total": ("alternate_totals",),
+        "player_prop": ((_player_prop_key(market),) if _player_prop_key(market) else None),
     }.get(str(kind))
     if not keys:
         return None
-    event_text = " ".join(str(event.get(k) or "") for k in ("home_team", "away_team", "title", "name"))
     market_text = " ".join(str(market.get(k) or "") for k in ("yes_sub_title", "title", "subtitle", "event_title"))
     if not event.get("home_team") or not event.get("away_team"):
         return None
@@ -251,10 +280,18 @@ def match_market_reference(
     if selected is None:
         return None
     line = None
-    if kind in ("spread", "alternative_spread", "total", "alternative_total"):
+    if kind in ("spread", "alternative_spread", "total", "alternative_total", "player_prop"):
         line = _line_from_market(market, market_text)
         if line is None:
             return None
+    player_name = None
+    if kind == "player_prop":
+        player_names = {str(row.get("player_name") or "") for row in rows
+                        if row.get("event_id") == event.get("id") and row.get("market_key") in keys}
+        player_names = {name for name in player_names if name and _team_is_named(name, market_text)}
+        if len(player_names) != 1:
+            return None
+        player_name = next(iter(player_names))
     matched: dict[str, dict[str, Any]] = {}
     for row in rows:
         if row.get("event_id") != event.get("id") or row.get("market_key") not in keys:
@@ -263,6 +300,8 @@ def match_market_reference(
             if not (kind == "moneyline" and row.get("line") is None):
                 continue
         if normalize_name(str(row.get("outcome"))) != normalize_name(selected):
+            continue
+        if kind == "player_prop" and normalize_name(str(row.get("player_name") or "")) != normalize_name(player_name or ""):
             continue
         bookmaker = str(row.get("bookmaker") or "")
         if bookmaker:
@@ -278,6 +317,7 @@ def match_market_reference(
         "market_key": keys[0],
         "line": line,
         "selection": selected,
+        "player_name": player_name,
         "probability": median(float(x["devig_probability"]) for x in matched.values()),
         "decimal_odds": median(float(x["decimal_odds"]) for x in matched.values()),
         "bookmaker_count": len(matched),
@@ -323,13 +363,15 @@ async def update_market_references(
             if (now - last).total_seconds() < 900:
                 if own_client:
                     await client.aclose()
-                return {"updated": False, "reason": "refresh interval", "credits_used": credits_used}
+                return {"updated": False, "reason": "refresh interval", "credits_used": credits_used,
+                        "sports": [], "requests": []}
         except ValueError:
             pass
     if credits_used >= daily_credit_limit:
         if own_client:
             await client.aclose()
-        return {"updated": False, "reason": "daily credit budget reached", "credits_used": credits_used}
+        return {"updated": False, "reason": "daily credit budget reached", "credits_used": credits_used,
+                "sports": [], "requests": []}
 
     active_sports: dict[str, int] = defaultdict(int)
     for market in markets:
@@ -342,7 +384,8 @@ async def update_market_references(
         conn.commit()
         if own_client:
             await client.aclose()
-        return {"updated": False, "reason": "no supported sports markets", "credits_used": credits_used}
+        return {"updated": False, "reason": "no supported sports markets", "credits_used": credits_used,
+                "sports": [], "requests": [], "sports_market_candidates": 0}
 
     # Rotate the starting league daily so the free tier does not starve the
     # same lower-volume sports forever.
@@ -375,40 +418,52 @@ async def update_market_references(
                 odds_rows.extend(flatten_event_odds(event))
             requests_made.append({"sport": sport, "credits": spent, "events": len(events)})
 
-        # Pull alternate lines only for events that correspond exactly to a
-        # currently-scanned alternative spread/total. This avoids broad,
-        # repeated per-event quota consumption.
+        # Pull alternate and player-prop lines only for exact currently-scanned
+        # sports contracts. Non-featured markets cost quota per returned key.
         remaining_alt_budget = daily_credit_limit - credits_used - new_spend
-        alt_needed: dict[str, str] = {}
+        extra_needed: dict[str, dict[str, Any]] = {}
         for market in markets:
-            if market.get("_paper_market_type") not in ("alternative_spread", "alternative_total"):
+            kind = market.get("_paper_market_type") or sports_market_kind(market)
+            if kind not in ("alternative_spread", "alternative_total", "player_prop"):
                 continue
             sport = sport_key_for_market(market)
+            keys = {
+                "alternative_spread": ["alternate_spreads"],
+                "alternative_total": ["alternate_totals"],
+                "player_prop": [_player_prop_key(market)] if _player_prop_key(market) else [],
+            }.get(kind, [])
+            if not keys or not sport:
+                continue
             for event_id, event in event_rows.items():
                 if event.get("sport_key") != sport:
                     continue
                 text = _market_text(market)
                 if (_team_is_named(str(event.get("home_team") or ""), text)
                     and _team_is_named(str(event.get("away_team") or ""), text)):
-                    alt_needed[event_id] = sport
-        for event_id, sport in list(alt_needed.items())[: max(0, remaining_alt_budget // 2)]:
+                    item = extra_needed.setdefault(event_id, {"sport": sport, "markets": set()})
+                    item["markets"].update(keys)
+        for event_id, item in extra_needed.items():
+            sport, extra_keys = item["sport"], sorted(item["markets"])
+            if len(extra_keys) > remaining_alt_budget:
+                continue
             response = await client.get(
                 f"{ODDS_API_BASE}/sports/{sport}/events/{event_id}/odds",
                 params={"apiKey": api_key, "regions": "us",
-                        "markets": ",".join(ALTERNATE_MARKETS),
+                        "markets": ",".join(extra_keys),
                         "oddsFormat": "decimal", "dateFormat": "iso"},
             )
             response.raise_for_status()
             try:
                 spent = int(response.headers.get("x-requests-last", len(ALTERNATE_MARKETS)))
             except (TypeError, ValueError):
-                spent = len(ALTERNATE_MARKETS)
+                spent = len(extra_keys)
             new_spend += max(0, spent)
+            remaining_alt_budget -= max(0, spent)
             event = response.json()
             event_rows[event_id] = event
             odds_rows.extend(flatten_event_odds(event))
             requests_made.append({"sport": sport, "event_id": event_id,
-                                  "credits": spent, "alternate_lines": True})
+                                  "credits": spent, "extra_markets": extra_keys})
 
         observed_at = now.isoformat()
         references = []
@@ -456,9 +511,9 @@ async def update_market_references(
         conn.commit()
         return {"updated": True, "credits_used": credits_used,
                 "daily_credit_limit": daily_credit_limit, "requests": requests_made,
+                "sports": sports, "sports_market_candidates": sum(active_sports.values()),
                 "matched_markets": len(references), "markets": references}
     finally:
         if own_client:
             await client.aclose()
-
 
