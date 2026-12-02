@@ -23,6 +23,7 @@ from kalshi_bot.backtest.runner import load_context
 from kalshi_bot.config import Settings, get_settings
 from kalshi_bot.data.collector import collect_markets, discover_fifteen_minute_markets
 from kalshi_bot.data.external.sports_reference import update_market_references
+from kalshi_bot.data.external.market_sources import refresh_public_market_sources
 from kalshi_bot.data.store import dollars
 from kalshi_bot.execution import state
 from kalshi_bot.execution.paper import PaperExecutor
@@ -195,6 +196,14 @@ class ExecutionEngine:
             self.conn, "market_counts", json.dumps(dict(market_counts), sort_keys=True)
         )
 
+        # Read-only public exchange/cross-market data; no credentials or orders.
+        try:
+            external_status = await refresh_public_market_sources(self.conn)
+            if external_status.get("updated"):
+                log.info("external public data refresh: %s", external_status.get("sources"))
+        except Exception:
+            log.exception("external public data refresh failed; continuing paper scan")
+
         await self._refresh_listed_combo_markets()
         try:
             combo_settlements = await settle_simulated_combos(self.conn, self.client)
@@ -213,8 +222,22 @@ class ExecutionEngine:
                 )
                 if odds_status.get("updated"):
                     log.info("sports references: %s", odds_status)
+                self.conn.execute(
+                    "INSERT INTO bot_external_source_health(source,checked_at,status,detail) VALUES(?,?,?,?) "
+                    "ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,status=excluded.status,detail=excluded.detail",
+                    ("the_odds_api", now.isoformat(), "ok" if odds_status.get("updated") else "skipped",
+                     str(odds_status.get("reason") or f"matched {odds_status.get('matched_markets', 0)} markets")[:180]),
+                )
+                self.conn.commit()
             except Exception:
                 log.exception("sportsbook reference refresh failed; continuing paper scan")
+                state.set_status(self.conn, "sports_odds_last_refresh", now.isoformat())
+                self.conn.execute(
+                    "INSERT INTO bot_external_source_health(source,checked_at,status,detail) VALUES(?,?,?,?) "
+                    "ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,status=excluded.status,detail=excluded.detail",
+                    ("the_odds_api", now.isoformat(), "error", "Provider request failed; see engine log"),
+                )
+                self.conn.commit()
 
         # Build market states from public orderbooks.
         books: dict[str, Book] = {}
@@ -591,4 +614,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
