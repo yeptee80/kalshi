@@ -240,6 +240,12 @@ class ExecutionEngine:
                     fill.contracts,
                 )
 
+        # Evaluate existing positions before opening new ones.
+        closed = self.executor.take_quick_profits(books)
+        for item in closed:
+            log.info("paper profit exit: %s estimated net=%.2f", item["ticker"], item["estimated_net_profit"])
+        closed_tickers = {item["ticker"] for item in closed}
+
         # Update equity and daily P/L.
         equity = self.executor.snapshot_equity(marks)
 
@@ -278,6 +284,8 @@ class ExecutionEngine:
         n_acted = 0
 
         for market_state in states:
+            if market_state.ticker in closed_tickers:
+                continue
             book = books[market_state.ticker]
 
             for strategy in self.strategies:
