@@ -84,7 +84,7 @@ class RiskManager:
             self.halt("invalid daily P/L")
             return True
         return daily_pnl <= -(
-            self._day_start() * DAILY_LOSS_FRACTION
+            self._equity() * DAILY_LOSS_FRACTION
         )
 
     def size(self, sig: Signal, price: float) -> float:
@@ -151,7 +151,7 @@ class RiskManager:
         if self.daily_loss_breached():
             self.halt(
                 "daily loss limit "
-                "(10% of start-of-day equity) breached"
+                "(10% of current equity) breached"
             )
             return RiskDecision(
                 False, 0.0, "daily loss halt"
