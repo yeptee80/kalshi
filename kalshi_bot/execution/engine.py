@@ -19,7 +19,7 @@ import sqlite3
 from kalshi_bot.api.client import PROD_BASE, KalshiClient
 from kalshi_bot.backtest.runner import load_context
 from kalshi_bot.config import Settings, get_settings
-from kalshi_bot.data.collector import collect_markets
+from kalshi_bot.data.collector import collect_markets, discover_fifteen_minute_markets
 from kalshi_bot.execution import state
 from kalshi_bot.execution.paper import PaperExecutor
 from kalshi_bot.execution.risk import RiskManager
@@ -35,7 +35,7 @@ from kalshi_bot.strategies.base import MarketState, Strategy
 
 log = logging.getLogger("kalshi_bot.engine")
 
-DEFAULT_SERIES = ["KXHIGHNY"]
+DEFAULT_SERIES = ["KXBTC15M", "KXETH15M", "AUTO", "KXNBAGAME", "KXNFLGAME", "KXMLBGAME", "KXNHLGAME", "KXNBASPREAD", "KXNFLSPREAD", "KXHIGHNY"]
 
 
 class ExecutionEngine:
@@ -168,14 +168,15 @@ class ExecutionEngine:
         markets: list[dict] = []
 
         for series_ticker in self.series:
-            markets.extend(
-                await collect_markets(
-                    self.client,
-                    self.conn,
-                    series_ticker,
-                    status="open",
-                )
-            )
+            try:
+                if series_ticker == "AUTO":
+                    markets.extend(await discover_fifteen_minute_markets(self.client, self.conn))
+                else:
+                    markets.extend(await collect_markets(self.client, self.conn, series_ticker, status="open"))
+            except Exception:
+                log.exception("market scan failed for %s", series_ticker)
+
+        markets = list({m["ticker"]: m for m in markets}.values())
 
         # Build market states from public orderbooks.
         books: dict[str, Book] = {}
