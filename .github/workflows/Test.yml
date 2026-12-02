@@ -1,5 +1,6 @@
 
 name: Kalshi Bot Tests
+run-name: Paper bot verification
 
 on:
   push:
