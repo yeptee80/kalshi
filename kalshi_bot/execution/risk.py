@@ -48,6 +48,17 @@ class RiskManager:
     def halt(self, reason: str) -> None:
         state.set_status(self.conn, "kill_switch", "on")
         state.set_status(self.conn, "halt_reason", reason)
+        if reason.startswith("daily loss"):
+            state.set_status(self.conn, "daily_loss_halt_day", today_utc())
+
+    def _reset_expired_daily_halt(self) -> None:
+        if not self.kill_switch_on():
+            return
+        reason = state.get_status(self.conn, "halt_reason", "") or ""
+        day = state.get_status(self.conn, "daily_loss_halt_day", "") or ""
+        if reason.startswith("daily loss") and day and day < today_utc():
+            state.set_status(self.conn, "kill_switch", "off")
+            state.set_status(self.conn, "halt_reason", "")
 
     def _equity(self) -> float:
         snapshot = state.latest_equity(self.conn, self.mode)
@@ -117,8 +128,9 @@ class RiskManager:
             ),
         )
 
+        learning = state.strategy_learning(self.conn, sig.strategy)
         budget = min(
-            KELLY_FRACTION * kelly * available,
+            KELLY_FRACTION * kelly * available * learning["risk_multiplier"],
             trade_cap,
             market_remaining,
             total_remaining,
@@ -139,6 +151,7 @@ class RiskManager:
                 False, 0.0, "paper trading only"
             )
 
+        self._reset_expired_daily_halt()
         if self.kill_switch_on():
             return RiskDecision(
                 False, 0.0,

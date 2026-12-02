@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import pytest
 
-from kalshi_bot.api.client import DEMO_BASE, PROD_BASE
+from kalshi_bot.api.client import DEMO_BASE, PROD_BASE, KalshiClient
 from kalshi_bot.backtest.fees import maker_fee, taker_fee
 from kalshi_bot.config import Settings
+from kalshi_bot.data.collector import sports_market_kind
 from kalshi_bot.execution import state
 from kalshi_bot.execution.live import LiveExecutor
 from kalshi_bot.execution.paper import PaperExecutor
@@ -211,6 +212,62 @@ def test_sizing_no_side_uses_no_price(conn):
     assert n == 25
 
 
+def test_recent_losses_reduce_strategy_size_without_exceeding_caps(conn):
+    rm = RiskManager(make_settings(), conn, "paper", bankroll=1000.0)
+    signal = sig_yes(contracts=100, fair=0.945)
+    full_size = rm.size(signal, price=0.94)
+    for pnl in (-1, -2, -1, -3, -1):
+        state.record_trade_outcome(conn, "test", "MKT-A", "closed", pnl)
+    assert state.strategy_learning(conn, "test")["risk_multiplier"] == 0.5
+    assert rm.size(signal, price=0.94) == full_size // 2
+
+
+def test_paper_cash_recovers_after_executor_restart(conn):
+    ex = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
+    fill = ex._fill("MKT-A", "yes", 10, 0.50, "test", taker=True)
+    assert fill is not None
+    recovered = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
+    assert recovered.cash == pytest.approx(ex.cash)
+    assert state.get_positions(conn, "paper")["MKT-A"]["contracts"] == 10
+
+
+async def test_resting_orders_and_reserved_exposure_recover(conn):
+    ex = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
+    book = Book(bids=[(0.88, 10.0)], asks=[(0.93, 10.0)])
+    res = await ex.execute(sig_yes(contracts=10, limit=0.90), 10, book)
+    assert res is not None and res.resting
+    recovered = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
+    assert len(recovered.resting) == 1
+    assert state.total_exposure(conn, "paper") == pytest.approx(9.0)
+
+
+def test_live_quote_candles_persist_and_aggregate(conn):
+    market = {"ticker": "MKT-A", "event_ticker": "EVENT-A", "series_ticker": "SER-A"}
+    state.record_live_candle(conn, market, 120, 0.40, 0.44)
+    state.record_live_candle(conn, market, 150, 0.42, 0.46)
+    rows = state.recent_live_candles(conn, 120)["MKT-A"]
+    assert len(rows) == 1
+    assert rows[0]["open"] == pytest.approx(0.42)
+    assert rows[0]["close"] == pytest.approx(0.44)
+    assert rows[0]["high"] == pytest.approx(0.44)
+    assert rows[0]["low"] == pytest.approx(0.42)
+    assert rows[0]["event_ticker"] == "EVENT-A"
+
+
+@pytest.mark.parametrize(
+    ("series", "title", "expected"),
+    [
+        ("KXNFLGAME", "Kansas City spread", "spread"),
+        ("KXNBAGAME", "Alternative spread: Boston -3.5", "alternative_spread"),
+        ("KXMLBGAME", "Total runs over/under 8.5", "total"),
+        ("KXNBAGAME", "Game winner moneyline", "moneyline"),
+    ],
+)
+def test_sports_contract_types_are_classified(series, title, expected):
+    market = {"ticker": f"{series}-EVENT-1", "series_ticker": series, "title": title}
+    assert sports_market_kind(market, {"ticker": series}) == expected
+
+
 # -- paper executor ----------------------------------------------------------
 
 
@@ -290,94 +347,27 @@ def test_paper_equity_snapshot(conn):
     assert row["equity"] == pytest.approx(equity)
 
 
-# -- live executor: existing safety tests -----------------------------------
+# -- hard paper-only execution gate ----------------------------------------
 
 
-def test_live_executor_refuses_prod_without_ack(conn):
-    client = FakeClient(base_url=PROD_BASE)
-    with pytest.raises(RuntimeError, match="REFUSED"):
-        LiveExecutor(client, conn, make_settings(), mode="live")
+@pytest.mark.parametrize("mode", ["demo", "live"])
+def test_exchange_executor_is_disabled(conn, mode):
+    with pytest.raises(RuntimeError, match="paper-only"):
+        LiveExecutor(FakeClient(), conn, make_settings(), mode=mode)
 
 
-def test_live_executor_refuses_prod_even_in_demo_mode(conn):
-    client = FakeClient(base_url=PROD_BASE)
-    with pytest.raises(RuntimeError, match="REFUSED"):
-        LiveExecutor(client, conn, make_settings(), mode="demo")
+async def test_api_client_refuses_order_submission():
+    client = KalshiClient()
+    try:
+        with pytest.raises(RuntimeError, match="disabled"):
+            await client.create_order("MKT-A", "bid", 1, 0.50)
+    finally:
+        await client.aclose()
 
 
-def test_live_executor_allows_demo_base(conn):
-    ex = LiveExecutor(FakeClient(base_url=DEMO_BASE), conn, make_settings(), mode="demo")
-    assert ex.mode == "demo"
-
-
-def test_live_executor_refuses_prod_even_with_full_ack(conn):
-    settings = make_settings(trading_mode="live", live_trading_ack="yes")
-    assert not settings.live_trading_allowed
-    with pytest.raises(RuntimeError, match="REFUSED"):
-        LiveExecutor(FakeClient(base_url=PROD_BASE), conn, settings, mode="live")
-
-
-def test_live_executor_refuses_demo_base_in_live_mode(conn):
-    settings = make_settings(trading_mode="live", live_trading_ack="yes")
-    with pytest.raises(RuntimeError, match="REFUSED"):
-        LiveExecutor(FakeClient(base_url=DEMO_BASE), conn, settings, mode="live")
-
-
-# -- live executor: signal mapping ------------------------------------------
-
-
-async def test_v2_mapping_yes_limit(conn):
-    client = FakeClient(base_url=DEMO_BASE)
-    ex = LiveExecutor(client, conn, make_settings(), mode="demo")
-    book = Book(bids=[(0.90, 10.0)], asks=[(0.94, 10.0)])
-    order = await ex.execute(sig_yes(contracts=10, limit=0.92), 10, book)
-    assert order["order_id"] == "ord-1"
-    o = client.orders[0]
-    assert o["side"] == "bid"
-    assert o["price"] == 0.92
-    assert o["count"] == 10
-
-
-async def test_v2_mapping_yes_market_crosses_ask(conn):
-    client = FakeClient(base_url=DEMO_BASE)
-    ex = LiveExecutor(client, conn, make_settings(), mode="demo")
-    book = Book(bids=[(0.90, 10.0)], asks=[(0.94, 10.0)])
-    await ex.execute(sig_yes(contracts=10), 10, book)
-    assert client.orders[0]["side"] == "bid"
-    assert client.orders[0]["price"] == 0.94
-
-
-async def test_v2_mapping_no_side(conn):
-    client = FakeClient(base_url=DEMO_BASE)
-    ex = LiveExecutor(client, conn, make_settings(), mode="demo")
-    book = Book(bids=[(0.06, 40.0)], asks=[(0.08, 10.0)])
-    await ex.execute(sig_no(contracts=20), 20, book)
-    o = client.orders[0]
-    assert o["side"] == "ask"
-    assert o["price"] == 0.06
-    row = conn.execute("SELECT * FROM bot_fills").fetchone()
-    assert row["side"] == "no"
-    assert row["price"] == pytest.approx(0.94)
-    pos = state.get_positions(conn, "demo")["MKT-A"]
-    assert pos["contracts"] == -20
-
-
-async def test_v2_mapping_no_side_with_limit(conn):
-    client = FakeClient(base_url=DEMO_BASE)
-    ex = LiveExecutor(client, conn, make_settings(), mode="demo")
-    book = Book(bids=[(0.06, 40.0)], asks=[(0.08, 10.0)])
-    await ex.execute(sig_no(contracts=20, limit=0.05), 20, book)
-    o = client.orders[0]
-    assert o["side"] == "ask"
-    assert o["price"] == 0.05
-
-
-async def test_live_executor_rejects_sub_one_contract(conn):
-    client = FakeClient(base_url=DEMO_BASE)
-    ex = LiveExecutor(client, conn, make_settings(), mode="demo")
-    book = Book(bids=[(0.90, 10.0)], asks=[(0.94, 10.0)])
-    assert await ex.execute(sig_yes(), 0, book) is None
-    assert client.orders == []
+def test_api_client_refuses_credentials():
+    with pytest.raises(RuntimeError, match="credentials"):
+        KalshiClient(api_key_id="key", private_key_path="/tmp/key.pem")
 
 
 # -- state schema contract ---------------------------------------------------

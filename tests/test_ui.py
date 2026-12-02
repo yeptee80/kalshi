@@ -90,8 +90,12 @@ def test_status_empty_db(client: TestClient) -> None:
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == {}
-    assert body["trading_mode"] in ("paper", "demo", "live")
-    assert "max_daily_loss" in body["risk_limits"]
+    assert body["trading_mode"] == "paper"
+    assert body["risk_limits"]["starting_balance"] == 1000.0
+    assert body["risk_limits"]["protected_reserve_rate"] == 0.20
+    assert body["risk_limits"]["per_trade_rate"] == 0.03
+    assert body["risk_limits"]["total_open_rate"] == 0.10
+    assert body["risk_limits"]["daily_loss_rate"] == 0.10
     assert "server_time" in body
 
 

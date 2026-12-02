@@ -61,9 +61,14 @@ class Signal:
 class Context:
     """External data access for strategies (forecasts, nowcasts, positions)."""
 
-    def __init__(self, signals: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        signals: dict[str, Any] | None = None,
+        market_candles: dict[str, list[dict]] | None = None,
+    ):
         self.external = signals or {}
         self.positions: dict[str, float] = {}  # ticker -> signed yes-contracts
+        self.market_candles = market_candles or {}
 
     def get_external(self, source: str, key: str, target_date: str) -> Any:
         return self.external.get((source, key, target_date))

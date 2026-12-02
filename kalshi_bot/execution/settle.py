@@ -70,6 +70,8 @@ async def settle_open_positions(
     deletes the position (one committed transaction per position), then returns
     the records booked. Non-decisive or fetch-failed positions are left open.
     """
+    if mode != "paper":
+        raise RuntimeError("REFUSED: settlement is paper-only")
     records: list[SettlementRecord] = []
     for ticker, pos in state.get_positions(conn, mode).items():
         qty, avg, strategy = pos["contracts"], pos["avg_price"], pos["strategy"]
@@ -84,8 +86,27 @@ async def settle_open_positions(
                      ticker, market.get("status"), result)
             continue
         cost_basis, payout, pnl = _payout(qty, avg, result)
+        prior = conn.execute(
+            "SELECT MAX(ts) AS ts FROM bot_settlements WHERE mode='paper' AND ticker=?",
+            (ticker,),
+        ).fetchone()["ts"]
+        if prior:
+            fee_row = conn.execute(
+                "SELECT COALESCE(SUM(fee),0) AS fees FROM bot_fills "
+                "WHERE mode='paper' AND ticker=? AND ts>?", (ticker, prior),
+            ).fetchone()
+        else:
+            fee_row = conn.execute(
+                "SELECT COALESCE(SUM(fee),0) AS fees FROM bot_fills "
+                "WHERE mode='paper' AND ticker=?", (ticker,),
+            ).fetchone()
+        fees = float(fee_row["fees"] or 0)
         state.record_settlement(conn, mode, strategy, ticker, qty, result,
                                 payout, cost_basis, pnl)
+        state.record_cash_flow(conn, ticker, "settlement", payout)
+        state.record_trade_outcome(
+            conn, strategy, ticker, result, pnl - fees, fees=fees,
+        )
         conn.execute("DELETE FROM bot_positions WHERE ticker=? AND mode=?",
                      (ticker, mode))
         conn.commit()
@@ -145,7 +166,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s %(message)s")
     ap = argparse.ArgumentParser(description="Settle resolved positions")
-    ap.add_argument("--mode", default="paper", choices=["paper", "demo", "live"])
+    ap.add_argument("--mode", default="paper", choices=["paper"])
     args = ap.parse_args()
     asyncio.run(_run(args.mode))
 

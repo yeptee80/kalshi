@@ -80,6 +80,37 @@ CRYPTO_WORDS = (
     "crypto",
 )
 
+SPORTS_SERIES_PREFIXES = (
+    "KXNBA", "KXNFL", "KXMLB", "KXNHL", "KXWNBA", "KXNCAAB",
+    "KXNCAAF", "KXATP", "KXWTA", "KXUFC", "KXMMA", "KXEPL",
+    "KXMLS", "KXSOCCER", "KXCRICKET", "KXTENNIS",
+)
+
+
+def sports_market_kind(market: dict, series: dict | None = None) -> str | None:
+    """Classify supported sports contracts without assuming a fair value."""
+    text = _market_text(market)
+    series_ticker = str((series or {}).get("ticker") or market.get("series_ticker") or "").upper()
+    series_title = _series_text(series or {})
+    combined = f"{text} {series_ticker.lower()} {series_title}"
+    looks_sports = (
+        str((series or {}).get("category") or market.get("category") or "").lower() == "sports"
+        or series_ticker.startswith(SPORTS_SERIES_PREFIXES)
+    )
+    if not looks_sports:
+        return None
+    if any(word in combined for word in ("alternate spread", "alt spread", "altspread", "alternative spread")):
+        return "alternative_spread"
+    if any(word in combined for word in ("spread", "run line", "puck line", "point line")):
+        return "spread"
+    if any(word in combined for word in ("total", "over/under", "over under", "over ", "under ")):
+        return "total"
+    if any(word in combined for word in ("moneyline", "money line", "game winner", "match winner", "to win")):
+        return "moneyline"
+    if series_ticker.endswith(("GAME", "FIGHT", "MATCH")):
+        return "moneyline"
+    return None
+
 FIFTEEN_MINUTE_WORDS = (
     "15 minute",
     "15-minute",
@@ -270,6 +301,7 @@ async def discover_fifteen_minute_markets(
     client: KalshiClient,
     conn: sqlite3.Connection | None = None,
     max_pages: int = 100,
+    include_supported_sports: bool = False,
 ) -> list[dict]:
     """Discover explicitly labeled 15-minute markets.
 
@@ -321,10 +353,16 @@ async def discover_fifteen_minute_markets(
                 series_ticker, {}
             )
 
-            if not is_fifteen_minute_market(
-                market, series
-            ):
+            is_short = is_fifteen_minute_market(market, series)
+            sports_kind = sports_market_kind(market, series) if include_supported_sports else None
+            if not is_short and sports_kind is None:
                 continue
+
+            market["_paper_category"] = series.get("category") or market.get("category")
+            if sports_kind:
+                market["_paper_market_type"] = sports_kind
+            elif is_short:
+                market["_paper_market_type"] = "15_minute"
 
             found[ticker] = market
 
@@ -358,10 +396,7 @@ async def discover_fifteen_minute_markets(
         f"Checked {total_checked} open markets "
         f"across {pages} pages."
     )
-    print(
-        f"Found {len(results)} explicitly "
-        f"labeled 15-minute markets."
-    )
+    print(f"Found {len(results)} paper scan markets (15-minute and supported sports).")
 
     if cursor:
         print(

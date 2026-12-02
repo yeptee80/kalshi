@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import itertools
 import sqlite3
+import uuid
 from dataclasses import dataclass
 
 from kalshi_bot.api.client import KalshiClient
@@ -65,14 +66,16 @@ class PaperExecutor:
         self.conn = conn
         self.mode = MODE
 
-        last = state.latest_equity(conn, MODE)
-        self.cash = (
-            float(last["cash"])
-            if last
-            else float(starting_cash)
-        )
+        self.cash = state.recover_paper_cash(conn, starting_cash)
 
-        self.resting: list[RestingOrder] = []
+        self.resting = [
+            RestingOrder(
+                order_id=row["order_id"], ticker=row["ticker"],
+                side=row["side"], contracts=float(row["contracts"]),
+                limit_price=float(row["limit_price"]), strategy=row["strategy"],
+            )
+            for row in state.load_resting_orders(conn)
+        ]
         self._oid = itertools.count(1)
 
         self.profit_target = max(
@@ -81,7 +84,7 @@ class PaperExecutor:
 
         # Tracks the highest estimated net profit
         # per contract for each open position.
-        self.profit_peaks: dict[str, float] = {}
+        self.profit_peaks: dict[str, float] = state.load_profit_peaks(conn)
 
     def _new_id(self) -> str:
         return f"paper-{next(self._oid)}"
@@ -132,6 +135,8 @@ class PaperExecutor:
             return None
 
         if sig.side not in ("yes", "no"):
+            return None
+        if any(o.ticker == sig.ticker and o.side == sig.side for o in self.resting):
             return None
 
         if book is None:
@@ -211,7 +216,7 @@ class PaperExecutor:
             return None
 
         order = RestingOrder(
-            order_id=f"paper-rest-{next(self._oid)}",
+            order_id=f"paper-rest-{uuid.uuid4()}",
             ticker=sig.ticker,
             side=sig.side,
             contracts=contracts,
@@ -220,6 +225,11 @@ class PaperExecutor:
         )
 
         self.resting.append(order)
+        state.save_resting_order(self.conn, {
+            "order_id": order.order_id, "ticker": order.ticker,
+            "side": order.side, "contracts": order.contracts,
+            "limit_price": order.limit_price, "strategy": order.strategy,
+        })
 
         return PaperFill(
             sig.ticker,
@@ -234,12 +244,16 @@ class PaperExecutor:
     def check_resting(
         self,
         books: dict[str, Book],
+        active_tickers: set[str] | None = None,
     ) -> list[PaperFill]:
 
         fills = []
         remaining = []
 
         for order in self.resting:
+            if active_tickers is not None and order.ticker not in active_tickers:
+                state.delete_resting_order(self.conn, order.order_id)
+                continue
             book = books.get(order.ticker)
 
             if book is None:
@@ -304,6 +318,13 @@ class PaperExecutor:
             if leftover >= 1:
                 order.contracts = leftover
                 remaining.append(order)
+                state.save_resting_order(self.conn, {
+                    "order_id": order.order_id, "ticker": order.ticker,
+                    "side": order.side, "contracts": order.contracts,
+                    "limit_price": order.limit_price, "strategy": order.strategy,
+                })
+            else:
+                state.delete_resting_order(self.conn, order.order_id)
 
         self.resting = remaining
         return fills
@@ -331,7 +352,9 @@ class PaperExecutor:
             else maker_fee(price, qty)
         )
 
-        self.cash -= qty * price + fee
+        cost = qty * price + fee
+        self.cash -= cost
+        state.record_cash_flow(self.conn, ticker, "paper_fill", -cost)
 
         state.record_fill(
             self.conn,
@@ -358,6 +381,7 @@ class PaperExecutor:
 
         # A new entry changes the average cost basis.
         self.profit_peaks.pop(ticker, None)
+        state.delete_profit_peak(self.conn, ticker)
 
         return PaperFill(
             ticker,
@@ -479,6 +503,7 @@ class PaperExecutor:
 
             if peak >= self.profit_target:
                 self.profit_peaks[ticker] = peak
+                state.save_profit_peak(self.conn, ticker, peak)
 
             if peak < self.profit_target:
                 continue
@@ -530,6 +555,7 @@ class PaperExecutor:
             proceeds = qty * exit_price - fee
 
             self.cash += proceeds
+            state.record_cash_flow(self.conn, ticker, "trailing_exit", proceeds)
 
             closing_side = (
                 "no" if signed_qty > 0 else "yes"
@@ -564,7 +590,13 @@ class PaperExecutor:
                 strategy,
             )
 
+            state.record_trade_outcome(
+                self.conn, item["strategy"], ticker, "trailing_exit",
+                item["estimated_net_profit"], fees=item["exit_fee"],
+            )
+
             self.profit_peaks.pop(ticker, None)
+            state.delete_profit_peak(self.conn, ticker)
 
             closed.append({
                 **item,

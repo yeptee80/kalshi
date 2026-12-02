@@ -12,9 +12,11 @@ import argparse
 import asyncio
 import contextlib
 import datetime as dt
+import json
 import logging
 import signal as _signal
 import sqlite3
+from collections import Counter
 
 from kalshi_bot.api.client import PROD_BASE, KalshiClient
 from kalshi_bot.backtest.runner import load_context
@@ -35,7 +37,11 @@ from kalshi_bot.strategies.base import MarketState, Strategy
 
 log = logging.getLogger("kalshi_bot.engine")
 
-DEFAULT_SERIES = ["KXBTC15M", "KXETH15M", "AUTO", "KXNBAGAME", "KXNFLGAME", "KXMLBGAME", "KXNHLGAME", "KXNBASPREAD", "KXNFLSPREAD", "KXHIGHNY"]
+DEFAULT_SERIES = ["AUTO"]
+DEFAULT_STRATEGIES = [
+    "cross_market_candles", "sports_devig", "inplay_favorite",
+    "expiry_convergence",
+]
 
 
 class ExecutionEngine:
@@ -170,13 +176,21 @@ class ExecutionEngine:
         for series_ticker in self.series:
             try:
                 if series_ticker == "AUTO":
-                    markets.extend(await discover_fifteen_minute_markets(self.client, self.conn))
+                    markets.extend(await discover_fifteen_minute_markets(
+                        self.client, self.conn, include_supported_sports=True,
+                    ))
                 else:
                     markets.extend(await collect_markets(self.client, self.conn, series_ticker, status="open"))
             except Exception:
                 log.exception("market scan failed for %s", series_ticker)
 
         markets = list({m["ticker"]: m for m in markets}.values())
+        market_counts = Counter(
+            m.get("_paper_market_type", "other") for m in markets
+        )
+        state.set_status(
+            self.conn, "market_counts", json.dumps(dict(market_counts), sort_keys=True)
+        )
 
         # Build market states from public orderbooks.
         books: dict[str, Book] = {}
@@ -228,11 +242,26 @@ class ExecutionEngine:
                 )
             )
 
+            state.record_live_candle(
+                self.conn, market, int(now.timestamp()),
+                book.best_bid, book.best_ask,
+            )
+
+        # Keep the local rolling candle window small while retaining enough
+        # history for a 15-minute cross-market signal and crash recovery.
+        self.conn.execute(
+            "DELETE FROM bot_live_candles WHERE end_ts < ?",
+            (int(now.timestamp()) - 20 * 60,),
+        )
+        self.conn.commit()
+
         # Check existing simulated resting orders.
         killed = self.risk.kill_switch_on()
 
         if not killed:
-            for fill in self.executor.check_resting(books):
+            for fill in self.executor.check_resting(
+                books, active_tickers={m["ticker"] for m in markets}
+            ):
                 log.info(
                     "paper resting fill: %s %s x%.1f",
                     fill.ticker,
@@ -271,7 +300,7 @@ class ExecutionEngine:
         self.risk.bankroll = equity
 
         # Generate signals and simulate approved trades.
-        ctx = load_context()
+        ctx = load_context(self.conn)
 
         ctx.positions = {
             ticker: position["contracts"]
@@ -401,11 +430,13 @@ def build(
         for name in args.strategies
     ]
 
+    scan_series = list(dict.fromkeys([*args.series, "AUTO"]))
+
     return ExecutionEngine(
         settings=settings,
         mode="paper",
         strategies=strategies,
-        series=args.series,
+        series=scan_series,
         client=client,
         executor=executor,
         conn=conn,
@@ -436,7 +467,7 @@ def main() -> None:
     parser.add_argument(
         "--strategies",
         nargs="+",
-        default=["expiry_convergence"],
+        default=DEFAULT_STRATEGIES,
         choices=sorted(STRATEGIES),
     )
 

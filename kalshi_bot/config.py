@@ -3,6 +3,7 @@ import os
 from enum import Enum
 from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -24,38 +25,36 @@ class TradingMode(str, Enum):
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    kalshi_api_key_id: str = ""
-    kalshi_private_key_path: Path = Path(
-        "~/.kalshi/kalshi-private-key.pem"
-    )
-
-    # Demo environment uses separate credentials
-    kalshi_demo_api_key_id: str = ""
-    kalshi_demo_private_key_path: Path = Path(
-        "~/.kalshi/keys/demo/demo-key.pem"
-    )
-
-    def credentials_for(
-        self, mode: "TradingMode"
-    ) -> tuple[str, Path]:
-        if mode == TradingMode.DEMO:
-            return (
-                self.kalshi_demo_api_key_id,
-                self.kalshi_demo_private_key_path,
-            )
-        return (
-            self.kalshi_api_key_id,
-            self.kalshi_private_key_path,
-        )
-
     odds_api_key: str = ""
 
     trading_mode: TradingMode = TradingMode.PAPER
-    live_trading_ack: str = "no"
 
-    max_position_per_market: float = 24.0
-    max_daily_loss: float = 100.0
-    max_total_exposure: float = 80.0
+    @field_validator("trading_mode", mode="before")
+    @classmethod
+    def paper_only(cls, value):
+        if str(value).lower() not in ("paper", "tradingmode.paper"):
+            raise ValueError("This repository is locked to paper trading only")
+        return TradingMode.PAPER
+
+    @property
+    def starting_balance(self) -> float:
+        return 1000.0
+
+    @property
+    def protected_reserve_rate(self) -> float:
+        return 0.20
+
+    @property
+    def per_trade_rate(self) -> float:
+        return 0.03
+
+    @property
+    def total_open_rate(self) -> float:
+        return 0.10
+
+    @property
+    def daily_loss_rate(self) -> float:
+        return 0.10
 
     @property
     def live_trading_allowed(self) -> bool:

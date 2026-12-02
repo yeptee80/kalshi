@@ -7,24 +7,35 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
+import time
 
 from kalshi_bot.backtest.engine import Backtester, BacktestResult
 from kalshi_bot.data.store import connect
+from kalshi_bot.execution import state
 from kalshi_bot.strategies import STRATEGIES
 from kalshi_bot.strategies.base import Context, Strategy
 
 
-def load_context() -> Context:
+def load_context(conn=None) -> Context:
     """Load all stored external signals into a Context keyed by
     (source, key, target_date); dict payloads are parsed from raw JSON."""
-    conn = connect()
+    owns_conn = conn is None
+    conn = conn or connect()
     signals = {}
     for r in conn.execute("SELECT source, key, target_date, raw, value FROM external_signals"):
         payload = json.loads(r["raw"]) if r["raw"] else r["value"]
         signals[(r["source"], r["key"], r["target_date"])] = payload
-    conn.close()
-    return Context(signals=signals)
+    try:
+        market_candles = state.recent_live_candles(
+            conn, int(time.time()) - 15 * 60
+        )
+    except Exception:
+        market_candles = {}
+    if owns_conn:
+        conn.close()
+    return Context(signals=signals, market_candles=market_candles)
 
 
 def load_data(series: list[str], settled_only: bool = True):

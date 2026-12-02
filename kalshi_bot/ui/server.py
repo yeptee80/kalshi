@@ -19,7 +19,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from kalshi_bot.config import DB_PATH, PROJECT_ROOT, get_settings
+from kalshi_bot.config import DB_PATH, PROJECT_ROOT
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 BACKTEST_DIR = PROJECT_ROOT / "data" / "backtests"
@@ -57,14 +57,15 @@ def create_app(db_path: Path | None = None) -> FastAPI:
     def api_status() -> dict:
         rows = _query(db, "SELECT key, value FROM bot_status")
         status = {r["key"]: r["value"] for r in rows}
-        settings = get_settings()
         return {
             "status": status,
-            "trading_mode": settings.trading_mode.value,
+            "trading_mode": "paper",
             "risk_limits": {
-                "max_position_per_market": settings.max_position_per_market,
-                "max_daily_loss": settings.max_daily_loss,
-                "max_total_exposure": settings.max_total_exposure,
+                "starting_balance": 1000.0,
+                "protected_reserve_rate": 0.20,
+                "per_trade_rate": 0.03,
+                "total_open_rate": 0.10,
+                "daily_loss_rate": 0.10,
             },
             "server_time": dt.datetime.now(dt.UTC).isoformat(),
         }
@@ -125,6 +126,42 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             params,
         )
         return {"equity": rows}
+
+    @app.get("/api/performance")
+    def api_performance() -> dict:
+        outcomes = _query(
+            db,
+            "SELECT strategy,outcome,realized_pnl,fees,ts,ticker "
+            "FROM bot_trade_outcomes WHERE mode='paper' ORDER BY id",
+        )
+        by_strategy: dict[str, dict] = {}
+        for row in outcomes:
+            item = by_strategy.setdefault(row["strategy"], {
+                "trades": 0, "wins": 0, "losses": 0, "net_pnl": 0.0, "fees": 0.0,
+            })
+            item["trades"] += 1
+            item["wins"] += int(row["realized_pnl"] > 0)
+            item["losses"] += int(row["realized_pnl"] < 0)
+            item["net_pnl"] += float(row["realized_pnl"] or 0)
+            item["fees"] += float(row["fees"] or 0)
+        trades = len(outcomes)
+        net_pnl = sum(float(row["realized_pnl"] or 0) for row in outcomes)
+        fees = _query(db, "SELECT COALESCE(SUM(fee),0) AS fees FROM bot_fills WHERE mode='paper'")
+        latest = _query(db, "SELECT ts,cash,exposure,equity FROM bot_equity WHERE mode='paper' ORDER BY ts DESC,rowid DESC LIMIT 1")
+        counts = _query(db, "SELECT value FROM bot_status WHERE key='market_counts'")
+        return {
+            "mode": "paper",
+            "completed_trades": trades,
+            "wins": sum(int(row["realized_pnl"] > 0) for row in outcomes),
+            "losses": sum(int(row["realized_pnl"] < 0) for row in outcomes),
+            "win_rate": (sum(int(row["realized_pnl"] > 0) for row in outcomes) / trades) if trades else None,
+            "net_realized_pnl": net_pnl,
+            "recorded_fees": float(fees[0]["fees"] or 0) if fees else 0.0,
+            "latest_equity": latest[0] if latest else None,
+            "strategy_breakdown": by_strategy,
+            "markets_scanned": json.loads(counts[0]["value"]) if counts else {},
+            "trade_history": outcomes[-100:],
+        }
 
     @app.get("/api/markets")
     def api_markets(series: str | None = None, status: str | None = None) -> dict:

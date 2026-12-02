@@ -3,7 +3,7 @@ name: Kalshi Bot Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, paper-upgrade]
   pull_request:
     branches: [main]
   workflow_dispatch:

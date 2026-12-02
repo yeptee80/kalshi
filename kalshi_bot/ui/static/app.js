@@ -137,6 +137,20 @@ function renderHeartbeat() {
   pulse.className = "pulse " + (age == null ? "" : age < 30000 ? "alive" : age < 180000 ? "stale" : "dead");
 }
 
+function renderPerformance(data) {
+  const root = $("performance-summary");
+  const rows = [
+    ["Completed trades", data.completed_trades],
+    ["Win rate", data.win_rate == null ? "—" : `${(data.win_rate * 100).toFixed(1)}%`],
+    ["Net realized P/L", fmt.signedUsd(data.net_realized_pnl)],
+    ["Recorded fees", fmt.usd(data.recorded_fees)],
+  ];
+  root.replaceChildren(...rows.flatMap(([label, value]) => [
+    el("dt", null, label), el("dd", null, String(value ?? "—")),
+  ]));
+  $("performance-empty").hidden = Number(data.completed_trades || 0) > 0;
+}
+
 /* ---------------- kill switch ---------------- */
 
 let armTimer = null;
@@ -427,7 +441,7 @@ let firstLoad = true;
 async function refresh() {
   const conn = $("conn-state");
   try {
-    const [status, equity, positions, fills, signals, markets, backtests] = await Promise.all([
+    const [status, equity, positions, fills, signals, markets, backtests, performance] = await Promise.all([
       getJSON("/api/status"),
       getJSON(`/api/equity?mode=${encodeURIComponent(state.equityMode)}`),
       getJSON("/api/positions"),
@@ -435,6 +449,7 @@ async function refresh() {
       getJSON("/api/signals?limit=40"),
       getJSON(`/api/markets${state.watchStatus ? `?status=${encodeURIComponent(state.watchStatus)}` : ""}`),
       getJSON("/api/backtests"),
+      getJSON("/api/performance"),
     ]);
     renderStatus(status);
     if (firstLoad) {
@@ -450,6 +465,7 @@ async function refresh() {
     renderSignals(signals.signals || []);
     renderWatchlist(markets.markets || []);
     renderBacktests(backtests.backtests || []);
+    renderPerformance(performance);
     conn.textContent = `live · updated ${new Date().toLocaleTimeString([], { hour12: false })}`;
     conn.className = "conn ok";
     $("refresh-note").textContent = `refreshes every ${REFRESH_MS / 1000}s`;

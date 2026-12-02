@@ -1,24 +1,19 @@
-"""Kalshi Trade API v2 client.
+"""Public Kalshi market-data client for the paper-only bot.
 
-Market-data endpoints are public; portfolio/order endpoints require RSA-PSS
-request signing (KALSHI-ACCESS-* headers). Prices are parsed from the
-``*_dollars`` string fields the API now returns alongside legacy cent ints.
+Portfolio and order endpoints are deliberately inaccessible. Prices are
+parsed from the ``*_dollars`` string fields alongside legacy cent integers.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import time
-from pathlib import Path
 from typing import Any
 
 import httpx
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-PROD_BASE = "https://api.elections.kalshi.com/trade-api/v2"
-PROD_BASE_NEW = "https://external-api.kalshi.com/trade-api/v2"  # canonical since May 2026
+PROD_BASE = "https://external-api.kalshi.com/trade-api/v2"
+PROD_BASE_NEW = PROD_BASE
 DEMO_BASE = "https://external-api.demo.kalshi.co/trade-api/v2"
 
 
@@ -39,44 +34,20 @@ class KalshiClient:
         base_url: str = PROD_BASE,
         requests_per_second: float = 8.0,
     ):
+        if api_key_id or private_key_path:
+            raise RuntimeError(
+                "REFUSED: credentials are not accepted by this paper-only client"
+            )
         self.base_url = base_url.rstrip("/")
-        self.api_key_id = api_key_id
-        self._private_key: rsa.RSAPrivateKey | None = None
-        if private_key_path:
-            key_file = Path(private_key_path).expanduser()
-            if key_file.exists():
-                self._private_key = serialization.load_pem_private_key(
-                    key_file.read_bytes(), password=None
-                )
-        self._client = httpx.AsyncClient(timeout=30.0)
+        # Ignore ambient proxy variables: this client only reads public market data,
+        # and some runtimes inject SOCKS proxies without the optional socksio package.
+        self._client = httpx.AsyncClient(timeout=30.0, trust_env=False)
         self._min_interval = 1.0 / requests_per_second
         self._last_request = 0.0
         self._throttle_lock = asyncio.Lock()
 
     async def aclose(self) -> None:
         await self._client.aclose()
-
-    # -- auth ---------------------------------------------------------------
-
-    def _sign(self, method: str, path: str) -> dict[str, str]:
-        if not (self.api_key_id and self._private_key):
-            return {}
-        ts = str(int(time.time() * 1000))
-        # Signature covers the path WITHOUT the query string.
-        msg = f"{ts}{method}{'/trade-api/v2' + path}".encode()
-        sig = self._private_key.sign(
-            msg,
-            padding.PSS(
-                mgf=padding.MGF1(hashes.SHA256()),
-                salt_length=padding.PSS.DIGEST_LENGTH,
-            ),
-            hashes.SHA256(),
-        )
-        return {
-            "KALSHI-ACCESS-KEY": self.api_key_id,
-            "KALSHI-ACCESS-SIGNATURE": base64.b64encode(sig).decode(),
-            "KALSHI-ACCESS-TIMESTAMP": ts,
-        }
 
     # -- transport ----------------------------------------------------------
 
@@ -87,6 +58,10 @@ class KalshiClient:
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if method.upper() != "GET" or path.startswith("/portfolio/"):
+            raise RuntimeError(
+                "REFUSED: this paper-only client permits public market-data GETs only"
+            )
         async with self._throttle_lock:
             wait = self._min_interval - (time.monotonic() - self._last_request)
             if wait > 0:
@@ -96,7 +71,7 @@ class KalshiClient:
         url = self.base_url + path
         for attempt in range(4):
             resp = await self._client.request(
-                method, url, params=params, json=json, headers=self._sign(method, path)
+                method, url, params=params, json=json
             )
             if resp.status_code == 429 or resp.status_code >= 500:
                 await asyncio.sleep(0.5 * 2**attempt)
@@ -274,24 +249,7 @@ class KalshiClient:
         post_only: bool = False,
         reduce_only: bool = False,
     ) -> dict:
-        """Create Order V2 (legacy /portfolio/orders was deprecated Jun 2026)."""
-        body: dict[str, Any] = {
-            "ticker": ticker,
-            "side": side,
-            "count": f"{count:.2f}",
-            "price": f"{price:.4f}",
-            "time_in_force": time_in_force,
-            "self_trade_prevention_type": "maker",
-        }
-        if client_order_id:
-            body["client_order_id"] = client_order_id
-        if expiration_time:
-            body["expiration_time"] = expiration_time
-        if post_only:
-            body["post_only"] = True
-        if reduce_only:
-            body["reduce_only"] = True
-        return await self._request("POST", "/portfolio/events/orders", json=body)
+        raise RuntimeError("REFUSED: real or demo orders are disabled in this paper-only bot")
 
     async def cancel_order(self, order_id: str) -> dict:
-        return await self._request("DELETE", f"/portfolio/events/orders/{order_id}")
+        raise RuntimeError("REFUSED: exchange orders are disabled in this paper-only bot")

@@ -83,6 +83,58 @@ CREATE TABLE IF NOT EXISTS bot_settlements (
     cost_basis REAL,
     realized_pnl REAL
 );
+
+-- Additional paper-only recovery and learning state. These are additive so
+-- an existing data/kalshi.db is upgraded safely on startup.
+CREATE TABLE IF NOT EXISTS bot_cash_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'paper',
+    ticker TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    amount REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bot_profit_peaks (
+    ticker TEXT PRIMARY KEY,
+    peak_profit_per_contract REAL NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bot_resting_orders (
+    order_id TEXT PRIMARY KEY,
+    ticker TEXT NOT NULL,
+    side TEXT NOT NULL,
+    contracts REAL NOT NULL,
+    limit_price REAL NOT NULL,
+    strategy TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bot_trade_outcomes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'paper',
+    strategy TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    realized_pnl REAL NOT NULL,
+    fees REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_bot_outcomes_strategy_ts
+    ON bot_trade_outcomes(mode, strategy, ts DESC);
+CREATE TABLE IF NOT EXISTS bot_live_candles (
+    ticker TEXT NOT NULL,
+    event_ticker TEXT NOT NULL,
+    series_ticker TEXT NOT NULL,
+    end_ts INTEGER NOT NULL,
+    open REAL NOT NULL,
+    high REAL NOT NULL,
+    low REAL NOT NULL,
+    close REAL NOT NULL,
+    yes_bid REAL,
+    yes_ask REAL,
+    PRIMARY KEY(ticker, end_ts)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_live_candles_event_ts
+    ON bot_live_candles(event_ticker, end_ts);
 """
 
 
@@ -91,6 +143,156 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     conn = _connect(db_path)
     conn.executescript(STATE_SCHEMA)
     return conn
+
+
+def ensure_cash_baseline(conn: sqlite3.Connection, starting_cash: float) -> float:
+    """Keep the pre-upgrade balance as a baseline for recoverable cash flows."""
+    row = conn.execute(
+        "SELECT value FROM bot_status WHERE key='paper_cash_baseline'"
+    ).fetchone()
+    if row:
+        return float(row["value"])
+    last = latest_equity(conn, "paper")
+    if last:
+        included = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) AS amount FROM bot_cash_ledger "
+            "WHERE mode='paper' AND ts<=?", (last["ts"],),
+        ).fetchone()["amount"]
+        baseline = float(last["cash"]) - float(included)
+    else:
+        baseline = float(starting_cash)
+    set_status(conn, "paper_cash_baseline", f"{baseline:.8f}")
+    return baseline
+
+
+def recover_paper_cash(conn: sqlite3.Connection, starting_cash: float) -> float:
+    baseline = ensure_cash_baseline(conn, starting_cash)
+    delta = conn.execute(
+        "SELECT COALESCE(SUM(amount), 0) AS amount FROM bot_cash_ledger WHERE mode='paper'"
+    ).fetchone()["amount"]
+    return float(baseline + delta)
+
+
+def record_cash_flow(
+    conn: sqlite3.Connection, ticker: str, kind: str, amount: float,
+    mode: str = "paper", ts: str | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO bot_cash_ledger(ts,mode,ticker,kind,amount) VALUES(?,?,?,?,?)",
+        (ts or now_iso(), mode, ticker, kind, float(amount)),
+    )
+    conn.commit()
+
+
+def save_profit_peak(conn: sqlite3.Connection, ticker: str, peak: float) -> None:
+    conn.execute(
+        "INSERT INTO bot_profit_peaks(ticker,peak_profit_per_contract,updated_at) "
+        "VALUES(?,?,?) ON CONFLICT(ticker) DO UPDATE SET "
+        "peak_profit_per_contract=excluded.peak_profit_per_contract,updated_at=excluded.updated_at",
+        (ticker, float(peak), now_iso()),
+    )
+    conn.commit()
+
+
+def load_profit_peaks(conn: sqlite3.Connection) -> dict[str, float]:
+    return {
+        r["ticker"]: float(r["peak_profit_per_contract"])
+        for r in conn.execute("SELECT ticker,peak_profit_per_contract FROM bot_profit_peaks")
+    }
+
+
+def delete_profit_peak(conn: sqlite3.Connection, ticker: str) -> None:
+    conn.execute("DELETE FROM bot_profit_peaks WHERE ticker=?", (ticker,))
+    conn.commit()
+
+
+def save_resting_order(conn: sqlite3.Connection, order: dict) -> None:
+    conn.execute(
+        "INSERT INTO bot_resting_orders(order_id,ticker,side,contracts,limit_price,strategy,created_at) "
+        "VALUES(?,?,?,?,?,?,?) ON CONFLICT(order_id) DO UPDATE SET "
+        "contracts=excluded.contracts,limit_price=excluded.limit_price",
+        (order["order_id"], order["ticker"], order["side"], float(order["contracts"]),
+         float(order["limit_price"]), order["strategy"], order.get("created_at") or now_iso()),
+    )
+    conn.commit()
+
+
+def load_resting_orders(conn: sqlite3.Connection) -> list[dict]:
+    return [dict(r) for r in conn.execute("SELECT * FROM bot_resting_orders ORDER BY created_at,order_id")]
+
+
+def delete_resting_order(conn: sqlite3.Connection, order_id: str) -> None:
+    conn.execute("DELETE FROM bot_resting_orders WHERE order_id=?", (order_id,))
+    conn.commit()
+
+
+def record_trade_outcome(
+    conn: sqlite3.Connection, strategy: str, ticker: str, outcome: str,
+    realized_pnl: float, fees: float = 0.0, mode: str = "paper",
+) -> None:
+    conn.execute(
+        "INSERT INTO bot_trade_outcomes(ts,mode,strategy,ticker,outcome,realized_pnl,fees) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (now_iso(), mode, strategy, ticker, outcome, float(realized_pnl), float(fees)),
+    )
+    conn.commit()
+
+
+def strategy_learning(conn: sqlite3.Connection, strategy: str, lookback: int = 20) -> dict:
+    rows = conn.execute(
+        "SELECT realized_pnl FROM bot_trade_outcomes WHERE mode='paper' AND strategy=? "
+        "ORDER BY id DESC LIMIT ?", (strategy, int(lookback)),
+    ).fetchall()
+    values = [float(r["realized_pnl"]) for r in rows]
+    n = len(values)
+    if n < 5:
+        return {"samples": n, "win_rate": None, "net_pnl": sum(values), "risk_multiplier": 1.0}
+    win_rate = sum(v > 0 for v in values) / n
+    # Learn conservatively: poor recent results trim signal size, while history
+    # never raises the hard 3% / 10% risk ceilings.
+    if sum(values) < 0 or win_rate < 0.40:
+        multiplier = 0.50
+    elif win_rate < 0.50:
+        multiplier = 0.75
+    else:
+        multiplier = 1.0
+    return {"samples": n, "win_rate": win_rate, "net_pnl": sum(values), "risk_multiplier": multiplier}
+
+
+def record_live_candle(conn: sqlite3.Connection, market: dict, ts: int, bid: float | None,
+                       ask: float | None) -> None:
+    if bid is None and ask is None:
+        return
+    mid = (bid + ask) / 2 if bid is not None and ask is not None else (bid if bid is not None else ask)
+    end_ts = int(ts // 60 * 60)
+    ticker = market["ticker"]
+    event = market.get("event_ticker") or ""
+    series = market.get("series_ticker") or ticker.split("-", 1)[0]
+    row = conn.execute(
+        "SELECT open,high,low FROM bot_live_candles WHERE ticker=? AND end_ts=?",
+        (ticker, end_ts),
+    ).fetchone()
+    opened = float(row["open"]) if row else float(mid)
+    high = max(float(row["high"]), float(mid)) if row else float(mid)
+    low = min(float(row["low"]), float(mid)) if row else float(mid)
+    conn.execute(
+        "INSERT INTO bot_live_candles(ticker,event_ticker,series_ticker,end_ts,open,high,low,close,yes_bid,yes_ask) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(ticker,end_ts) DO UPDATE SET "
+        "high=excluded.high,low=excluded.low,close=excluded.close,yes_bid=excluded.yes_bid,yes_ask=excluded.yes_ask",
+        (ticker, event, series, end_ts, opened, high, low, float(mid), bid, ask),
+    )
+
+
+def recent_live_candles(conn: sqlite3.Connection, since_ts: int) -> dict[str, list[dict]]:
+    rows = conn.execute(
+        "SELECT ticker,event_ticker,series_ticker,end_ts,open,high,low,close,yes_bid,yes_ask "
+        "FROM bot_live_candles WHERE end_ts>=? ORDER BY event_ticker,end_ts,ticker",
+        (int(since_ts),),
+    )
+    out: dict[str, list[dict]] = {}
+    for row in rows:
+        out.setdefault(row["ticker"], []).append(dict(row))
+    return out
 
 
 def init_state(conn: sqlite3.Connection) -> None:
@@ -253,6 +455,14 @@ def total_exposure(conn: sqlite3.Connection, mode: str) -> float:
     ):
         qty, avg = r["contracts"], r["avg_price"]
         exp += qty * avg if qty >= 0 else -qty * (1.0 - avg)
+    if mode == "paper":
+        exp += sum(
+            float(r["contracts"]) * (
+                float(r["limit_price"]) if r["side"] == "yes"
+                else 1.0 - float(r["limit_price"])
+            )
+            for r in conn.execute("SELECT contracts,side,limit_price FROM bot_resting_orders")
+        )
     return exp
 
 
@@ -261,10 +471,22 @@ def market_exposure(conn: sqlite3.Connection, mode: str, ticker: str) -> float:
         "SELECT contracts, avg_price FROM bot_positions WHERE mode=? AND ticker=?",
         (mode, ticker),
     ).fetchone()
-    if not row:
-        return 0.0
-    qty, avg = row["contracts"], row["avg_price"]
-    return qty * avg if qty >= 0 else -qty * (1.0 - avg)
+    exposure = 0.0
+    if row:
+        qty, avg = row["contracts"], row["avg_price"]
+        exposure = qty * avg if qty >= 0 else -qty * (1.0 - avg)
+    if mode == "paper":
+        exposure += sum(
+            float(r["contracts"]) * (
+                float(r["limit_price"]) if r["side"] == "yes"
+                else 1.0 - float(r["limit_price"])
+            )
+            for r in conn.execute(
+                "SELECT contracts,side,limit_price FROM bot_resting_orders WHERE ticker=?",
+                (ticker,),
+            )
+        )
+    return exposure
 
 
 def latest_equity(conn: sqlite3.Connection, mode: str) -> dict | None:
