@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     odds_api_key: str = ""
+    sports_odds_daily_credits: int = 15
 
     trading_mode: TradingMode = TradingMode.PAPER
 
@@ -63,3 +64,4 @@ class Settings(BaseSettings):
 
 def get_settings() -> Settings:
     return Settings()
+

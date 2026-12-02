@@ -1,0 +1,82 @@
+from __future__ import annotations
+
+import pytest
+
+from kalshi_bot.data.collector import sports_market_kind
+from kalshi_bot.data.external.sports_reference import flatten_event_odds, match_market_reference
+
+
+@pytest.fixture
+def event():
+    books = []
+    for key, home_price, away_price in (("book_a", 1.91, 1.91), ("book_b", 1.95, 1.87)):
+        books.append({
+            "key": key,
+            "title": key,
+            "markets": [
+                {"key": "h2h", "outcomes": [
+                    {"name": "New York Jets", "price": home_price},
+                    {"name": "Buffalo Bills", "price": away_price},
+                ]},
+                {"key": "spreads", "outcomes": [
+                    {"name": "New York Jets", "point": -3.5, "price": 1.91},
+                    {"name": "Buffalo Bills", "point": 3.5, "price": 1.91},
+                ]},
+                {"key": "totals", "outcomes": [
+                    {"name": "Over", "point": 44.5, "price": 1.90},
+                    {"name": "Under", "point": 44.5, "price": 1.92},
+                ]},
+                {"key": "alternate_spreads", "outcomes": [
+                    {"name": "New York Jets", "point": -6.5, "price": 2.25},
+                    {"name": "Buffalo Bills", "point": 6.5, "price": 1.62},
+                ]},
+                {"key": "alternate_totals", "outcomes": [
+                    {"name": "Over", "point": 48.5, "price": 2.20},
+                    {"name": "Under", "point": 48.5, "price": 1.65},
+                ]},
+            ],
+        })
+    return {"id": "event-1", "sport_key": "americanfootball_nfl",
+            "commence_time": "2026-12-03T01:15:00Z", "home_team": "New York Jets",
+            "away_team": "Buffalo Bills", "bookmakers": books}
+
+
+@pytest.mark.parametrize(
+    ("title", "subtitle", "kind", "line", "market_key", "selection"),
+    [
+        ("Buffalo Bills at New York Jets", "New York Jets", "moneyline", None, "h2h", "New York Jets"),
+        ("Buffalo Bills at New York Jets spread", "New York Jets -3.5", "spread", 3.5, "spreads", "New York Jets"),
+        ("Buffalo Bills at New York Jets alternative spread", "New York Jets -6.5", "alternative_spread", 6.5, "alternate_spreads", "New York Jets"),
+        ("Buffalo Bills at New York Jets total", "Over 44.5", "total", 44.5, "totals", "Over"),
+        ("Buffalo Bills at New York Jets alternate total", "Under 48.5", "alternative_total", 48.5, "alternate_totals", "Under"),
+    ],
+)
+def test_exact_line_and_team_matching(event, title, subtitle, kind, line, market_key, selection):
+    rows = flatten_event_odds(event)
+    market = {"ticker": "KXNFLGAME-X", "series_ticker": "KXNFLGAME",
+              "event_ticker": "KXNFLGAME-26DEC02NYJBUF", "title": title,
+              "yes_sub_title": subtitle, "_paper_market_type": kind,
+              "floor_strike": line}
+    matched = match_market_reference(market, event, rows)
+    assert matched is not None
+    assert matched["line"] == line
+    assert matched["market_key"] == market_key
+    assert matched["selection"] == selection
+    assert matched["bookmaker_count"] == 2
+    assert 0.0 < matched["probability"] < 1.0
+
+
+def test_market_match_fails_closed_on_missing_opponent_name(event):
+    rows = flatten_event_odds(event)
+    market = {"ticker": "KXNFLGAME-X", "series_ticker": "KXNFLGAME",
+              "title": "New York Jets -3.5", "yes_sub_title": "New York Jets -3.5",
+              "_paper_market_type": "spread", "floor_strike": 3.5}
+    assert match_market_reference(market, event, rows) is None
+
+
+def test_sports_kind_includes_alt_totals():
+    market = {"ticker": "KXNBAGAME-X", "series_ticker": "KXNBAGAME",
+              "title": "Alternative total over 220.5"}
+    assert sports_market_kind(market) == "alternative_total"
+
+

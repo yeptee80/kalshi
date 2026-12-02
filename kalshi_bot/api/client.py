@@ -112,6 +112,24 @@ class KalshiClient:
             params["cursor"] = cursor
         return await self._request("GET", "/events", params=params)
 
+    async def get_multivariate_events(
+        self,
+        *,
+        collection_ticker: str | None = None,
+        with_nested_markets: bool = True,
+        limit: int = 200,
+        cursor: str | None = None,
+    ) -> dict:
+        """Read listed combo markets only. This method cannot create or quote combos."""
+        params: dict[str, Any] = {"limit": limit}
+        if collection_ticker:
+            params["collection_ticker"] = collection_ticker
+        if with_nested_markets:
+            params["with_nested_markets"] = "true"
+        if cursor:
+            params["cursor"] = cursor
+        return await self._request("GET", "/events/multivariate", params=params)
+
     async def get_markets(
         self,
         series_ticker: str | None = None,
@@ -253,3 +271,4 @@ class KalshiClient:
 
     async def cancel_order(self, order_id: str) -> dict:
         raise RuntimeError("REFUSED: exchange orders are disabled in this paper-only bot")
+

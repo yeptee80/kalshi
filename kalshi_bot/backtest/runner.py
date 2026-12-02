@@ -10,6 +10,7 @@ import argparse
 import datetime as dt
 import json
 import time
+from zoneinfo import ZoneInfo
 
 from kalshi_bot.backtest.engine import Backtester, BacktestResult
 from kalshi_bot.data.store import connect
@@ -27,6 +28,25 @@ def load_context(conn=None) -> Context:
     for r in conn.execute("SELECT source, key, target_date, raw, value FROM external_signals"):
         payload = json.loads(r["raw"]) if r["raw"] else r["value"]
         signals[(r["source"], r["key"], r["target_date"])] = payload
+    try:
+        cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(minutes=15)).isoformat()
+        refs = conn.execute(
+            "SELECT ticker,event_ticker,raw_json FROM bot_sports_reference_snapshots "
+            "WHERE observed_at>=? ORDER BY observed_at DESC", (cutoff,),
+        )
+        for row in refs:
+            payload = json.loads(row["raw_json"])
+            start_raw = payload.get("commence_time")
+            if not start_raw:
+                continue
+            start = dt.datetime.fromisoformat(str(start_raw).replace("Z", "+00:00"))
+            target_date = start.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+            key = ("sportsbook_reference", row["event_ticker"], target_date)
+            entry = signals.setdefault(key, {"_start_time": start.isoformat()})
+            entry.setdefault("_start_time", start.isoformat())
+            entry[row["ticker"]] = float(payload["probability"])
+    except Exception:
+        pass
     try:
         market_candles = state.recent_live_candles(
             conn, int(time.time()) - 15 * 60
@@ -114,3 +134,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

@@ -7,12 +7,15 @@ tables exist, and the kill-switch write round-trip.
 from __future__ import annotations
 
 import sqlite3
+import datetime as dt
+import json
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from kalshi_bot.ui.server import create_app
+from kalshi_bot.execution import state as execution_state
 
 
 @pytest.fixture()
@@ -97,6 +100,57 @@ def test_status_empty_db(client: TestClient) -> None:
     assert body["risk_limits"]["total_open_rate"] == 0.10
     assert body["risk_limits"]["daily_loss_rate"] == 0.10
     assert "server_time" in body
+
+
+def test_sports_reference_and_combo_views_degrade_cleanly(client: TestClient) -> None:
+    assert client.get("/api/sports/references").json() == {
+        "references": [], "latest_api_usage": None,
+    }
+    assert client.get("/api/sports/combos/listed").json() == {"listed_combo_markets": []}
+    assert client.get("/api/sports/combos/performance").json() == {
+        "performance_by_legs_and_strategy": [],
+    }
+
+
+def test_combo_simulation_requires_fresh_sourced_legs_and_persists_paper_only(db_path: Path, client: TestClient) -> None:
+    conn = execution_state.connect(db_path)
+    observed = dt.datetime.now(dt.UTC).isoformat()
+    for ticker, team in (("KXNFLGAME-EVENT-YES", "Home"), ("KXNFLGAME-EVENT-ALT", "Away")):
+        reference = {"selection": team, "home_team": "Home", "away_team": "Away", "market_kind": "moneyline"}
+        conn.execute(
+            "INSERT INTO bot_sports_reference_snapshots(observed_at,ticker,event_ticker,sport_key,market_key,line,yes_probability,yes_decimal_odds,no_decimal_odds,bookmaker_count,bookmakers,source,raw_json) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (observed, ticker, "KXNFLGAME-EVENT", "americanfootball_nfl", "h2h", None, .6, 1.7, None, 2,
+             '["book-a","book-b"]', "The Odds API", json.dumps(reference)),
+        )
+    conn.commit()
+    conn.close()
+
+    response = client.post("/api/sports/combos/simulate", json={
+        "legs": [{"ticker": "KXNFLGAME-EVENT-YES", "side": "yes"},
+                 {"ticker": "KXNFLGAME-EVENT-ALT", "side": "no"}],
+        "stake": 10, "entry_price": .20,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["mode"] == "paper_analysis_only"
+    assert body["potential_payout"] == 50
+    assert body["fees"] is not None
+    assert body["expected_value"] is not None
+    assert body["quote_basis"] == "user-entered scenario price"
+    history = client.get("/api/sports/combos/performance").json()["performance_by_legs_and_strategy"]
+    assert history == []  # pending scenario is tracked, not falsely counted as a result
+    recent = client.get("/api/performance").json()["sports_combo_history"]
+    assert recent[0]["status"] == "simulated_pending"
+
+
+def test_combo_simulation_fails_closed_without_exact_reference(client: TestClient) -> None:
+    response = client.post("/api/sports/combos/simulate", json={
+        "legs": [{"ticker": "MISSING-A", "side": "yes"},
+                 {"ticker": "MISSING-B", "side": "no"}],
+        "stake": 5,
+    })
+    assert response.status_code == 409
 
 
 @pytest.mark.parametrize(
@@ -225,3 +279,4 @@ def test_index_served(client: TestClient) -> None:
     assert "KALSHI" in r.text
     assert client.get("/app.js").status_code == 200
     assert client.get("/style.css").status_code == 200
+

@@ -135,6 +135,70 @@ CREATE TABLE IF NOT EXISTS bot_live_candles (
 );
 CREATE INDEX IF NOT EXISTS idx_bot_live_candles_event_ts
     ON bot_live_candles(event_ticker, end_ts);
+CREATE TABLE IF NOT EXISTS bot_sports_reference_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    observed_at TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    event_ticker TEXT NOT NULL,
+    sport_key TEXT NOT NULL,
+    market_key TEXT NOT NULL,
+    line REAL,
+    yes_probability REAL NOT NULL,
+    yes_decimal_odds REAL,
+    no_decimal_odds REAL,
+    bookmaker_count INTEGER NOT NULL,
+    bookmakers TEXT NOT NULL,
+    source TEXT NOT NULL,
+    raw_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bot_sports_ref_latest
+    ON bot_sports_reference_snapshots(ticker, observed_at DESC);
+CREATE TABLE IF NOT EXISTS bot_sports_api_usage (
+    usage_day TEXT PRIMARY KEY,
+    credits_used INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bot_sports_combo_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    n_legs INTEGER NOT NULL,
+    stake REAL NOT NULL,
+    entry_price REAL,
+    calc_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'analysis',
+    outcome TEXT,
+    realized_pnl REAL,
+    fees REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS bot_sports_combo_legs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    combo_id INTEGER NOT NULL,
+    leg_index INTEGER NOT NULL,
+    ticker TEXT NOT NULL,
+    event_ticker TEXT NOT NULL,
+    sport_key TEXT NOT NULL,
+    market_kind TEXT NOT NULL,
+    selection TEXT NOT NULL,
+    selection_role TEXT NOT NULL,
+    probability REAL NOT NULL,
+    decimal_odds REAL,
+    bookmaker TEXT,
+    won INTEGER,
+    settled_result TEXT,
+    FOREIGN KEY(combo_id) REFERENCES bot_sports_combo_runs(id)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_sports_combo_performance
+    ON bot_sports_combo_runs(n_legs, strategy, status, outcome);
+CREATE INDEX IF NOT EXISTS idx_bot_sports_combo_leg_pair
+    ON bot_sports_combo_legs(event_ticker, market_kind, selection_role, combo_id);
+CREATE TABLE IF NOT EXISTS bot_kalshi_combo_markets (
+    ticker TEXT PRIMARY KEY,
+    selected_legs_json TEXT NOT NULL,
+    yes_bid REAL,
+    yes_ask REAL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -142,6 +206,12 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     """Open the shared kalshi.db and ensure the execution tables exist."""
     conn = _connect(db_path)
     conn.executescript(STATE_SCHEMA)
+    # Additive migration for a database created by an earlier paper-upgrade
+    # build that already has combo history but predates per-leg result labels.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_sports_combo_legs)")}
+    if "settled_result" not in columns:
+        conn.execute("ALTER TABLE bot_sports_combo_legs ADD COLUMN settled_result TEXT")
+        conn.commit()
     return conn
 
 
@@ -504,3 +574,4 @@ def equity_at_day_start(conn: sqlite3.Connection, mode: str, day_iso: str) -> fl
         (mode, day_iso),
     ).fetchone()
     return row["equity"] if row else None
+

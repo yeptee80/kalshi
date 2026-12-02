@@ -22,6 +22,8 @@ from kalshi_bot.api.client import PROD_BASE, KalshiClient
 from kalshi_bot.backtest.runner import load_context
 from kalshi_bot.config import Settings, get_settings
 from kalshi_bot.data.collector import collect_markets, discover_fifteen_minute_markets
+from kalshi_bot.data.external.sports_reference import update_market_references
+from kalshi_bot.data.store import dollars
 from kalshi_bot.execution import state
 from kalshi_bot.execution.paper import PaperExecutor
 from kalshi_bot.execution.risk import RiskManager
@@ -34,6 +36,7 @@ from kalshi_bot.execution.util import (
 )
 from kalshi_bot.strategies import STRATEGIES
 from kalshi_bot.strategies.base import MarketState, Strategy
+from kalshi_bot.strategies.sports_combo import settle_simulated_combos
 
 log = logging.getLogger("kalshi_bot.engine")
 
@@ -191,6 +194,27 @@ class ExecutionEngine:
         state.set_status(
             self.conn, "market_counts", json.dumps(dict(market_counts), sort_keys=True)
         )
+
+        await self._refresh_listed_combo_markets()
+        try:
+            combo_settlements = await settle_simulated_combos(self.conn, self.client)
+            if combo_settlements["resolved_legs"]:
+                log.info("paper sports combos resolved: %s", combo_settlements)
+        except Exception:
+            log.exception("paper combo outcome observation failed")
+
+        # Optional sportsbook data. Budgeted requests are public GETs only and
+        # are skipped unless the user supplies their own API key.
+        if self.settings.odds_api_key:
+            try:
+                odds_status = await update_market_references(
+                    self.conn, self.settings.odds_api_key, markets,
+                    daily_credit_limit=self.settings.sports_odds_daily_credits,
+                )
+                if odds_status.get("updated"):
+                    log.info("sports references: %s", odds_status)
+            except Exception:
+                log.exception("sportsbook reference refresh failed; continuing paper scan")
 
         # Build market states from public orderbooks.
         books: dict[str, Book] = {}
@@ -390,6 +414,59 @@ class ExecutionEngine:
             ),
         )
 
+    async def _refresh_listed_combo_markets(self) -> None:
+        """Cache publicly listed Kalshi combo legs and quotes with read-only GETs."""
+        previous = state.get_status(self.conn, "listed_combo_last_refresh", "") or ""
+        now = dt.datetime.now(dt.UTC)
+        if previous:
+            try:
+                if (now - dt.datetime.fromisoformat(previous.replace("Z", "+00:00"))).total_seconds() < 1800:
+                    return
+            except ValueError:
+                pass
+        cursor = None
+        pages = 0
+        updated = 0
+        while pages < 5:
+            try:
+                response = await self.client.get_multivariate_events(
+                    with_nested_markets=True, limit=200, cursor=cursor,
+                )
+            except Exception:
+                log.exception("listed combo market refresh failed")
+                return
+            events = response.get("events") or []
+            observed = now.isoformat()
+            for event in events:
+                for market in event.get("markets") or []:
+                    selected = market.get("mve_selected_legs") or []
+                    normalized = []
+                    for leg in selected:
+                        ticker = leg.get("market_ticker") or leg.get("ticker")
+                        side = str(leg.get("side") or "").lower()
+                        if ticker and side in ("yes", "no"):
+                            normalized.append({"market_ticker": ticker, "side": side})
+                    if len(normalized) < 2 or not market.get("ticker"):
+                        continue
+                    normalized.sort(key=lambda item: (item["market_ticker"], item["side"]))
+                    yes_bid = dollars(market.get("yes_bid_dollars", market.get("yes_bid")))
+                    yes_ask = dollars(market.get("yes_ask_dollars", market.get("yes_ask")))
+                    self.conn.execute(
+                        "INSERT INTO bot_kalshi_combo_markets(ticker,selected_legs_json,yes_bid,yes_ask,updated_at) "
+                        "VALUES(?,?,?,?,?) ON CONFLICT(ticker) DO UPDATE SET "
+                        "selected_legs_json=excluded.selected_legs_json,yes_bid=excluded.yes_bid,"
+                        "yes_ask=excluded.yes_ask,updated_at=excluded.updated_at",
+                        (market["ticker"], json.dumps(normalized, separators=(",", ":")), yes_bid, yes_ask, observed),
+                    )
+                    updated += 1
+            pages += 1
+            cursor = response.get("cursor")
+            if not cursor or not events:
+                break
+        state.set_status(self.conn, "listed_combo_last_refresh", now.isoformat())
+        state.set_status(self.conn, "listed_combo_markets_seen", str(updated))
+        self.conn.commit()
+
 
 def _f(value) -> float | None:
     try:
@@ -514,3 +591,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

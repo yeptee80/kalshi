@@ -103,6 +103,8 @@ def sports_market_kind(market: dict, series: dict | None = None) -> str | None:
         return "alternative_spread"
     if any(word in combined for word in ("spread", "run line", "puck line", "point line")):
         return "spread"
+    if any(word in combined for word in ("alternate total", "alternate totals", "alternative total", "alternative totals", "alt total", "alttotal")):
+        return "alternative_total"
     if any(word in combined for word in ("total", "over/under", "over under", "over ", "under ")):
         return "total"
     if any(word in combined for word in ("moneyline", "money line", "game winner", "match winner", "to win")):
@@ -937,3 +939,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
