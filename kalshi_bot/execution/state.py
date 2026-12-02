@@ -199,6 +199,52 @@ CREATE TABLE IF NOT EXISTS bot_kalshi_combo_markets (
     yes_ask REAL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS bot_external_candles (
+    source TEXT NOT NULL,
+    asset TEXT NOT NULL,
+    candle_ts INTEGER NOT NULL,
+    observed_at TEXT NOT NULL,
+    open REAL NOT NULL,
+    high REAL NOT NULL,
+    low REAL NOT NULL,
+    close REAL NOT NULL,
+    volume REAL,
+    PRIMARY KEY(source,asset,candle_ts)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_external_candles_asset_ts
+    ON bot_external_candles(asset,candle_ts DESC);
+CREATE TABLE IF NOT EXISTS bot_external_source_health (
+    source TEXT PRIMARY KEY,
+    checked_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bot_external_markets (
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    slug TEXT,
+    title TEXT NOT NULL,
+    category TEXT,
+    market_price REAL,
+    volume REAL,
+    observed_at TEXT NOT NULL,
+    source_updated_at TEXT,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY(source,external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_external_markets_seen
+    ON bot_external_markets(source,observed_at DESC);
+CREATE TABLE IF NOT EXISTS bot_sports_availability_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL,
+    sport TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    event_id TEXT,
+    payload_json TEXT NOT NULL,
+    data_is_real INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_bot_sports_availability_latest
+    ON bot_sports_availability_snapshots(sport,observed_at DESC);
 """
 
 
@@ -574,4 +620,3 @@ def equity_at_day_start(conn: sqlite3.Connection, mode: str, day_iso: str) -> fl
         (mode, day_iso),
     ).fetchone()
     return row["equity"] if row else None
-
