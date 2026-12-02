@@ -10,6 +10,7 @@ import argparse
 import datetime as dt
 import json
 import time
+from statistics import median
 from zoneinfo import ZoneInfo
 
 from kalshi_bot.backtest.engine import Backtester, BacktestResult
@@ -53,6 +54,26 @@ def load_context(conn=None) -> Context:
         )
     except Exception:
         market_candles = {}
+    try:
+        cutoff = int(time.time()) - 15 * 60
+        for asset in ("BTC", "ETH"):
+            rows = conn.execute(
+                "SELECT candle_ts,source,close FROM bot_external_candles "
+                "WHERE asset=? AND candle_ts>=? ORDER BY candle_ts,source", (asset, cutoff),
+            )
+            by_minute: dict[int, list[tuple[str, float]]] = {}
+            for row in rows:
+                by_minute.setdefault(int(row["candle_ts"]), []).append((row["source"], float(row["close"])))
+            series = []
+            for ts, values in sorted(by_minute.items()):
+                if len({source for source, _ in values}) < 2:
+                    continue
+                series.append({"end_ts": ts, "close": float(median(v for _, v in values)),
+                               "venue_count": len(values), "sources": [source for source, _ in values]})
+            if series:
+                signals[("crypto_spot", asset, "series")] = series
+    except Exception:
+        pass
     if owns_conn:
         conn.close()
     return Context(signals=signals, market_candles=market_candles)
@@ -134,4 +155,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
