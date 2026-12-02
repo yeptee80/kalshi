@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import pytest
+import httpx
 
 from kalshi_bot.data.collector import sports_market_kind
-from kalshi_bot.data.external.sports_reference import flatten_event_odds, match_market_reference
+from kalshi_bot.data.external.sports_reference import flatten_event_odds, match_market_reference, update_market_references
+from kalshi_bot.execution import state
 
 
 @pytest.fixture
@@ -79,4 +81,24 @@ def test_sports_kind_includes_alt_totals():
               "title": "Alternative total over 220.5"}
     assert sports_market_kind(market) == "alternative_total"
 
+
+@pytest.mark.asyncio
+async def test_sports_odds_refresh_makes_request_for_discovered_supported_league(tmp_path):
+    requested = []
+
+    def handler(request):
+        requested.append(request)
+        return httpx.Response(200, json=[], headers={"x-requests-last": "1", "x-requests-remaining": "24"})
+
+    conn = state.connect(tmp_path / "odds.db")
+    market = {"ticker": "KXNFLGAME-EXAMPLE", "series_ticker": "KXNFLGAME",
+              "title": "Example matchup", "_paper_market_type": "moneyline"}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await update_market_references(conn, "test-key-not-logged", [market], client=client)
+    assert len(requested) == 1
+    assert requested[0].url.path.endswith("/sports/americanfootball_nfl/odds")
+    assert result["updated"] is True
+    assert result["sports"] == ["americanfootball_nfl"]
+    assert result["requests"][0]["credits"] == 1
+    conn.close()
 
