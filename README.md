@@ -48,10 +48,41 @@ Run automated tests:
 
 Sportsbook references use The Odds API v4 when `ODDS_API_KEY` is configured.
 The engine sends public odds GET requests only, tracks usage in SQLite, and
-defaults to a 15-credit UTC-day limit (450 credits in a 30-day month). The
-provider currently lists a 500-credit/month free plan. Paid tiers and
-historical odds are optional; nothing is purchased or enabled automatically.
-An unset key disables sportsbook snapshots, not the paper bot.
+defaults to a 15-credit UTC-day limit (450 credits in a 30-day month). Its
+current free plan is limited to 25 requests/day, NBA and MLB, and moneylines.
+Current published paid tiers are $29/month for broader sports with moneylines,
+spreads and totals, and $99/month for player props and expanded coverage.
+Those plans are not purchased or enabled automatically. An unset key disables
+sportsbook snapshots, not the paper bot.
+
+## Public reference feeds and source status
+
+The engine polls public, read-only Coinbase, Kraken, Binance.US, and Polymarket
+endpoints. Crypto spot candles are persisted and cross-venue aggregation is
+only exposed when at least two exchanges provide fresh observations. These
+feeds are contextual references; they do not submit orders or create trade
+probabilities by themselves. `/api/data-sources` reports the last actual
+connection checks and whether optional credentials are configured.
+
+The Odds API remains the sportsbook reference source, with automatic refresh
+on a 15-minute cadence and a persisted credit budget. If it is unconfigured,
+rate-limited, stale, or does not return the exact event, selection, line and
+two-book consensus, the bot leaves the sportsbook probability unavailable.
+There is no complete free backup for multi-book spreads, alternative lines,
+totals and player props. The optional `SPORTSDATAIO_API_KEY` is reported as
+configured status only; its injury and lineup feeds are not yet wired into
+signal recalculation. Its 30-day trial returns scrambled data and is unsuitable
+for predictions. Real-time injuries, lineups, and multi-book coverage require
+a separately licensed data subscription with quote-based pricing. No API
+subscription is purchased or required to run the paper bot.
+
+Injuries, confirmed lineups, availability/minutes restrictions, fatigue and
+blowout risk are not inferred from price movement. Those factors remain
+unavailable without an authorized, real data feed. The bot will not fill
+missing values with estimated odds, probabilities or payouts. Alternative
+lines and player props are requested only when supported by the configured
+odds provider and are matched on the actual market line; unmatched markets
+stay unmatched.
 
 The market matcher fails closed: both teams must be named in the Kalshi
 contract, the provider event must be unique, market type and exact numeric line
@@ -65,6 +96,7 @@ reference. Snapshots older than 15 minutes cannot be used for new combos.
 Dashboard endpoints:
 
 - `GET /api/sports/references` — fresh matched references and API usage.
+- `GET /api/data-sources` — last provider connection checks and optional key status.
 - `GET /api/sports/combos/listed` — observed public Kalshi combo listings.
 - `GET /api/sports/combos/performance` — recorded results by strategy and leg count.
 - `POST /api/sports/combos/simulate` — calculate an exact 2–25 leg combo.
@@ -105,4 +137,3 @@ learning tables are created additively at startup and persist on the same
 volume. The existing Docker image and restart policy use this storage path.
 
 The **Kalshi Bot Tests** workflow runs on pushes to `paper-upgrade`.
-
