@@ -59,10 +59,7 @@ class Settings(BaseSettings):
 
     @property
     def live_trading_allowed(self) -> bool:
-        return (
-            self.trading_mode == TradingMode.LIVE
-            and self.live_trading_ack.lower() == "yes"
-        )
+        return False
 
 
 def get_settings() -> Settings:
