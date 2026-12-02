@@ -99,6 +99,13 @@ def sports_market_kind(market: dict, series: dict | None = None) -> str | None:
     )
     if not looks_sports:
         return None
+    if any(word in combined for word in (
+        "player prop", "player points", "player rebounds", "player assists",
+        "player threes", "player strikeouts", "player passing", "player rushing",
+        "player receiving", "player shots", "player goals", "player saves",
+        "player to score", "player scorer", "player touchdowns",
+    )):
+        return "player_prop"
     if any(word in combined for word in ("alternate spread", "alt spread", "altspread", "alternative spread")):
         return "alternative_spread"
     if any(word in combined for word in ("spread", "run line", "puck line", "point line")):
@@ -410,6 +417,8 @@ async def discover_fifteen_minute_markets(
         is_crypto_market(m)
         for m in results
     )
+    btc_count = sum("btc" in _market_text(m) or "bitcoin" in _market_text(m) for m in results)
+    eth_count = sum("eth" in _market_text(m) or "ethereum" in _market_text(m) for m in results)
 
     print(
         f"Crypto candidates: {crypto_count}"
@@ -418,6 +427,7 @@ async def discover_fifteen_minute_markets(
         f"Other candidates: "
         f"{len(results) - crypto_count}"
     )
+    print(f"BTC/Bitcoin candidates: {btc_count}; ETH/Ethereum candidates: {eth_count}")
 
     for market in results[:50]:
         category = (
@@ -939,4 +949,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
