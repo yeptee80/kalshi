@@ -19,7 +19,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from kalshi_bot.config import DB_PATH, PROJECT_ROOT
+from kalshi_bot.config import DB_PATH, PROJECT_ROOT, get_settings
 from kalshi_bot.execution import state as execution_state
 from kalshi_bot.strategies.sports_combo import (
     combo_learning,
@@ -208,9 +208,41 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         for row in rows:
             row["bookmakers"] = json.loads(row["bookmakers"] or "[]")
             row["reference"] = json.loads(row["raw_json"] or "{}")
+            try:
+                age = (dt.datetime.now(dt.UTC) - dt.datetime.fromisoformat(row["observed_at"].replace("Z", "+00:00"))).total_seconds()
+            except (TypeError, ValueError):
+                age = None
+            row["age_seconds"] = max(0, int(age)) if age is not None else None
+            row["is_stale"] = age is None or age > 900
             del row["raw_json"]
         usage = _query(db, "SELECT usage_day,credits_used FROM bot_sports_api_usage ORDER BY usage_day DESC LIMIT 1")
         return {"references": rows, "latest_api_usage": usage[0] if usage else None}
+
+    @app.get("/api/data-sources")
+    def api_data_sources() -> dict:
+        """Report persisted connection checks separately from configured keys."""
+        health = _query(db, "SELECT source,checked_at,status,detail FROM bot_external_source_health ORDER BY source")
+        checked = {row["source"]: row for row in health}
+        public_sources = ["coinbase:BTC", "coinbase:ETH", "kraken:BTC", "kraken:ETH",
+                          "binance_us:BTC", "binance_us:ETH", "polymarket", "the_odds_api"]
+        settings = get_settings()
+        configured = {
+            "the_odds_api": bool(settings.odds_api_key),
+            "sportsdataio": bool(settings.sportsdataio_api_key),
+        }
+        return {
+            "public_read_only_feeds": ["coinbase", "kraken", "binance_us", "polymarket"],
+            "connection_checks": [checked.get(source, {
+                "source": source, "checked_at": None, "status": "not_checked",
+                "detail": "No live connection result has been recorded yet",
+            }) for source in public_sources],
+            "configured_credentials": configured,
+            "sports_availability": {
+                "status": "not_connected",
+                "required_for_injuries_lineups_and_player_availability": "authorized sports data feed and supported API key",
+                "note": "No injury, lineup, minutes restriction, fatigue, or player availability claims are used without a real authorized feed.",
+            },
+        }
 
     @app.get("/api/sports/combos/listed")
     def api_sports_combos_listed(limit: int = 100) -> dict:
@@ -446,4 +478,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
