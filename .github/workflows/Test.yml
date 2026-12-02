@@ -39,3 +39,7 @@ jobs:
           LIVE_TRADING_ACK: "no"
         run: |
           python -m pytest -q
+
+      - name: Smoke-check public read-only data feeds
+        continue-on-error: true
+        run: python scripts/verify_public_feeds.py
