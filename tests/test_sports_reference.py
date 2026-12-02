@@ -94,7 +94,9 @@ async def test_sports_odds_refresh_makes_request_for_discovered_supported_league
     market = {"ticker": "KXNFLGAME-EXAMPLE", "series_ticker": "KXNFLGAME",
               "title": "Example matchup", "_paper_market_type": "moneyline"}
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        empty = await update_market_references(conn, "test-key-not-logged", [], client=client)
         result = await update_market_references(conn, "test-key-not-logged", [market], client=client)
+    assert empty["reason"] == "no supported sports markets"
     assert len(requested) == 1
     assert requested[0].url.path.endswith("/sports/americanfootball_nfl/odds")
     assert result["updated"] is True
