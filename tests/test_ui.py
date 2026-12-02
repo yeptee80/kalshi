@@ -112,6 +112,13 @@ def test_sports_reference_and_combo_views_degrade_cleanly(client: TestClient) ->
     }
 
 
+def test_data_sources_distinguishes_unchecked_from_connected(client: TestClient) -> None:
+    body = client.get("/api/data-sources").json()
+    assert body["connection_checks"][0]["status"] == "not_checked"
+    assert body["configured_credentials"]["the_odds_api"] is False
+    assert body["sports_availability"]["status"] == "not_connected"
+
+
 def test_combo_simulation_requires_fresh_sourced_legs_and_persists_paper_only(db_path: Path, client: TestClient) -> None:
     conn = execution_state.connect(db_path)
     observed = dt.datetime.now(dt.UTC).isoformat()
@@ -279,4 +286,3 @@ def test_index_served(client: TestClient) -> None:
     assert "KALSHI" in r.text
     assert client.get("/app.js").status_code == 200
     assert client.get("/style.css").status_code == 200
-
