@@ -310,11 +310,11 @@ def test_live_executor_allows_demo_base(conn):
     assert ex.mode == "demo"
 
 
-def test_live_executor_allows_prod_with_full_ack(conn):
+def test_live_executor_refuses_prod_even_with_full_ack(conn):
     settings = make_settings(trading_mode="live", live_trading_ack="yes")
-    assert settings.live_trading_allowed
-    ex = LiveExecutor(FakeClient(base_url=PROD_BASE), conn, settings, mode="live")
-    assert ex.mode == "live"
+    assert not settings.live_trading_allowed
+    with pytest.raises(RuntimeError, match="REFUSED"):
+        LiveExecutor(FakeClient(base_url=PROD_BASE), conn, settings, mode="live")
 
 
 def test_live_executor_refuses_demo_base_in_live_mode(conn):
