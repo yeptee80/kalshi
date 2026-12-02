@@ -380,10 +380,10 @@ async def update_market_references(
             active_sports[sport] += 1
     sports = sorted(active_sports, key=lambda key: (-active_sports[key], key))
     if not sports:
-        state.set_status(conn, "sports_odds_last_refresh", now.isoformat())
-        conn.commit()
         if own_client:
             await client.aclose()
+        # A scan with no sports markets is not a provider refresh. Do not start
+        # the 15-minute cooldown: a sports event may enter the next market scan.
         return {"updated": False, "reason": "no supported sports markets", "credits_used": credits_used,
                 "sports": [], "requests": [], "sports_market_candidates": 0}
 
