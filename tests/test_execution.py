@@ -278,6 +278,12 @@ def test_legacy_false_daily_halt_clears_only_after_ledger_proves_error(conn):
     assert state.get_status(conn, "halt_reason") == ""
     assert state.get_status(conn, "kill_switch_original_halt_reason") == "daily loss limit breached"
     assert '"proven": true' in state.get_status(conn, "kill_switch_recovery_check")
+    state.set_status(conn, "daily_pnl", "-14.84")
+    assert rm.check(sig_yes(), price=0.94).allowed
+    state.set_status(conn, "daily_pnl", "-100.00")
+    assert not rm.check(sig_yes(), price=0.94).allowed
+    assert state.get_status(conn, "kill_switch") == "on"
+    assert state.get_status(conn, "kill_switch_trigger_type") == "daily_loss"
 
 
 def test_genuine_historical_daily_breach_stays_latched_after_recovery(conn):
