@@ -352,6 +352,40 @@ async def discover_fifteen_minute_markets(
     seen_cursors = set()
     observed: dict[str, dict] = {}
     rejection_reasons = Counter()
+    now_ts = int(dt.datetime.now(dt.UTC).timestamp())
+    close_window_pages = 0
+    close_window_markets = 0
+    # Restore the original scanner's efficient all-category short-market lane.
+    # The close-time window is intentionally not combined with status=open;
+    # Kalshi's API can omit markets when those filters are combined.
+    close_cursor = None
+    close_seen_cursors = set()
+    for _ in range(max_pages):
+        response = await client.get_markets(
+            min_close_ts=now_ts,
+            max_close_ts=now_ts + 15 * 60,
+            limit=1000,
+            cursor=close_cursor,
+        )
+        batch = response.get("markets", [])
+        close_window_pages += 1
+        close_window_markets += len(batch)
+        for market in batch:
+            ticker = market.get("ticker")
+            if ticker:
+                observed[ticker] = market
+            else:
+                rejection_reasons["missing_ticker"] += 1
+        next_cursor = response.get("cursor")
+        if not next_cursor or not batch:
+            break
+        if next_cursor in close_seen_cursors:
+            rejection_reasons["repeated_close_window_cursor"] += 1
+            break
+        close_seen_cursors.add(next_cursor)
+        close_cursor = next_cursor
+    close_window_page_limit_hit = bool(close_cursor)
+
     while pages < max_pages:
         response = await client.get_markets(
             status="open",
@@ -388,6 +422,7 @@ async def discover_fifteen_minute_markets(
     targeted_series.update(ticker for ticker, series in series_lookup.items()
                            if is_fifteen_minute_series(series))
     targeted_pages = 0
+    targeted_series_counts = {}
     for series_ticker in sorted(targeted_series):
         cursor = None
         seen_series_cursors = set()
@@ -396,6 +431,7 @@ async def discover_fifteen_minute_markets(
                                                 limit=1000, cursor=cursor)
             batch = response.get("markets", [])
             targeted_pages += 1
+            targeted_series_counts[series_ticker] = targeted_series_counts.get(series_ticker, 0) + len(batch)
             for market in batch:
                 ticker = market.get("ticker")
                 if ticker:
@@ -498,7 +534,12 @@ async def discover_fifteen_minute_markets(
     report = {"total_discovered": total_discovered, "filtered": filtered_count,
               "eligible": len(results), "rejection_reasons": dict(rejection_reasons),
               "global_pages": pages, "targeted_15m_pages": targeted_pages,
-              "page_limit_hit": global_page_limit_hit, "series_lookup_error": series_error,
+              "close_window_pages": close_window_pages,
+              "close_window_markets": close_window_markets,
+              "close_window_page_limit_hit": close_window_page_limit_hit,
+              "targeted_series_counts": targeted_series_counts,
+              "page_limit_hit": global_page_limit_hit or close_window_page_limit_hit,
+              "series_lookup_error": series_error,
               "category_counts": dict(Counter(m.get("_paper_category") or "Uncategorized" for m in observed.values()))}
     try:
         client.last_market_discovery_report = report
