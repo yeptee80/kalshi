@@ -17,7 +17,8 @@ class PagedMarketClient:
             {"ticker": "KXNFLGAME", "category": "Sports"},
         ]
 
-    async def get_markets(self, *, series_ticker=None, status=None, limit=1000, cursor=None):
+    async def get_markets(self, *, series_ticker=None, status=None, min_close_ts=None,
+                          max_close_ts=None, limit=1000, cursor=None):
         self.requests.append((series_ticker, cursor))
         if series_ticker == "KXBTC15M":
             return {"markets": [market("KXBTC15M-BTC-YES"), market("KXBTC15M-BTC-NO")], "cursor": None}
