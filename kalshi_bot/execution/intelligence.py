@@ -260,24 +260,67 @@ def predict_yes(model: dict | None, features: dict) -> float | None:
 
 
 def fit_from_database(conn: sqlite3.Connection, active: dict | None = None) -> dict:
+    return train_candidate(training_samples_from_database(conn), active)
+
+
+def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
+    """Return observed feature samples plus exact, verified legacy settlements.
+
+    Legacy rows have no stored order-book features, so only their ledger-derived
+    YES price is populated; the classifier's fixed missing-value defaults are
+    used for other dimensions. No historical price or result is inferred.
+    """
+    samples = []
+    seen = set()
     rows = conn.execute(
         "SELECT ticker,resolved_at,features_json,result FROM bot_market_feature_samples "
         "WHERE result IN ('yes','no') ORDER BY resolved_at,ticker"
     ).fetchall()
-    samples = []
     for row in rows:
         try:
             features = json.loads(row["features_json"])
             features["__result"] = row["result"]
             samples.append((row["ticker"], row["resolved_at"] or "", json.dumps(features)))
+            seen.add(str(row["ticker"]))
         except (TypeError, ValueError, json.JSONDecodeError):
             continue
-    return train_candidate(samples, active)
+    settlements = conn.execute(
+        "SELECT ticker,ts,result,contracts,cost_basis FROM bot_settlements "
+        "WHERE mode='paper' AND result IN ('yes','no') ORDER BY ts,ticker,rowid"
+    ).fetchall()
+    for row in settlements:
+        ticker = str(row["ticker"] or "")
+        if not ticker or ticker in seen:
+            continue
+        try:
+            qty = float(row["contracts"])
+            basis = float(row["cost_basis"])
+            if abs(qty) < 1e-9:
+                continue
+            # Settlement cost_basis encodes the actual YES basis for both
+            # long directions. Reject corrupt or impossible values.
+            yes_mid = basis / qty if qty > 0 else 1.0 + basis / qty
+            if not math.isfinite(yes_mid) or not 0.0 < yes_mid < 1.0:
+                continue
+            features = {name: None for name in FEATURE_NAMES}
+            features["mid"] = yes_mid
+            features["__result"] = str(row["result"])
+            samples.append((ticker, str(row["ts"] or ""), json.dumps(features)))
+            seen.add(ticker)
+        except (TypeError, ValueError, ZeroDivisionError):
+            continue
+    samples.sort(key=lambda item: (item[1], item[0]))
+    return samples
 
 
 def market_feature_report(conn: sqlite3.Connection) -> dict:
     total = conn.execute("SELECT COUNT(*) FROM bot_market_feature_samples").fetchone()[0]
     labeled = conn.execute("SELECT COUNT(*) FROM bot_market_feature_samples WHERE result IN ('yes','no')").fetchone()[0]
-    return {"feature_markets_recorded": int(total), "resolved_training_markets": int(labeled),
+    legacy = conn.execute(
+        "SELECT COUNT(*) FROM bot_settlements WHERE mode='paper' AND result IN ('yes','no')"
+    ).fetchone()[0]
+    return {"feature_markets_recorded": int(total), "resolved_feature_markets": int(labeled),
+            "verified_legacy_settlement_markets": int(legacy),
+            "resolved_training_markets": len(training_samples_from_database(conn)),
             "minimum_model_samples": MODEL_MIN_SAMPLES}
 

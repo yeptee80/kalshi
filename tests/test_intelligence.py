@@ -6,7 +6,7 @@ import asyncio
 from kalshi_bot.execution import state
 from kalshi_bot.execution.intelligence import (
     FEATURE_NAMES, extract_market_features, predict_yes, record_feature_sample,
-    resolve_feature_sample, train_candidate,
+    resolve_feature_sample, train_candidate, training_samples_from_database,
 )
 from kalshi_bot.execution.util import parse_orderbook
 
@@ -52,6 +52,31 @@ def test_feature_samples_persist_and_get_labeled_once(tmp_path):
     assert resolve_feature_sample(conn, "KXBTC15M-SAMPLE", "yes") is True
     assert resolve_feature_sample(conn, "KXBTC15M-SAMPLE", "no") is False
     assert conn.execute("SELECT result FROM bot_market_feature_samples").fetchone()[0] == "yes"
+    conn.close()
+
+
+def test_verified_legacy_settlements_seed_training_without_changing_ledger(tmp_path):
+    conn = state.connect(tmp_path / "legacy-training.db")
+    conn.execute(
+        "INSERT INTO bot_settlements(ts,mode,strategy,ticker,contracts,result,payout,cost_basis,realized_pnl) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        ("2026-11-01T00:00:00+00:00", "paper", "legacy", "KXLEGACY-YES", 10, "yes", 10, 4, 6),
+    )
+    conn.execute(
+        "INSERT INTO bot_settlements(ts,mode,strategy,ticker,contracts,result,payout,cost_basis,realized_pnl) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        ("2026-11-02T00:00:00+00:00", "paper", "legacy", "KXLEGACY-NO", -10, "no", 10, 3, 7),
+    )
+    conn.commit()
+    before = conn.execute("SELECT COUNT(*) FROM bot_settlements").fetchone()[0]
+    samples = training_samples_from_database(conn)
+    assert len(samples) == 2
+    by_ticker = {ticker: json.loads(raw) for ticker, _, raw in samples}
+    assert by_ticker["KXLEGACY-YES"]["mid"] == 0.4
+    assert by_ticker["KXLEGACY-YES"]["__result"] == "yes"
+    assert by_ticker["KXLEGACY-NO"]["mid"] == 0.7
+    assert by_ticker["KXLEGACY-NO"]["__result"] == "no"
+    assert conn.execute("SELECT COUNT(*) FROM bot_settlements").fetchone()[0] == before
     conn.close()
 
 

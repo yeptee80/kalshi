@@ -36,6 +36,7 @@ from kalshi_bot.execution import settle
 from kalshi_bot.execution.intelligence import (
     extract_market_features, market_feature_report,
     predict_yes, record_feature_sample, resolve_feature_sample,
+    training_samples_from_database,
 )
 from kalshi_bot.execution.shadow import (
     observe_shadow_quotes,
@@ -316,24 +317,14 @@ class ExecutionEngine:
                     active = json.loads(active_raw)
                 except (TypeError, ValueError):
                     active = {}
-                sample_count = int(self.conn.execute(
-                    "SELECT COUNT(*) FROM bot_market_feature_samples WHERE result IN ('yes','no')"
-                ).fetchone()[0])
+                existing_samples = training_samples_from_database(self.conn)
+                sample_count = len(existing_samples)
                 last_count = int(state.get_status(self.conn, "adaptive_model_last_sample_count", "-1") or -1)
                 if sample_count > last_count:
                     # SQLite reads stay on the event-loop thread; only the pure
                     # CPU fit moves to the worker thread.
-                    rows = [(r["ticker"], r["resolved_at"] or "", r["features_json"], r["result"])
-                            for r in self.conn.execute(
-                                "SELECT ticker,resolved_at,features_json,result FROM bot_market_feature_samples "
-                                "WHERE result IN ('yes','no') ORDER BY resolved_at,ticker")]
-                    serializable = []
-                    for ticker, resolved_at, payload, result in rows:
-                        values = json.loads(payload)
-                        values["__result"] = result
-                        serializable.append((ticker, resolved_at, json.dumps(values)))
                     from kalshi_bot.execution.intelligence import train_candidate
-                    result = await asyncio.to_thread(train_candidate, serializable, active or None)
+                    result = await asyncio.to_thread(train_candidate, existing_samples, active or None)
                     state.set_status(self.conn, "adaptive_market_model_training", json.dumps(result, sort_keys=True))
                     state.set_status(self.conn, "adaptive_model_last_sample_count", str(sample_count))
                     if result.get("status") == "activated":
