@@ -22,11 +22,11 @@ from collections import Counter
 from kalshi_bot.api.client import PROD_BASE, KalshiClient
 from kalshi_bot.backtest.runner import load_context
 from kalshi_bot.config import Settings, get_settings
-from kalshi_bot.data.collector import collect_markets, discover_fifteen_minute_markets
 from kalshi_bot.data.external.sports_reference import update_market_references
 from kalshi_bot.data.external.market_sources import refresh_public_market_sources
 from kalshi_bot.data.store import dollars
 from kalshi_bot.execution import state
+from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
 from kalshi_bot.execution.paper import PaperExecutor
 from kalshi_bot.execution.risk import RiskManager
 from kalshi_bot.execution import settle
@@ -94,6 +94,9 @@ class ExecutionEngine:
         self.executor = executor
         self.conn = conn if conn is not None else state.connect()
         self.interval = interval
+        self.discovery = IncrementalMarketDiscovery(client, self.conn)
+        self.client.discovery_paused = False
+        self._cycle_number = int(state.get_status(self.conn, "paper_cycle_count", "0") or 0)
 
         self.risk = RiskManager(
             settings,
@@ -132,6 +135,7 @@ class ExecutionEngine:
             self.conn, "mode", "paper"
         )
 
+        discovery_task = asyncio.create_task(self.discovery.run(self._stop), name="paper-market-discovery")
         try:
             while not self._stop.is_set():
                 try:
@@ -153,12 +157,24 @@ class ExecutionEngine:
                         timeout=self.interval,
                     )
         finally:
+            discovery_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await discovery_task
             state.set_status(
                 self.conn, "engine_running", "false"
             )
             log.info("paper engine stopped")
 
     async def cycle(self) -> None:
+        # Reserve the shared Kalshi request lane for live positions, open orders,
+        # and this cycle's paper decisions. Background catalog work yields here.
+        self.client.discovery_paused = True
+        try:
+            await self._cycle_impl()
+        finally:
+            self.client.discovery_paused = False
+
+    async def _cycle_impl(self) -> None:
         now = dt.datetime.now(dt.UTC)
 
         state.set_status(
@@ -173,11 +189,9 @@ class ExecutionEngine:
 
         # Settle resolved simulated positions.
         try:
-            settled = await settle.settle_open_positions(
-                self.client,
-                self.conn,
-                "paper",
-            )
+            settled = await asyncio.wait_for(settle.settle_open_positions(
+                self.client, self.conn, "paper",
+            ), timeout=8.0)
             if settled:
                 self.executor.cash += sum(
                     r.payout for r in settled
@@ -189,22 +203,13 @@ class ExecutionEngine:
         except Exception:
             log.exception("settlement step failed")
 
-        # Fetch open markets from configured series.
-        markets: list[dict] = []
-
-        for series_ticker in self.series:
-            try:
-                if series_ticker == "AUTO":
-                    markets.extend(await discover_fifteen_minute_markets(
-                        self.client, self.conn, max_pages=10,
-                        include_supported_sports=True,
-                    ))
-                else:
-                    markets.extend(await collect_markets(self.client, self.conn, series_ticker, status="open"))
-            except Exception:
-                log.exception("market scan failed for %s", series_ticker)
-
-        markets = list({m["ticker"]: m for m in markets}.values())
+        # Trade from the latest persisted/cache snapshot. Discovery runs in its
+        # own task, so a full catalog scan can never gate this paper cycle.
+        positions = state.get_positions(self.conn, "paper")
+        resting = state.load_resting_orders(self.conn)
+        required_tickers = set(positions) | {str(row.get("ticker")) for row in resting if row.get("ticker")}
+        markets = self.discovery.cycle_batch(required_tickers, limit=40)
+        markets = list({m["ticker"]: m for m in markets if m.get("ticker")}.values())
         market_counts = Counter(
             m.get("_paper_market_type", "other") for m in markets
         )
@@ -221,7 +226,7 @@ class ExecutionEngine:
             len(markets), dict(market_counts), len(crypto_markets), len(crypto_15m),
             [m.get("ticker") for m in crypto_markets[:20]],
         )
-        discovery_report = getattr(self.client, "last_market_discovery_report", None)
+        discovery_report = dict(self.discovery.report)
         if discovery_report:
             state.set_status(self.conn, "market_discovery_report",
                              json.dumps(discovery_report, sort_keys=True))
@@ -251,13 +256,14 @@ class ExecutionEngine:
 
         # Read-only public exchange/cross-market data; no credentials or orders.
         try:
-            external_status = await refresh_public_market_sources(self.conn)
+            external_status = await asyncio.wait_for(refresh_public_market_sources(self.conn), timeout=8.0)
             if external_status.get("updated"):
                 log.info("external public data refresh: %s", external_status.get("sources"))
         except Exception:
             log.exception("external public data refresh failed; continuing paper scan")
 
-        await self._refresh_listed_combo_markets()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._refresh_listed_combo_markets(), timeout=5.0)
         try:
             combo_settlements = await settle_simulated_combos(self.conn, self.client)
             if combo_settlements["resolved_legs"]:
@@ -269,10 +275,10 @@ class ExecutionEngine:
         # are skipped unless the user supplies their own API key.
         if self.settings.odds_api_key:
             try:
-                odds_status = await update_market_references(
+                odds_status = await asyncio.wait_for(update_market_references(
                     self.conn, self.settings.odds_api_key, markets,
                     daily_credit_limit=self.settings.sports_odds_daily_credits,
-                )
+                ), timeout=8.0)
                 log.info(
                     "sportsbook refresh: status=%s reason=%s sports_market_candidates=%d sports_requested=%d api_calls=%d "
                     "matched_markets=%d credits_used_today=%s daily_credit_limit=%d",
@@ -319,17 +325,18 @@ class ExecutionEngine:
         states: list[MarketState] = []
         marks: dict[str, float] = {}
 
+        book_failures = Counter()
         for market in markets:
             ticker = market["ticker"]
 
             try:
-                book = parse_orderbook(
-                    await self.client.get_orderbook(ticker)
-                )
-            except Exception:
+                book = parse_orderbook(await asyncio.wait_for(self.client.get_orderbook(ticker), timeout=5.0))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                book_failures[type(exc).__name__] += 1
                 log.warning(
-                    "orderbook fetch failed for %s",
-                    ticker,
+                    "paper orderbook unavailable for %s (%s)", ticker, type(exc).__name__,
                 )
                 continue
 
@@ -341,6 +348,8 @@ class ExecutionEngine:
             if book.best_bid is not None:
                 marks[ticker] = book.best_bid
 
+            if market.get("_paper_position_only"):
+                continue
             states.append(
                 MarketState(
                     ticker=ticker,
@@ -537,14 +546,25 @@ class ExecutionEngine:
                         n_shadow_signals += 1
 
         diagnostics = {
+            "cycle_number": self._cycle_number + 1,
+            "completed_at": now_iso(),
             "markets": len(markets),
             "books": len(books),
+            "orderbook_failures": dict(book_failures),
+            "discovery": dict(self.discovery.report),
             "active_signals": n_signals,
+            "opportunities": n_signals + n_shadow_signals,
             "paper_actions": n_acted,
+            "simulated_trades": n_acted,
             "new_shadow_signals": n_shadow_signals,
             "parallel_shadow_strategies": len(self.shadow_strategies),
             "risk_block_reasons": dict(risk_blocks),
             "no_signal_by_strategy": dict(no_signal_counts),
+            "learning": {
+                strategy.name: state.strategy_learning(self.conn, strategy.name)
+                for strategy in self.strategies + self.shadow_strategies
+            },
+            "api_request_stats": dict(getattr(self.client, "request_stats", {})),
             "risk_limits": {
                 "protected_reserve_rate": 0.20,
                 "per_trade_rate_of_available": 0.03,
@@ -554,11 +574,15 @@ class ExecutionEngine:
         }
         state.set_status(self.conn, "paper_cycle_diagnostics", json.dumps(diagnostics, sort_keys=True))
         state.set_status(self.conn, "shadow_strategy_performance", json.dumps(shadow_performance(self.conn), sort_keys=True))
+        self._cycle_number += 1
+        state.set_status(self.conn, "paper_cycle_count", str(self._cycle_number))
+        state.set_status(self.conn, "paper_last_completed_cycle", json.dumps(diagnostics, sort_keys=True))
 
         log.info(
-            "paper cycle: %d markets, %d books, "
+            "paper cycle completed #%d: %d cached markets, %d books, "
             "%d signals, %d simulated actions, %d new shadow observations, "
             "equity=%.2f daily_pnl=%.2f%s",
+            self._cycle_number,
             len(markets),
             len(books),
             n_signals,

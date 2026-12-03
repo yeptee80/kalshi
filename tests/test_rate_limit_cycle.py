@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import asyncio
+import time
+
+import httpx
+import pytest
+
+from kalshi_bot.api.client import KalshiAPIError, KalshiClient
+from kalshi_bot.config import Settings
+from kalshi_bot.execution import state
+from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+from kalshi_bot.execution.engine import ExecutionEngine
+from kalshi_bot.execution.paper import PaperExecutor
+
+
+@pytest.mark.asyncio
+async def test_429_retries_honor_shared_backoff_and_recover():
+    calls = 0
+
+    def handler(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"}, json={"error": "slow down"})
+        return httpx.Response(200, json={"ok": True})
+
+    client = KalshiClient(requests_per_second=1000, retry_base_seconds=0.001)
+    await client._client.aclose()
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=1)
+    try:
+        assert await client._request("GET", "/test") == {"ok": True}
+        assert calls == 2
+        assert client.request_stats == {"requests": 2, "rate_limited": 1, "retries": 1}
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cycle_completes_while_background_discovery_is_slow(monkeypatch, tmp_path):
+    conn = state.connect(tmp_path / "cycle.db")
+
+    class Client:
+        base_url = "paper"
+        request_stats = {"requests": 1, "rate_limited": 1, "retries": 3}
+
+        async def get_orderbook(self, ticker, depth=20):
+            raise KalshiAPIError(429, "rate limited")
+
+    client = Client()
+    executor = PaperExecutor(client, conn, starting_cash=1000.0)
+    settings = Settings(_env_file=None, trading_mode="paper", live_trading_ack="no")
+    engine = ExecutionEngine(settings, "paper", [], ["AUTO"], client, executor, conn=conn)
+    engine.discovery.market_cache["KXBTC15M-TEST"] = {
+        "ticker": "KXBTC15M-TEST", "series_ticker": "KXBTC15M",
+        "status": "open", "close_time": "2099-01-01T00:15:00Z",
+        "_paper_market_type": "15_minute",
+    }
+
+    async def slow_settle(*args):
+        return []
+
+    async def no_source(*args):
+        return {"updated": False, "sources": []}
+
+    async def no_combos(*args):
+        return {"resolved_legs": 0}
+
+    async def never_finishing_discovery(stop):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr("kalshi_bot.execution.engine.settle.settle_open_positions", slow_settle)
+    monkeypatch.setattr("kalshi_bot.execution.engine.refresh_public_market_sources", no_source)
+    monkeypatch.setattr("kalshi_bot.execution.engine.settle_simulated_combos", no_combos)
+    monkeypatch.setattr(engine, "_refresh_listed_combo_markets", no_combos)
+    monkeypatch.setattr(engine.discovery, "run", never_finishing_discovery)
+
+    task = asyncio.create_task(engine.discovery.run(asyncio.Event()))
+    started = time.monotonic()
+    await asyncio.wait_for(engine.cycle(), timeout=2.0)
+    elapsed = time.monotonic() - started
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert elapsed < 2.0
+    assert state.get_status(conn, "paper_cycle_count") == "1"
+    assert state.get_status(conn, "paper_last_completed_cycle")
+    assert engine.client.discovery_paused is False
+    import json
+    report = json.loads(state.get_status(conn, "paper_last_completed_cycle"))
+    assert report["orderbook_failures"] == {"KalshiAPIError": 1}
+    conn.close()
+
+
+def test_discovery_prioritizes_btc_eth_then_rotates_other_markets(tmp_path):
+    # In-memory DB keeps this test independent of any existing Railway state.
+    from kalshi_bot.execution import state as execution_state
+
+    db = execution_state.connect(tmp_path / "discovery.db")
+
+    class Client:
+        pass
+
+    discovery = IncrementalMarketDiscovery(Client(), db)
+    discovery.market_cache = {
+        "KXOTHER-OLD": {"ticker": "KXOTHER-OLD", "_paper_market_type": "15_minute", "volume": 1},
+        "KXBTC15M-NEW": {"ticker": "KXBTC15M-NEW", "series_ticker": "KXBTC15M", "_paper_market_type": "15_minute", "_paper_newly_opened": True, "volume": 1},
+        "KXSPORTS-1": {"ticker": "KXSPORTS-1", "_paper_market_type": "moneyline", "volume": 100},
+        "KXETH15M-NEW": {"ticker": "KXETH15M-NEW", "series_ticker": "KXETH15M", "_paper_market_type": "15_minute", "_paper_newly_opened": True, "volume": 1},
+    }
+    picked = discovery.cycle_batch(set(), limit=3)
+    assert [row["ticker"] for row in picked[:2]] == ["KXBTC15M-NEW", "KXETH15M-NEW"]
+    assert len(picked) == 3
+    db.close()

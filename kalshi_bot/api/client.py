@@ -7,7 +7,10 @@ parsed from the ``*_dollars`` string fields alongside legacy cent integers.
 from __future__ import annotations
 
 import asyncio
+import email.utils
+import datetime as dt
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -32,7 +35,9 @@ class KalshiClient:
         api_key_id: str | None = None,
         private_key_path: Path | str | None = None,
         base_url: str = PROD_BASE,
-        requests_per_second: float = 8.0,
+        requests_per_second: float = 3.0,
+        retry_base_seconds: float = 0.5,
+        retry_max_seconds: float = 20.0,
     ):
         if api_key_id or private_key_path:
             raise RuntimeError(
@@ -42,8 +47,12 @@ class KalshiClient:
         # Ignore ambient proxy variables: this client only reads public market data,
         # and some runtimes inject SOCKS proxies without the optional socksio package.
         self._client = httpx.AsyncClient(timeout=30.0, trust_env=False)
-        self._min_interval = 1.0 / requests_per_second
+        self._min_interval = 1.0 / max(0.1, requests_per_second)
+        self._retry_base_seconds = max(0.001, retry_base_seconds)
+        self._retry_max_seconds = max(self._retry_base_seconds, retry_max_seconds)
         self._last_request = 0.0
+        self._backoff_until = 0.0
+        self.request_stats = {"requests": 0, "rate_limited": 0, "retries": 0}
         self._throttle_lock = asyncio.Lock()
 
     async def aclose(self) -> None:
@@ -62,24 +71,68 @@ class KalshiClient:
             raise RuntimeError(
                 "REFUSED: this paper-only client permits public market-data GETs only"
             )
-        async with self._throttle_lock:
-            wait = self._min_interval - (time.monotonic() - self._last_request)
-            if wait > 0:
-                await asyncio.sleep(wait)
-            self._last_request = time.monotonic()
-
         url = self.base_url + path
+        last_response = None
         for attempt in range(4):
-            resp = await self._client.request(
-                method, url, params=params, json=json
-            )
-            if resp.status_code == 429 or resp.status_code >= 500:
-                await asyncio.sleep(0.5 * 2**attempt)
+            await self._wait_for_slot()
+            try:
+                resp = await self._client.request(
+                    method, url, params=params, json=json
+                )
+                self.request_stats["requests"] += 1
+            except httpx.TransportError:
+                if attempt == 3:
+                    raise
+                self.request_stats["retries"] += 1
+                await self._set_backoff(attempt)
                 continue
+            last_response = resp
+            if resp.status_code == 429 or resp.status_code >= 500:
+                self.request_stats["retries"] += int(attempt < 3)
+                if resp.status_code == 429:
+                    self.request_stats["rate_limited"] += 1
+                retry_after = self._retry_after_seconds(resp)
+                await self._set_backoff(attempt, retry_after)
+                if attempt < 3:
+                    continue
+                break
             if resp.status_code >= 400:
                 raise KalshiAPIError(resp.status_code, resp.text)
             return resp.json()
-        raise KalshiAPIError(resp.status_code, resp.text)
+        if last_response is not None:
+            raise KalshiAPIError(last_response.status_code, last_response.text)
+        raise KalshiAPIError(503, "request failed after retries")
+
+    async def _wait_for_slot(self) -> None:
+        """One shared pacing gate and Retry-After backoff for every endpoint."""
+        async with self._throttle_lock:
+            now = time.monotonic()
+            wait = max(self._backoff_until - now, self._min_interval - (now - self._last_request), 0.0)
+            if wait:
+                await asyncio.sleep(wait)
+            self._last_request = time.monotonic()
+
+    async def _set_backoff(self, attempt: int, retry_after: float | None = None) -> None:
+        exponential = min(self._retry_max_seconds, self._retry_base_seconds * (2 ** attempt))
+        delay = min(self._retry_max_seconds, max(exponential, retry_after or 0.0))
+        async with self._throttle_lock:
+            self._backoff_until = max(self._backoff_until, time.monotonic() + delay)
+
+    @staticmethod
+    def _retry_after_seconds(resp: httpx.Response) -> float | None:
+        value = resp.headers.get("Retry-After")
+        if not value:
+            return None
+        try:
+            return max(0.0, float(value))
+        except ValueError:
+            try:
+                retry_at = email.utils.parsedate_to_datetime(value)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=dt.UTC)
+                return max(0.0, (retry_at - dt.datetime.now(dt.UTC)).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                return None
 
     # -- public market data ---------------------------------------------------
 
