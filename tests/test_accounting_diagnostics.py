@@ -150,3 +150,23 @@ def test_atomic_partial_exit_tracks_remaining_entry_fees_and_learning(tmp_path):
     assert round(float(details["exit_fees_allocated"]), 6) == exit_fee
     assert details["loss_analysis"] == "profitable_close"
     conn.close()
+
+
+def test_legacy_open_position_fee_basis_backfills_only_from_unclosed_fills(tmp_path):
+    path = tmp_path / "legacy-fee-basis.db"
+    conn = state.connect(path)
+    conn.execute(
+        "INSERT INTO bot_positions(ticker,mode,contracts,avg_price,strategy,updated_at) "
+        "VALUES('KXLEGACY','paper',10,0.4,'legacy','2026-12-01T00:00:00Z')"
+    )
+    conn.execute(
+        "INSERT INTO bot_fills(ts,mode,strategy,ticker,side,contracts,price,fee,order_id) "
+        "VALUES('2026-12-01T00:00:00Z','paper','legacy','KXLEGACY','yes',10,0.4,0.07,'legacy-entry')"
+    )
+    conn.commit()
+    conn.close()
+
+    reopened = state.connect(path)
+    position = state.get_positions(reopened, "paper")["KXLEGACY"]
+    assert position["entry_fee_remaining"] == 0.07
+    reopened.close()

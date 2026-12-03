@@ -323,6 +323,37 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     if "entry_fee_remaining" not in position_columns:
         conn.execute("ALTER TABLE bot_positions ADD COLUMN entry_fee_remaining REAL NOT NULL DEFAULT 0")
         conn.commit()
+    # Backfill fee basis only when the recorded fill history makes it exact:
+    # there must be entry fills after the last settlement and no prior close
+    # fill for that ticker in the same position epoch. Ambiguous legacy rows
+    # are left untouched rather than guessed.
+    for position in conn.execute(
+        "SELECT ticker FROM bot_positions WHERE mode='paper' AND COALESCE(entry_fee_remaining,0)=0"
+    ).fetchall():
+        ticker = str(position["ticker"])
+        last_settlement = conn.execute(
+            "SELECT MAX(ts) AS ts FROM bot_settlements WHERE mode='paper' AND ticker=?",
+            (ticker,),
+        ).fetchone()["ts"]
+        close_sql = (
+            "SELECT COUNT(*) AS n FROM bot_fills WHERE mode='paper' AND ticker=? "
+            "AND substr(strategy,-14)='_trailing_exit'" + (" AND ts>?" if last_settlement else "")
+        )
+        close_args = (ticker, last_settlement) if last_settlement else (ticker,)
+        if int(conn.execute(close_sql, close_args).fetchone()["n"] or 0):
+            continue
+        entry_sql = (
+            "SELECT COALESCE(SUM(fee),0) AS fees FROM bot_fills WHERE mode='paper' AND ticker=? "
+            "AND substr(strategy,-14)<>'_trailing_exit'" + (" AND ts>?" if last_settlement else "")
+        )
+        entry_args = (ticker, last_settlement) if last_settlement else (ticker,)
+        fees = float(conn.execute(entry_sql, entry_args).fetchone()["fees"] or 0.0)
+        if fees > 0:
+            conn.execute(
+                "UPDATE bot_positions SET entry_fee_remaining=? WHERE ticker=? AND mode='paper'",
+                (fees, ticker),
+            )
+    conn.commit()
     return conn
 
 
