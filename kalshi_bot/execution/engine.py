@@ -423,6 +423,7 @@ class ExecutionEngine:
         self.conn.commit()
 
         # Check existing simulated resting orders.
+        self.risk.refresh_expired_daily_halt()
         killed = self.risk.kill_switch_on()
 
         if not killed:
@@ -487,6 +488,26 @@ class ExecutionEngine:
         daily_loss_threshold = -max(0.0, equity) * 0.10
         state.set_status(self.conn, "daily_loss_limit_amount", f"{daily_loss_threshold:.2f}")
         state.set_status(self.conn, "daily_loss_limit_basis_equity", f"{equity:.2f}")
+        try:
+            current_accounting = json.loads(
+                state.get_status(self.conn, "paper_accounting_diagnostics", "{}") or "{}"
+            )
+        except (TypeError, ValueError):
+            current_accounting = {}
+        if self.risk.clear_proven_stale_accounting_halt(
+            equity, daily_pnl, current_accounting,
+        ):
+            log.warning(
+                "cleared legacy daily-loss halt after proving same-day ledger mismatch caused a false breach; "
+                "equity=%.2f daily_pnl=%.2f limit=%.2f cash_reconciliation=%+.4f",
+                equity, daily_pnl, daily_loss_threshold,
+                current_accounting.get("cash_reconciliation_difference", 0.0),
+            )
+        # The stale-halt check is deliberately after live accounting and risk
+        # metrics are refreshed. A cleared switch can resume new paper signals
+        # this cycle; resting orders skipped earlier in the cycle wait until the
+        # next cycle, so no order is replayed as a side effect of recovery.
+        killed = self.risk.kill_switch_on()
         if self.risk.kill_switch_on():
             log.warning(
                 "paper kill switch remains on: reason=%s trigger_type=%s triggered_at=%s "

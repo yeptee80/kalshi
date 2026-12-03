@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 10320)
+Total output lines: 1056
+
 """Execution-state tables in data/kalshi.db.
 
 This schema is a CONTRACT shared with the UI — do not rename columns.
@@ -512,6 +515,70 @@ def paper_accounting_diagnostics(
             "cash_impact": 0.0,
         },
         "reconciliation_note": "Equity = cash + open position liquidation marks; shadow P/L is observational only.",
+    }
+
+
+def accounting_false_daily_loss_evidence(
+    conn: sqlite3.Connection, halt_day: str, loss_fraction: float = 0.10,
+) -> dict:
+    """Check whether a legacy daily halt was caused by a ledger-mismatch mark.
+
+    Rebuild each same-day snapshot's cash from the immutable baseline and the
+    ledger as it existed at that snapshot. Evidence is positive only when a
+    displayed snapshot crossed the dynamic loss floor, correcting that
+    snapshot with the ledger removes the breach, and the correction changes
+    the measured day P/L. This is read-only and never posts a balance entry.
+ …320 tokens truncated…
+
+    reported_day_start = rebuilt[0]["reported_equity"]
+    reconstructed_day_start = rebuilt[0]["reconstructed_equity"]
+    reported_breaches = []
+    reconstructed_breaches = []
+    for item in rebuilt:
+        reported_daily_pnl = item["reported_equity"] - reported_day_start
+        reconstructed_daily_pnl = item["reconstructed_equity"] - reconstructed_day_start
+        reported_limit = -max(0.0, item["reported_equity"]) * loss_fraction
+        reconstructed_limit = -max(0.0, item["reconstructed_equity"]) * loss_fraction
+        item.update({
+            "reported_daily_pnl": reported_daily_pnl,
+            "reported_daily_limit": reported_limit,
+            "reconstructed_daily_pnl": reconstructed_daily_pnl,
+            "reconstructed_daily_limit": reconstructed_limit,
+        })
+        if reported_daily_pnl <= reported_limit:
+            reported_breaches.append(item)
+        if reconstructed_daily_pnl <= reconstructed_limit:
+            reconstructed_breaches.append(item)
+
+    first_reported_breach = reported_breaches[0] if reported_breaches else None
+    corrected_day_start_diff = (
+        rebuilt[0]["reconstructed_equity"] - rebuilt[0]["reported_equity"]
+    )
+    breach_measurement_diff = (
+        first_reported_breach["reported_daily_pnl"] -
+        first_reported_breach["reconstructed_daily_pnl"]
+        if first_reported_breach else 0.0
+    )
+    accounting_changed_trigger = bool(first_reported_breach) and (
+        abs(first_reported_breach["cash_correction"]) >= 0.005 or
+        abs(corrected_day_start_diff) >= 0.005
+    ) and abs(breach_measurement_diff) >= 0.005
+    proven = bool(
+        first_reported_breach and not reconstructed_breaches and accounting_changed_trigger
+    )
+    return {
+        "proven": proven,
+        "reason": (
+            "same-day ledger reconstruction removes the recorded loss-limit breach"
+            if proven else
+            "snapshot history does not prove the halt was caused by a ledger mismatch"
+        ),
+        "halt_day": halt_day,
+        "reported_breach_count": len(reported_breaches),
+        "reconstructed_breach_count": len(reconstructed_breaches),
+        "first_reported_breach": first_reported_breach,
+        "first_reconstructed_breach": reconstructed_breaches[0] if reconstructed_breaches else None,
+        "same_day_snapshot_count": len(rebuilt),
     }
 
 

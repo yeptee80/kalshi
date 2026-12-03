@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import json
 import sqlite3
 from dataclasses import dataclass
 
@@ -75,6 +76,62 @@ class RiskManager:
         if reason.startswith("daily loss") and day and day < today_utc():
             state.set_status(self.conn, "kill_switch", "off")
             state.set_status(self.conn, "halt_reason", "")
+
+    def refresh_expired_daily_halt(self) -> None:
+        """Apply the normal next-day reset before engine gating decisions."""
+        self._reset_expired_daily_halt()
+
+    def clear_proven_stale_accounting_halt(
+        self, equity: float, daily_pnl: float, accounting: dict,
+    ) -> bool:
+        """Clear only a legacy daily halt proven false by same-day ledger data.
+
+        Manual halts, newer halts with attribution metadata, unbalanced ledgers,
+        open positions, current breaches, or insufficient history all remain
+        latched. The original halt text and clear evidence are retained.
+        """
+        if not self.kill_switch_on():
+            return False
+        reason = state.get_status(self.conn, "halt_reason", "") or ""
+        if not reason.lower().startswith("daily loss"):
+            return False
+        # Legacy records lack trigger attribution. New daily halts always have
+        # a timestamp and must follow the normal daily reset/manual procedure.
+        trigger_at = state.get_status(self.conn, "kill_switch_triggered_at", "") or ""
+        trigger_type = state.get_status(self.conn, "kill_switch_trigger_type", "") or ""
+        if trigger_at or trigger_type not in ("", "unknown"):
+            return False
+        halt_day = state.get_status(self.conn, "daily_loss_halt_day", "") or ""
+        if not halt_day or halt_day != today_utc():
+            return False
+        if abs(float(accounting.get("cash_reconciliation_difference", float("inf")))) > 0.005:
+            return False
+        if int(accounting.get("open_position_count", -1)) != 0:
+            return False
+        if daily_pnl <= -max(0.0, float(equity)) * DAILY_LOSS_FRACTION:
+            return False
+
+        evidence = state.accounting_false_daily_loss_evidence(
+            self.conn, halt_day, DAILY_LOSS_FRACTION,
+        )
+        if not evidence.get("proven"):
+            state.set_status(
+                self.conn, "kill_switch_recovery_check",
+                json.dumps({"cleared": False, **evidence}, sort_keys=True),
+            )
+            return False
+
+        state.set_status(self.conn, "kill_switch_original_halt_reason", reason)
+        state.set_status(self.conn, "kill_switch_cleared_at", state.now_iso())
+        state.set_status(
+            self.conn, "kill_switch_clear_reason",
+            "legacy daily-loss halt proven to be caused by same-day ledger mismatch",
+        )
+        state.set_status(self.conn, "kill_switch_recovery_check",
+                         json.dumps({"cleared": True, **evidence}, sort_keys=True))
+        state.set_status(self.conn, "halt_reason", "")
+        state.set_status(self.conn, "kill_switch", "off")
+        return True
 
     def _equity(self) -> float:
         snapshot = state.latest_equity(self.conn, self.mode)

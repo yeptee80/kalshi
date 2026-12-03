@@ -228,6 +228,92 @@ def test_manual_kill_switch_remains_on_when_displayed_loss_is_below_limit(conn):
     assert state.get_status(conn, "kill_switch_trigger_type") == "risk_or_manual"
 
 
+def test_daily_loss_halt_resets_only_after_its_utc_day(conn):
+    import datetime as dt
+    from kalshi_bot.execution.util import today_utc
+
+    yesterday = (dt.date.fromisoformat(today_utc()) - dt.timedelta(days=1)).isoformat()
+    state.set_status(conn, "kill_switch", "on")
+    state.set_status(conn, "halt_reason", "daily loss limit breached")
+    state.set_status(conn, "daily_loss_halt_day", yesterday)
+    rm = RiskManager(make_settings(), conn, "paper", bankroll=1000.0)
+
+    rm.refresh_expired_daily_halt()
+
+    assert state.get_status(conn, "kill_switch") == "off"
+    assert state.get_status(conn, "halt_reason") == ""
+
+
+def test_legacy_false_daily_halt_clears_only_after_ledger_proves_error(conn):
+    from kalshi_bot.execution.util import today_utc
+
+    day = today_utc()
+    state.set_status(conn, "paper_cash_baseline", "1000.00000000")
+    conn.executemany(
+        "INSERT INTO bot_equity(ts,mode,cash,exposure,equity) VALUES(?,?,?,?,?)",
+        [
+            (f"{day}T00:00:00+00:00", "paper", 1000.0, 0.0, 1000.0),
+            # Legacy runtime recorded an unexplained $111 cash dip. The
+            # same-time cash ledger still reconstructs $1,000.
+            (f"{day}T00:01:00+00:00", "paper", 889.0, 0.0, 889.0),
+        ],
+    )
+    conn.execute(
+        "INSERT INTO bot_cash_ledger(ts,mode,ticker,kind,amount) VALUES(?,?,?,?,?)",
+        (f"{day}T00:02:00+00:00", "paper", "KX-LOSS", "paper_fill", -14.84),
+    )
+    conn.execute(
+        "INSERT INTO bot_equity(ts,mode,cash,exposure,equity) VALUES(?,?,?,?,?)",
+        (f"{day}T00:03:00+00:00", "paper", 985.16, 0.0, 985.16),
+    )
+    conn.commit()
+    state.set_status(conn, "kill_switch", "on")
+    state.set_status(conn, "halt_reason", "daily loss limit breached")
+    state.set_status(conn, "daily_loss_halt_day", day)
+    rm = RiskManager(make_settings(), conn, "paper", bankroll=1000.0)
+    accounting = state.paper_accounting_diagnostics(conn, 985.16, {})
+
+    assert rm.clear_proven_stale_accounting_halt(985.16, -14.84, accounting)
+    assert state.get_status(conn, "kill_switch") == "off"
+    assert state.get_status(conn, "halt_reason") == ""
+    assert state.get_status(conn, "kill_switch_original_halt_reason") == "daily loss limit breached"
+    assert '"proven": true' in state.get_status(conn, "kill_switch_recovery_check")
+
+
+def test_genuine_historical_daily_breach_stays_latched_after_recovery(conn):
+    from kalshi_bot.execution.util import today_utc
+
+    day = today_utc()
+    state.set_status(conn, "paper_cash_baseline", "1000.00000000")
+    conn.executemany(
+        "INSERT INTO bot_equity(ts,mode,cash,exposure,equity) VALUES(?,?,?,?,?)",
+        [
+            (f"{day}T00:00:00+00:00", "paper", 1000.0, 0.0, 1000.0),
+            (f"{day}T00:01:00+00:00", "paper", 890.0, 0.0, 890.0),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO bot_cash_ledger(ts,mode,ticker,kind,amount) VALUES(?,?,?,?,?)",
+        [
+            (f"{day}T00:01:00+00:00", "paper", "KX-LOSS", "paper_fill", -110.0),
+            (f"{day}T00:02:00+00:00", "paper", "KX-RECOVERY", "settlement", 110.0),
+        ],
+    )
+    conn.execute(
+        "INSERT INTO bot_equity(ts,mode,cash,exposure,equity) VALUES(?,?,?,?,?)",
+        (f"{day}T00:03:00+00:00", "paper", 1000.0, 0.0, 1000.0),
+    )
+    conn.commit()
+    state.set_status(conn, "kill_switch", "on")
+    state.set_status(conn, "halt_reason", "daily loss limit breached")
+    state.set_status(conn, "daily_loss_halt_day", day)
+    rm = RiskManager(make_settings(), conn, "paper", bankroll=1000.0)
+    accounting = state.paper_accounting_diagnostics(conn, 1000.0, {})
+
+    assert not rm.clear_proven_stale_accounting_halt(1000.0, 0.0, accounting)
+    assert state.get_status(conn, "kill_switch") == "on"
+
+
 # -- risk sizing -------------------------------------------------------------
 
 
