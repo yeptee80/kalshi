@@ -207,6 +207,38 @@ def test_observation_sidecar_errors_do_not_block_position_settlement(tmp_path, m
     conn.close()
 
 
+def test_multiple_settlements_recover_exact_cash_and_remain_idempotent(tmp_path):
+    from kalshi_bot.execution.engine import _refresh_accounting_gate
+    from kalshi_bot.execution.paper import PaperExecutor
+
+    conn = _conn(tmp_path)
+    executor = PaperExecutor(FakeClient({}), conn, starting_cash=1000.0)
+    executor._fill("KX-WIN", "yes", 10, 0.40, "strategy", taker=True)
+    executor._fill("KX-LOSS", "yes", 10, 0.40, "strategy", taker=True)
+    client = FakeClient({
+        "KX-WIN": {"status": "settled", "result": "yes"},
+        "KX-LOSS": {"status": "settled", "result": "no"},
+    })
+
+    first = asyncio.run(settle.settle_open_positions(client, conn, "paper"))
+    assert len(first) == 2
+    # Mirror engine recovery semantics: durable cash is rebuilt from the
+    # committed ledger, not by replaying an in-memory payout list.
+    executor.cash = state.recover_paper_cash(conn, 1000.0)
+    cash_after_first = executor.cash
+    assert cash_after_first == pytest.approx(
+        1000.0 + sum(float(row["amount"]) for row in conn.execute("SELECT amount FROM bot_cash_ledger"))
+    )
+    assert state.get_positions(conn, "paper") == {}
+    assert _refresh_accounting_gate(conn, executor.cash)["cash_flow_reconciliation"]["ok"] is True
+
+    second = asyncio.run(settle.settle_open_positions(client, conn, "paper"))
+    assert second == []
+    assert state.recover_paper_cash(conn, 1000.0) == pytest.approx(cash_after_first)
+    assert conn.execute("SELECT COUNT(*) FROM bot_settlements").fetchone()[0] == 2
+    conn.close()
+
+
 def test_later_settlement_failure_does_not_drop_prior_cash_payouts(tmp_path):
     conn = _conn(tmp_path)
     for ticker in ("KX-A-OK", "KX-B-FAIL"):

@@ -341,10 +341,11 @@ def test_recent_losses_reduce_strategy_size_without_exceeding_caps(conn):
     rm = RiskManager(make_settings(), conn, "paper", bankroll=1000.0)
     signal = sig_yes(contracts=100, fair=0.945)
     full_size = rm.size(signal, price=0.94)
-    for i in range(20):
+    for i in range(34):
         state.record_trade_outcome(conn, "test", f"MKT-{i}", "closed", -1)
     learning = state.strategy_learning(conn, "test")
-    assert learning["samples"] == 20
+    assert learning["samples"] == 34
+    assert learning["validation_samples"] >= 10
     assert learning["risk_multiplier"] == 0.5
     assert rm.size(signal, price=0.94) == full_size // 2
 
@@ -356,6 +357,44 @@ def test_paper_cash_recovers_after_executor_restart(conn):
     recovered = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
     assert recovered.cash == pytest.approx(ex.cash)
     assert state.get_positions(conn, "paper")["MKT-A"]["contracts"] == 10
+
+
+def test_accounting_halt_blocks_new_entries_without_disabling_kill_switch(conn):
+    risk = RiskManager(make_settings(), conn, "paper", bankroll=1000.0)
+    state.set_status(conn, "paper_accounting_halt", "on")
+    state.set_status(conn, "paper_accounting_halt_reason", "settlement payout missing from ledger")
+    decision = risk.check(sig_yes(contracts=10, fair=0.90), price=0.50)
+    assert decision.allowed is False
+    assert "accounting reconciliation halt" in decision.reason
+    assert state.get_status(conn, "kill_switch", "off") == "off"
+
+
+def test_resting_fill_and_remaining_quantity_commit_together(conn):
+    from kalshi_bot.execution import state
+
+    executor = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
+    order_id = "paper-rest-crash-safe"
+    state.save_resting_order(conn, {
+        "order_id": order_id, "ticker": "MKT-REST", "side": "yes",
+        "contracts": 10, "limit_price": 0.50, "strategy": "test",
+    })
+    executor._fill(
+        "MKT-REST", "yes", 6, 0.50, "test", taker=False,
+        order_id=order_id, resting_remaining_contracts=4,
+    )
+    pending = conn.execute(
+        "SELECT contracts FROM bot_resting_orders WHERE order_id=?", (order_id,),
+    ).fetchone()
+    assert pending["contracts"] == 4
+    cash_after_fill = executor.cash
+    with pytest.raises(ValueError, match="already recorded"):
+        executor._fill(
+            "MKT-REST", "yes", 6, 0.50, "test", taker=False,
+            order_id=order_id, resting_remaining_contracts=4,
+        )
+    assert executor.cash == cash_after_fill
+    assert conn.execute("SELECT COUNT(*) FROM bot_fills WHERE order_id=?", (order_id,)).fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM bot_cash_ledger WHERE ticker='MKT-REST'").fetchone()[0] == 1
 
 
 async def test_resting_orders_and_reserved_exposure_recover(conn):
@@ -532,7 +571,7 @@ def test_state_schema_contract(conn):
         ],
         "bot_positions": [
             "ticker", "mode", "contracts", "avg_price",
-            "strategy", "updated_at",
+                "strategy", "updated_at", "entry_fee_remaining",
         ],
         "bot_signals": [
             "id", "ts", "strategy", "ticker", "side",

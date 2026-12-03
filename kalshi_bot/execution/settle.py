@@ -154,21 +154,45 @@ async def settle_open_positions(
             continue
         qty, avg, strategy = pos["contracts"], pos["avg_price"], pos["strategy"]
         cost_basis, payout, pnl = _payout(qty, avg, result)
-        prior = conn.execute(
-            "SELECT MAX(ts) AS ts FROM bot_settlements WHERE mode='paper' AND ticker=?",
-            (ticker,),
-        ).fetchone()["ts"]
-        if prior:
-            fee_row = conn.execute(
-                "SELECT COALESCE(SUM(fee),0) AS fees FROM bot_fills "
-                "WHERE mode='paper' AND ticker=? AND ts>?", (ticker, prior),
-            ).fetchone()
-        else:
-            fee_row = conn.execute(
-                "SELECT COALESCE(SUM(fee),0) AS fees FROM bot_fills "
-                "WHERE mode='paper' AND ticker=?", (ticker,),
-            ).fetchone()
-        fees = float(fee_row["fees"] or 0)
+        # Entry fees track the surviving position quantity and decline
+        # proportionally on partial closes; previously closed quantity's fees
+        # must not be charged a second time at settlement.
+        fees = float(pos.get("entry_fee_remaining", 0.0) or 0.0)
+        signal_row = conn.execute(
+            "SELECT fair_value,market_price,reason,ts FROM bot_signals "
+            "WHERE ticker=? AND strategy=? ORDER BY id DESC LIMIT 1",
+            (ticker, strategy),
+        ).fetchone()
+        entry_side = "yes" if float(qty) > 0 else "no"
+        winning_side = "yes" if result == "yes" else "no" if result == "no" else "void"
+        loss_reason = "not_a_loss"
+        if pnl - fees < -0.005:
+            if pnl >= -0.005 and fees > 0:
+                loss_reason = "fees_eroded_gross_profit"
+            elif winning_side in ("yes", "no") and entry_side != winning_side:
+                loss_reason = "position_direction_lost_at_settlement"
+            else:
+                loss_reason = "settlement_loss; probability_calibration_review_required"
+        decision_details = {
+            "entry_yes_price_basis": float(avg),
+            "entry_side": entry_side,
+            "settlement_result": result,
+            "exit_binary_value": 1.0 if result == "yes" else 0.0 if result == "no" else None,
+            "predicted_yes_probability": float(signal_row["fair_value"]) if signal_row and signal_row["fair_value"] is not None else None,
+            "entry_market_price": float(signal_row["market_price"]) if signal_row and signal_row["market_price"] is not None else None,
+            "decision_reason": str(signal_row["reason"] or "") if signal_row else "unavailable: no linked signal snapshot",
+            "signal_timestamp": str(signal_row["ts"] or "") if signal_row else None,
+            "gross_realized_pnl": float(pnl),
+            "fees": fees,
+            "net_realized_pnl_after_fees": float(pnl - fees),
+            "loss_analysis": loss_reason,
+            "entry_fee_basis_source": "position fee basis" if fees > 0 else "legacy position fee basis unavailable or zero",
+            "market_conditions": {
+                key: market.get(key) for key in ("title", "subtitle", "category", "close_time", "status")
+                if market.get(key) is not None
+            },
+            "learning_source": "resolved paper trade; no shadow cash impact",
+        }
 
         # These rows are one accounting event. The old sequence committed the
         # settlement, cash ledger, outcome, and position deletion separately;
@@ -178,7 +202,7 @@ async def settle_open_positions(
         try:
             conn.execute("BEGIN IMMEDIATE")
             current = conn.execute(
-                "SELECT contracts,avg_price,strategy,updated_at FROM bot_positions "
+                "SELECT contracts,avg_price,strategy,updated_at,entry_fee_remaining FROM bot_positions "
                 "WHERE ticker=? AND mode=?", (ticker, mode),
             ).fetchone()
             if current is None:
@@ -202,9 +226,10 @@ async def settle_open_positions(
                 (timestamp, mode, ticker, "settlement", float(payout)),
             )
             conn.execute(
-                "INSERT INTO bot_trade_outcomes(ts,mode,strategy,ticker,outcome,realized_pnl,fees) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (timestamp, mode, strategy, ticker, result, float(pnl - fees), fees),
+                "INSERT INTO bot_trade_outcomes(ts,mode,strategy,ticker,outcome,realized_pnl,fees,details_json) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (timestamp, mode, strategy, ticker, result, float(pnl - fees), fees,
+                 json.dumps(decision_details, sort_keys=True)),
             )
             conn.execute(
                 "DELETE FROM bot_positions WHERE ticker=? AND mode=?", (ticker, mode),

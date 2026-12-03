@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS bot_positions (
     avg_price REAL,
     strategy TEXT,
     updated_at TEXT,
+    entry_fee_remaining REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (ticker, mode)
 );
 
@@ -117,7 +118,8 @@ CREATE TABLE IF NOT EXISTS bot_trade_outcomes (
     ticker TEXT NOT NULL,
     outcome TEXT NOT NULL,
     realized_pnl REAL NOT NULL,
-    fees REAL NOT NULL DEFAULT 0
+    fees REAL NOT NULL DEFAULT 0,
+    details_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_bot_outcomes_strategy_ts
     ON bot_trade_outcomes(mode, strategy, ts DESC);
@@ -313,6 +315,14 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     if "settled_result" not in columns:
         conn.execute("ALTER TABLE bot_sports_combo_legs ADD COLUMN settled_result TEXT")
         conn.commit()
+    outcome_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_trade_outcomes)")}
+    if "details_json" not in outcome_columns:
+        conn.execute("ALTER TABLE bot_trade_outcomes ADD COLUMN details_json TEXT NOT NULL DEFAULT '{}'")
+        conn.commit()
+    position_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_positions)")}
+    if "entry_fee_remaining" not in position_columns:
+        conn.execute("ALTER TABLE bot_positions ADD COLUMN entry_fee_remaining REAL NOT NULL DEFAULT 0")
+        conn.commit()
     return conn
 
 
@@ -374,6 +384,46 @@ def paper_accounting_diagnostics(
         }
     flow_total = sum(flow_by_kind.values())
     expected_cash = baseline + flow_total
+
+    # Independently rebuild cash flows from immutable fills and settlement
+    # records. Comparing only runtime cash with the cash ledger would miss a
+    # ledger row omitted or duplicated by a future execution bug.
+    fill_rows = conn.execute(
+        "SELECT ticker,strategy,contracts,price,fee FROM bot_fills "
+        "WHERE mode='paper' ORDER BY id"
+    ).fetchall()
+    expected_fills: dict[str, dict[str, float]] = {}
+    for row in fill_rows:
+        ticker = str(row["ticker"])
+        is_exit = str(row["strategy"] or "").endswith("_trailing_exit")
+        bucket = "trailing_exit" if is_exit else "paper_fill"
+        amount = (float(row["contracts"]) * float(row["price"]) - float(row["fee"])) if is_exit else -(float(row["contracts"]) * float(row["price"]) + float(row["fee"]))
+        expected_fills.setdefault(ticker, {}).setdefault(bucket, 0.0)
+        expected_fills[ticker][bucket] += amount
+    expected_settlements = {
+        str(row["ticker"]): float(row["amount"] or 0)
+        for row in conn.execute(
+            "SELECT ticker,COALESCE(SUM(payout),0) AS amount FROM bot_settlements "
+            "WHERE mode='paper' GROUP BY ticker"
+        ).fetchall()
+    }
+    cash_flow_audit = []
+    cash_flow_mismatches = []
+    for ticker in sorted(set(expected_fills) | set(expected_settlements) | set(flow_by_ticker)):
+        ledger = flow_by_ticker.get(ticker, {})
+        for kind in ("paper_fill", "trailing_exit"):
+            expected = expected_fills.get(ticker, {}).get(kind, 0.0)
+            recorded = float(ledger.get(kind, {}).get("amount", 0.0))
+            row = {"ticker": ticker, "kind": kind, "expected": expected, "recorded": recorded, "difference": recorded - expected}
+            cash_flow_audit.append(row)
+            if abs(row["difference"]) >= 0.005:
+                cash_flow_mismatches.append(row)
+        expected = expected_settlements.get(ticker, 0.0)
+        recorded = float(ledger.get("settlement", {}).get("amount", 0.0))
+        row = {"ticker": ticker, "kind": "settlement", "expected": expected, "recorded": recorded, "difference": recorded - expected}
+        cash_flow_audit.append(row)
+        if abs(row["difference"]) >= 0.005:
+            cash_flow_mismatches.append(row)
 
     settlement_cash_rows = conn.execute(
         "SELECT s.ticker,COALESCE(SUM(s.payout),0) AS recorded_payout,"
@@ -470,6 +520,11 @@ def paper_accounting_diagnostics(
         "cash_ledger_by_ticker_and_kind": flow_by_ticker,
         "cash_reconstructed_from_ledger": expected_cash,
         "cash_reconciliation_difference": float(cash) - expected_cash,
+        "cash_flow_reconciliation": {
+            "ok": abs(float(cash) - expected_cash) < 0.005 and not cash_flow_mismatches,
+            "fill_and_settlement_rows": cash_flow_audit,
+            "mismatches": cash_flow_mismatches,
+        },
         "cash_reconciliation_history": {
             "first_snapshot_with_gap": first_cash_gap,
             "latest_snapshot": latest_cash_gap,
@@ -624,6 +679,8 @@ def record_paper_fill_and_cash(
     conn: sqlite3.Connection, *, ticker: str, strategy: str, side: str,
     contracts: float, price: float, fee: float, order_id: str,
     cash_delta: float, signed_yes_contracts: float, yes_price: float,
+    trade_outcome: dict | None = None,
+    resting_remaining_contracts: float | None = None,
 ) -> None:
     """Atomically persist a paper fill, its cash flow, and position change.
 
@@ -633,6 +690,12 @@ def record_paper_fill_and_cash(
     """
     conn.execute("BEGIN IMMEDIATE")
     try:
+        duplicate = conn.execute(
+            "SELECT id FROM bot_fills WHERE mode='paper' AND order_id=? LIMIT 1",
+            (order_id,),
+        ).fetchone()
+        if duplicate is not None:
+            raise ValueError(f"paper fill already recorded for order {order_id}")
         conn.execute(
             "INSERT INTO bot_cash_ledger(ts,mode,ticker,kind,amount) VALUES(?,?,?,?,?)",
             (now_iso(), "paper", ticker, "paper_fill" if cash_delta < 0 else "trailing_exit", float(cash_delta)),
@@ -643,30 +706,81 @@ def record_paper_fill_and_cash(
             (now_iso(), "paper", strategy, ticker, side, float(contracts), float(price), float(fee), order_id),
         )
         row = conn.execute(
-            "SELECT contracts,avg_price FROM bot_positions WHERE ticker=? AND mode='paper'",
+            "SELECT contracts,avg_price,entry_fee_remaining FROM bot_positions WHERE ticker=? AND mode='paper'",
             (ticker,),
         ).fetchone()
         old_qty = float(row["contracts"]) if row else 0.0
         old_avg = float(row["avg_price"]) if row else 0.0
+        old_entry_fees = float(row["entry_fee_remaining"] or 0.0) if row else 0.0
+        fill_qty = abs(float(signed_yes_contracts))
+        closes_existing = bool(old_qty and signed_yes_contracts and ((old_qty > 0) != (signed_yes_contracts > 0)))
+        closed_qty = min(abs(old_qty), fill_qty) if closes_existing else 0.0
+        allocated_entry_fee = old_entry_fees * closed_qty / abs(old_qty) if old_qty and closed_qty else 0.0
+        allocated_exit_fee = float(fee) * closed_qty / fill_qty if fill_qty and closed_qty else 0.0
+        gross_realized = ((float(yes_price) - old_avg) if old_qty > 0 else (old_avg - float(yes_price))) * closed_qty if closed_qty else 0.0
+        realized_net = gross_realized - allocated_entry_fee - allocated_exit_fee
         new_qty = old_qty + float(signed_yes_contracts)
         if abs(new_qty) < 1e-9:
             conn.execute("DELETE FROM bot_positions WHERE ticker=? AND mode='paper'", (ticker,))
+            remaining_entry_fees = 0.0
         else:
             same_direction = old_qty == 0 or (old_qty > 0) == (signed_yes_contracts > 0)
             if same_direction:
                 avg = (abs(old_qty) * old_avg + abs(signed_yes_contracts) * yes_price) / abs(new_qty)
+                remaining_entry_fees = old_entry_fees + float(fee)
             elif (new_qty > 0) == (old_qty > 0):
                 avg = old_avg
+                remaining_entry_fees = max(0.0, old_entry_fees - allocated_entry_fee)
             else:
                 avg = yes_price
+                residual = abs(new_qty)
+                remaining_entry_fees = float(fee) * residual / fill_qty if fill_qty else 0.0
             conn.execute(
-                "INSERT INTO bot_positions(ticker,mode,contracts,avg_price,strategy,updated_at) "
-                "VALUES(?,?,?,?,?,?) ON CONFLICT(ticker,mode) DO UPDATE SET "
+                "INSERT INTO bot_positions(ticker,mode,contracts,avg_price,strategy,updated_at,entry_fee_remaining) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(ticker,mode) DO UPDATE SET "
                 "contracts=excluded.contracts,avg_price=excluded.avg_price,"
-                "strategy=excluded.strategy,updated_at=excluded.updated_at",
-                (ticker, "paper", new_qty, avg, strategy, now_iso()),
+                "strategy=excluded.strategy,updated_at=excluded.updated_at,"
+                "entry_fee_remaining=excluded.entry_fee_remaining",
+                (ticker, "paper", new_qty, avg, strategy, now_iso(), remaining_entry_fees),
             )
         conn.execute("DELETE FROM bot_profit_peaks WHERE ticker=?", (ticker,))
+        # A resting order's fill and its consumed quantity are one durable
+        # operation. This closes the restart window that previously replayed
+        # a just-filled order after a crash.
+        if resting_remaining_contracts is not None:
+            if float(resting_remaining_contracts) >= 1.0:
+                conn.execute(
+                    "UPDATE bot_resting_orders SET contracts=? WHERE order_id=?",
+                    (float(resting_remaining_contracts), order_id),
+                )
+            else:
+                conn.execute("DELETE FROM bot_resting_orders WHERE order_id=?", (order_id,))
+        if closed_qty > 0:
+            outcome_strategy = (trade_outcome or {}).get("strategy") or strategy.removesuffix("_trailing_exit")
+            outcome_name = (trade_outcome or {}).get("outcome") or ("trailing_exit" if strategy.endswith("_trailing_exit") else "closed_by_fill")
+            details = dict((trade_outcome or {}).get("details") or {})
+            details.update({
+                "entry_yes_price_basis": old_avg,
+                "exit_yes_price": float(yes_price),
+                "closed_contracts": closed_qty,
+                "gross_realized_pnl": gross_realized,
+                "entry_fees_allocated": allocated_entry_fee,
+                "exit_fees_allocated": allocated_exit_fee,
+                "fees": allocated_entry_fee + allocated_exit_fee,
+                "net_realized_pnl_after_fees": realized_net,
+                "loss_analysis": (
+                    "fees_eroded_gross_profit" if realized_net < 0 <= gross_realized
+                    else "adverse_exit_price" if realized_net < 0
+                    else "profitable_close"
+                ),
+            })
+            conn.execute(
+                "INSERT INTO bot_trade_outcomes(ts,mode,strategy,ticker,outcome,realized_pnl,fees,details_json) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (now_iso(), "paper", str(outcome_strategy), ticker, str(outcome_name),
+                 float(realized_net), float(allocated_entry_fee + allocated_exit_fee),
+                 json.dumps(details, sort_keys=True)),
+            )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -718,21 +832,24 @@ def delete_resting_order(conn: sqlite3.Connection, order_id: str) -> None:
 def record_trade_outcome(
     conn: sqlite3.Connection, strategy: str, ticker: str, outcome: str,
     realized_pnl: float, fees: float = 0.0, mode: str = "paper",
+    details: dict | None = None,
 ) -> None:
     conn.execute(
-        "INSERT INTO bot_trade_outcomes(ts,mode,strategy,ticker,outcome,realized_pnl,fees) "
-        "VALUES(?,?,?,?,?,?,?)",
-        (now_iso(), mode, strategy, ticker, outcome, float(realized_pnl), float(fees)),
+        "INSERT INTO bot_trade_outcomes(ts,mode,strategy,ticker,outcome,realized_pnl,fees,details_json) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        (now_iso(), mode, strategy, ticker, outcome, float(realized_pnl), float(fees),
+         json.dumps(details or {}, sort_keys=True)),
     )
     conn.commit()
 
 
 def strategy_learning(conn: sqlite3.Connection, strategy: str, lookback: int = 100) -> dict:
-    """Conservative persistent learning from distinct settled markets.
+    """Walk-forward learning from distinct executed markets.
 
-    Shadow-only missed signals contribute at most one observation per ticker.
-    A 20-observation 50/50 prior and 20 distinct market minimum prevent small
-    samples from changing sizing. Learning may reduce size, never raise caps.
+    Older outcomes are the training sample and newer, disjoint outcomes are
+    the validation sample. A strategy can only be down-sized, never boosted;
+    both samples must show poor net performance after fees. Shadow records are
+    reported separately and never leak into the executed-trade adjustment.
     """
     actual = conn.execute(
         "SELECT ticker,SUM(realized_pnl) AS pnl,MAX(id) AS latest_id "
@@ -740,36 +857,56 @@ def strategy_learning(conn: sqlite3.Connection, strategy: str, lookback: int = 1
         "GROUP BY ticker ORDER BY latest_id DESC LIMIT ?",
         (strategy, int(lookback)),
     ).fetchall()
-    actual_tickers = {str(r["ticker"]) for r in actual}
-    shadow = conn.execute(
-        "SELECT s.ticker,s.hold_pnl AS pnl,s.id AS latest_id FROM bot_shadow_trades s "
-        "JOIN (SELECT ticker,MAX(id) AS latest_id FROM bot_shadow_trades "
-        "WHERE strategy=? AND status='settled' AND acted=0 AND hold_pnl IS NOT NULL GROUP BY ticker) latest "
-        "ON latest.latest_id=s.id ORDER BY s.id DESC LIMIT ?",
-        (strategy, int(lookback)),
-    ).fetchall()
-    values = [float(r["pnl"]) for r in actual]
-    values.extend(float(r["pnl"]) for r in shadow if str(r["ticker"]) not in actual_tickers)
-    values = values[:max(1, int(lookback))]
-    n = len(values)
-    wins = sum(v > 0 for v in values)
-    posterior_win_rate = (wins + 10.0) / (n + 20.0) if n else None
+    # Chronological order ensures the validation rows were not used to select
+    # the training threshold or parameter adjustment.
+    ordered = list(reversed(actual))
+    n = len(ordered)
+    split = int(n * 0.70)
+    training = ordered[:split]
+    validation = ordered[split:]
+    train_values = [float(row["pnl"] or 0.0) for row in training]
+    validation_values = [float(row["pnl"] or 0.0) for row in validation]
+
+    def posterior(values: list[float]) -> float | None:
+        if not values:
+            return None
+        return (sum(value > 0 for value in values) + 10.0) / (len(values) + 20.0)
+
+    train_wr = posterior(train_values)
+    validation_wr = posterior(validation_values)
     multiplier = 1.0
-    if n >= 20 and sum(values) < 0:
-        if posterior_win_rate is not None and posterior_win_rate < 0.42:
+    min_training = 20
+    min_validation = 10
+    validated_bad = (
+        len(training) >= min_training and len(validation) >= min_validation
+        and sum(train_values) < 0 and sum(validation_values) < 0
+    )
+    if validated_bad:
+        if validation_wr is not None and validation_wr < 0.42:
             multiplier = 0.50
-        elif posterior_win_rate is not None and posterior_win_rate < 0.48:
+        elif validation_wr is not None and validation_wr < 0.48:
             multiplier = 0.75
+    shadow = conn.execute(
+        "SELECT COUNT(DISTINCT ticker) AS n,COALESCE(SUM(hold_pnl),0) AS pnl "
+        "FROM bot_shadow_trades WHERE strategy=? AND status='settled' AND acted=0 AND hold_pnl IS NOT NULL",
+        (strategy,),
+    ).fetchone()
     return {
         "samples": n,
-        "actual_market_samples": len(actual),
-        "shadow_market_samples": sum(str(r["ticker"]) not in actual_tickers for r in shadow),
-        "win_rate": wins / n if n else None,
-        "posterior_win_rate": posterior_win_rate,
-        "net_pnl": sum(values),
+        "actual_market_samples": n,
+        "training_samples": len(training),
+        "validation_samples": len(validation),
+        "training_net_pnl_after_fees": sum(train_values),
+        "validation_net_pnl_after_fees": sum(validation_values),
+        "training_posterior_win_rate": train_wr,
+        "validation_posterior_win_rate": validation_wr,
+        "shadow_market_samples": int(shadow["n"] or 0),
+        "shadow_net_pnl": float(shadow["pnl"] or 0.0),
+        "validation_passed": bool(validated_bad),
+        "net_pnl": sum(train_values + validation_values),
         "risk_multiplier": multiplier,
-        "minimum_samples": 20,
-        "overfit_guard": "20 distinct markets plus 20-observation 50/50 prior; multiplier capped at 1.0",
+        "minimum_samples": min_training + min_validation,
+        "overfit_guard": "70/30 chronological holdout; minimum 20 train and 10 validation markets; shrink-only; fees included",
     }
 
 

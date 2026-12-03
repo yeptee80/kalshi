@@ -54,6 +54,35 @@ DEFAULT_STRATEGIES = [
 ]
 
 
+def _refresh_accounting_gate(conn: sqlite3.Connection, cash: float) -> dict:
+    """Persist a fail-closed entry gate from independent cash-flow evidence."""
+    report = state.paper_accounting_diagnostics(conn, cash, {})
+    flow = report.get("cash_flow_reconciliation") or {}
+    settlement_rows = report.get("settlement_cash_reconciliation_by_ticker") or []
+    settlement_ok = all(abs(float(row.get("difference", 0.0))) < 0.005 for row in settlement_rows)
+    cash_ok = abs(float(report.get("cash_reconciliation_difference", float("inf")))) < 0.005
+    ok = cash_ok and bool(flow.get("ok")) and settlement_ok
+    state.set_status(conn, "paper_accounting_halt", "off" if ok else "on")
+    reason = "" if ok else (
+        f"cash_vs_ledger={float(report.get('cash_reconciliation_difference', 0.0)):+.4f}; "
+        f"fill_or_settlement_mismatches={len(flow.get('mismatches') or [])}; "
+        f"first_mismatch={(flow.get('mismatches') or [{}])[0].get('ticker', 'none')}/"
+        f"{(flow.get('mismatches') or [{}])[0].get('kind', 'none')}; "
+        f"settlement_audit_ok={settlement_ok}"
+    )
+    state.set_status(conn, "paper_accounting_halt_reason", reason)
+    state.set_status(conn, "paper_accounting_gate_checked_at", now_iso())
+    state.set_status(conn, "paper_accounting_gate_report", json.dumps({
+        "ok": ok,
+        "cash_reconciliation_difference": report.get("cash_reconciliation_difference"),
+        "cash_flow_reconciliation": flow,
+        "settlement_cash_reconciliation_by_ticker": settlement_rows,
+    }, sort_keys=True))
+    if not ok:
+        log.error("paper accounting entry gate ON: %s; scanning and settlement continue", reason)
+    return report
+
+
 class ExecutionEngine:
     def __init__(
         self,
@@ -197,9 +226,6 @@ class ExecutionEngine:
                 self.client, self.conn, "paper",
             ), timeout=8.0)
             if settled:
-                self.executor.cash += sum(
-                    r.payout for r in settled
-                )
                 log.info(
                     "settled %d simulated positions",
                     len(settled),
@@ -217,6 +243,27 @@ class ExecutionEngine:
                 f"{type(exc).__name__}: {str(exc)[:240]}",
             )
             log.exception("settlement step failed (error_type=%s)", type(exc).__name__)
+
+        # Rebuild runtime cash from durable flows even if settlement timed out
+        # after committing one or more market rows. The independent audit below
+        # prevents new exposure if any ledger component still disagrees.
+        runtime_cash_before_recovery = float(self.executor.cash)
+        recovered_cash = state.recover_paper_cash(self.conn, self.settings.starting_balance)
+        if abs(runtime_cash_before_recovery - recovered_cash) >= 0.005:
+            recovery_event = {
+                "at": now_iso(),
+                "runtime_cash_before": runtime_cash_before_recovery,
+                "ledger_cash_after": recovered_cash,
+                "difference": recovered_cash - runtime_cash_before_recovery,
+                "source": "committed paper cash ledger",
+            }
+            state.set_status(self.conn, "paper_cash_recovery_event", json.dumps(recovery_event, sort_keys=True))
+            log.warning(
+                "paper runtime cash recovered from committed ledger: before=%.2f after=%.2f delta=%+.2f; independent flow audit gates entries if inconsistent",
+                runtime_cash_before_recovery, recovered_cash, recovered_cash - runtime_cash_before_recovery,
+            )
+        self.executor.cash = recovered_cash
+        _refresh_accounting_gate(self.conn, self.executor.cash)
 
         # Trade from the latest persisted/cache snapshot. Discovery runs in its
         # own task, so a full catalog scan can never gate this paper cycle.
@@ -426,7 +473,8 @@ class ExecutionEngine:
         self.risk.refresh_expired_daily_halt()
         killed = self.risk.kill_switch_on()
 
-        if not killed:
+        accounting_blocked = (state.get_status(self.conn, "paper_accounting_halt", "off") or "off").lower() in ("on", "true", "1")
+        if not killed and not accounting_blocked:
             for fill in self.executor.check_resting(
                 books, active_tickers={m["ticker"] for m in markets}
             ):
@@ -467,6 +515,9 @@ class ExecutionEngine:
             )
         except (TypeError, ValueError):
             log.warning("paper accounting diagnostic unavailable; status row was malformed")
+
+        # Recheck after settlement/exit fills and before considering new signals.
+        _refresh_accounting_gate(self.conn, self.executor.cash)
 
         day_start = state.equity_at_day_start(
             self.conn,
@@ -566,6 +617,9 @@ class ExecutionEngine:
                         or self.risk.kill_switch_on()
                     ):
                         reason = "kill_switch on"
+
+                    elif (state.get_status(self.conn, "paper_accounting_halt", "off") or "off").lower() in ("on", "true", "1"):
+                        reason = "accounting reconciliation halt"
 
                     elif exec_price is None:
                         reason = "no opposing liquidity"

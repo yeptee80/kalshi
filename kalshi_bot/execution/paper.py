@@ -13,7 +13,6 @@ No real orders are submitted.
 
 from __future__ import annotations
 
-import itertools
 import json
 import sqlite3
 import uuid
@@ -77,7 +76,6 @@ class PaperExecutor:
             )
             for row in state.load_resting_orders(conn)
         ]
-        self._oid = itertools.count(1)
 
         self.profit_target = max(
             0.01, float(profit_target)
@@ -88,7 +86,9 @@ class PaperExecutor:
         self.profit_peaks: dict[str, float] = state.load_profit_peaks(conn)
 
     def _new_id(self) -> str:
-        return f"paper-{next(self._oid)}"
+        # A process-local counter repeats after Railway restarts; UUIDs keep
+        # marketable fills unique across every persisted run.
+        return f"paper-{uuid.uuid4()}"
 
     def _reserved_cash(
         self,
@@ -252,6 +252,15 @@ class PaperExecutor:
         remaining = []
 
         for order in self.resting:
+            already_filled = self.conn.execute(
+                "SELECT 1 FROM bot_fills WHERE mode='paper' AND order_id=? LIMIT 1",
+                (order.order_id,),
+            ).fetchone()
+            if already_filled:
+                # Legacy recovery from an order committed before its pending
+                # row was removed. Never charge or position it twice.
+                state.delete_resting_order(self.conn, order.order_id)
+                continue
             if active_tickers is not None and order.ticker not in active_tickers:
                 state.delete_resting_order(self.conn, order.order_id)
                 continue
@@ -311,6 +320,7 @@ class PaperExecutor:
                     order.strategy,
                     taker=False,
                     order_id=order.order_id,
+                    resting_remaining_contracts=order.contracts - qty,
                 )
             )
 
@@ -339,6 +349,7 @@ class PaperExecutor:
         strategy: str,
         taker: bool,
         order_id: str = "",
+        resting_remaining_contracts: float | None = None,
     ) -> PaperFill:
 
         price = (
@@ -360,6 +371,7 @@ class PaperExecutor:
             contracts=qty, price=price, fee=fee,
             order_id=order_id or self._new_id(), cash_delta=-cost,
             signed_yes_contracts=signed_qty, yes_price=yes_price,
+            resting_remaining_contracts=resting_remaining_contracts,
         )
         self.cash -= cost
 
@@ -550,18 +562,32 @@ class PaperExecutor:
                 item["strategy"] + "_trailing_exit"
             )
 
+            signal = self.conn.execute(
+                "SELECT fair_value,market_price,reason,ts FROM bot_signals "
+                "WHERE ticker=? AND strategy=? ORDER BY id DESC LIMIT 1",
+                (ticker, item["strategy"]),
+            ).fetchone()
+
             state.record_paper_fill_and_cash(
                 self.conn, ticker=ticker, strategy=strategy, side=closing_side,
                 contracts=qty, price=exit_price, fee=fee,
                 order_id=self._new_id(), cash_delta=proceeds,
                 signed_yes_contracts=signed_change, yes_price=yes_price,
+                trade_outcome={
+                    "strategy": item["strategy"],
+                    "outcome": "trailing_exit",
+                    "details": {
+                        "entry_price": item["entry_price"],
+                        "exit_price": exit_price,
+                        "predicted_yes_probability": float(signal["fair_value"]) if signal and signal["fair_value"] is not None else None,
+                        "entry_market_price": float(signal["market_price"]) if signal and signal["market_price"] is not None else None,
+                        "decision_reason": str(signal["reason"] or "") if signal else "unavailable: no linked signal snapshot",
+                        "signal_timestamp": str(signal["ts"] or "") if signal else None,
+                        "market_conditions": {"exit": "fee-aware trailing-profit close"},
+                    },
+                },
             )
             self.cash += proceeds
-
-            state.record_trade_outcome(
-                self.conn, item["strategy"], ticker, "trailing_exit",
-                item["estimated_net_profit"], fees=item["exit_fee"],
-            )
 
             self.profit_peaks.pop(ticker, None)
             state.delete_profit_peak(self.conn, ticker)

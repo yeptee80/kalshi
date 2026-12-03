@@ -107,3 +107,46 @@ def test_failed_fill_persistence_does_not_move_runtime_cash(tmp_path):
     assert conn.execute("SELECT COUNT(*) AS n FROM bot_cash_ledger").fetchone()["n"] == 0
     assert conn.execute("SELECT COUNT(*) AS n FROM bot_positions").fetchone()["n"] == 0
     conn.close()
+
+
+def test_fill_ledger_is_independently_reconciled_and_closes_entry_gate(tmp_path):
+    from kalshi_bot.execution.engine import _refresh_accounting_gate
+
+    conn = state.connect(tmp_path / "ledger-fill-gap.db")
+    executor = PaperExecutor(NoNetworkClient(), conn, starting_cash=1000.0)
+    executor._fill("KXLEDGER", "yes", 10, 0.50, "test", taker=True)
+    conn.execute("DELETE FROM bot_cash_ledger WHERE ticker='KXLEDGER'")
+    conn.commit()
+    # Reconstruct runtime cash from the ledger to isolate the ledger-vs-fill
+    # audit (cash-vs-ledger alone would otherwise be the only alarm).
+    cash = state.recover_paper_cash(conn, 1000.0)
+    report = _refresh_accounting_gate(conn, cash)
+    assert report["cash_flow_reconciliation"]["ok"] is False
+    assert state.get_status(conn, "paper_accounting_halt") == "on"
+    assert "paper_fill" in state.get_status(conn, "paper_accounting_halt_reason")
+    conn.close()
+
+
+def test_atomic_partial_exit_tracks_remaining_entry_fees_and_learning(tmp_path):
+    conn = state.connect(tmp_path / "fee-basis.db")
+    executor = PaperExecutor(NoNetworkClient(), conn, starting_cash=1000.0)
+    entry = executor._fill("KXFEE", "yes", 10, 0.40, "test", taker=True)
+    # Close half at a better YES price. The close and outcome are atomic;
+    # remaining position carries half the original entry-fee basis.
+    exit_fee = 0.02
+    state.record_paper_fill_and_cash(
+        conn, ticker="KXFEE", strategy="test_trailing_exit", side="no",
+        contracts=5, price=0.30, fee=exit_fee, order_id="close-half",
+        cash_delta=5 * 0.70 - exit_fee, signed_yes_contracts=-5,
+        yes_price=0.70,
+    )
+    pos = state.get_positions(conn, "paper")["KXFEE"]
+    assert pos["contracts"] == 5
+    assert round(pos["entry_fee_remaining"], 6) == round(entry.fee / 2, 6)
+    outcome = conn.execute("SELECT realized_pnl,fees,details_json FROM bot_trade_outcomes").fetchone()
+    details = __import__("json").loads(outcome["details_json"])
+    expected_net = (0.70 - 0.40) * 5 - entry.fee / 2 - exit_fee
+    assert round(outcome["realized_pnl"], 6) == round(expected_net, 6)
+    assert round(float(details["exit_fees_allocated"]), 6) == exit_fee
+    assert details["loss_analysis"] == "profitable_close"
+    conn.close()

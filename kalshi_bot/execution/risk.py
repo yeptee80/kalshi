@@ -224,6 +224,10 @@ class RiskManager:
                 False, 0.0, "paper trading only"
             )
 
+        if (state.get_status(self.conn, "paper_accounting_halt", "off") or "off").lower() in ("on", "true", "1"):
+            detail = state.get_status(self.conn, "paper_accounting_halt_reason", "ledger reconciliation failed") or "ledger reconciliation failed"
+            return RiskDecision(False, 0.0, f"accounting reconciliation halt: {detail}")
+
         self._reset_expired_daily_halt()
         if self.kill_switch_on():
             return RiskDecision(

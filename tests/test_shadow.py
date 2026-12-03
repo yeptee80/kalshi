@@ -50,14 +50,21 @@ def test_shadow_learning_waits_for_distinct_market_sample_floor(tmp_path):
     assert early["risk_multiplier"] == 1.0
     assert early["samples"] == 5
 
-    for i in range(15):
+    for i in range(29):
         stamp = dt.datetime.now(dt.UTC) + dt.timedelta(minutes=i)
         signal = Signal(f"MISSED-{i}", "yes", 1, 0.8, strategy="guarded")
         record_shadow_signal(conn, signal, 0.9, observed_at=stamp, skip_reason="total exposure cap")
         settle_shadow_trades(conn, signal.ticker, "no")
+    # Counterfactuals are compared, but executed decisions are adjusted only
+    # after an independent walk-forward validation set of real outcomes.
+    for i in range(29):
+        state.record_trade_outcome(conn, "guarded", f"ACTUAL-MORE-{i}", "no", -1)
     learned = state.strategy_learning(conn, "guarded")
-    assert learned["samples"] == 20
-    assert learned["shadow_market_samples"] == 15
+    assert learned["samples"] == 34
+    assert learned["training_samples"] >= 20
+    assert learned["validation_samples"] >= 10
+    assert learned["shadow_market_samples"] == 29
+    assert learned["validation_passed"] is True
     assert learned["risk_multiplier"] == 0.5
     conn.close()
 
