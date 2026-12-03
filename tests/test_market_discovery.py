@@ -50,9 +50,13 @@ async def test_discovery_paginates_and_restores_targeted_btc_eth_series():
     assert by_ticker["KXETH15M-ETH-YES"]["_paper_market_type"] == "15_minute"
     assert by_ticker["KXNFLGAME-EVENT"]["_paper_market_type"] == "moneyline"
     assert report["global_pages"] == 2
-    assert report["targeted_15m_pages"] == 2
+    assert report["targeted_series_pages"] == 4
+    assert report["targeted_series_count"] == 3
+    assert report["close_window_pages"] == 2
+    assert report["close_window_page_limit_hit"] is False
     assert ("KXBTC15M", None) in client.requests
     assert ("KXETH15M", None) in client.requests
+    assert ("KXNFLGAME", None) in client.requests
 
 
 def test_series_detection_uses_original_series_ticker_and_frequency_metadata():
