@@ -41,9 +41,4 @@ jobs:
           python -m pytest -q
 
       - name: Smoke-check public read-only data feeds
-        continue-on-error: true
         run: python scripts/verify_public_feeds.py
-
-      - name: Report live paper market discovery coverage
-        continue-on-error: true
-        run: python scripts/verify_market_discovery.py
