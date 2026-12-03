@@ -90,6 +90,11 @@ async def test_cycle_completes_while_background_discovery_is_slow(monkeypatch, t
     import json
     report = json.loads(state.get_status(conn, "paper_last_completed_cycle"))
     assert report["orderbook_failures"] == {"KalshiAPIError": 1}
+    assert report["cycle_duration_seconds"] >= 0
+    assert report["position_monitor"]["polls"] == 0
+    daily = json.loads(state.get_status(conn, "paper_daily_report_latest"))
+    assert daily["current_equity"] == 1000.0
+    assert daily["accounting"]["reconciliation_difference"] == 0.0
     conn.close()
 
 
@@ -154,6 +159,46 @@ async def test_cached_btc_15m_position_is_monitored_and_trails_while_discovery_w
     discovery_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await discovery_task
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_independent_position_monitor_refreshes_and_trails_without_catalog_cycle(tmp_path):
+    conn = state.connect(tmp_path / "independent-position-monitor.db")
+
+    class QuoteClient:
+        base_url = "paper"
+        request_stats = {"requests": 0, "rate_limited": 0, "retries": 0}
+        price = 0.75
+        calls = 0
+
+        async def get_orderbook(self, ticker, depth=20):
+            self.calls += 1
+            return {"orderbook_fp": {
+                "yes_dollars": [[str(self.price), "20"]],
+                "no_dollars": [[str(round(0.98 - self.price, 2)), "20"]],
+            }}
+
+    client = QuoteClient()
+    executor = PaperExecutor(client, conn, starting_cash=1000)
+    executor._fill("KXBTC15M-MONITOR", "yes", 10, 0.50, "monitor_test", taker=True)
+    settings = Settings(_env_file=None, trading_mode="paper")
+    engine = ExecutionEngine(settings, "paper", [], ["AUTO"], client, executor, conn=conn)
+    assert engine.position_monitor_interval == 2.0
+
+    # Peak protection is armed on the first independent quote, then a later
+    # adverse move closes it without running discovery or a full cycle.
+    await engine.monitor_positions_once()
+    client.price = 0.87
+    await engine.monitor_positions_once()
+    assert "KXBTC15M-MONITOR" in state.get_positions(conn, "paper")
+    client.price = 0.75
+    report = await engine.monitor_positions_once()
+    assert state.get_positions(conn, "paper") == {}
+    assert client.calls == 3
+    assert report["quotes"] == 3
+    assert report["last_closed_positions"] == ["KXBTC15M-MONITOR"]
+    assert state.get_status(conn, "paper_cycle_count", "0") == "0"
     conn.close()
 
 

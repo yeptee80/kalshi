@@ -137,6 +137,15 @@ CREATE TABLE IF NOT EXISTS bot_live_candles (
     yes_ask REAL,
     PRIMARY KEY(ticker, end_ts)
 );
+CREATE TABLE IF NOT EXISTS bot_market_feature_samples (
+    ticker TEXT PRIMARY KEY,
+    observed_at TEXT NOT NULL,
+    features_json TEXT NOT NULL,
+    result TEXT,
+    resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_bot_feature_sample_resolution
+    ON bot_market_feature_samples(result,resolved_at);
 CREATE INDEX IF NOT EXISTS idx_bot_live_candles_event_ts
     ON bot_live_candles(event_ticker, end_ts);
 CREATE TABLE IF NOT EXISTS bot_sports_reference_snapshots (
@@ -996,6 +1005,35 @@ def exit_policy_learning(conn: sqlite3.Connection, strategy: str, lookback: int 
     train, validation = ordered[:split], ordered[split:]
     train_delta = [float(r["hold_pnl"]) - float(r["trailing_exit_pnl"]) for r in train]
     validation_delta = [float(r["hold_pnl"]) - float(r["trailing_exit_pnl"]) for r in validation]
+    def method_metrics(rows, field):
+        values = [float(row[field]) for row in rows if row[field] is not None]
+        mean_value = sum(values) / len(values) if values else None
+        variance = (sum((value - mean_value) ** 2 for value in values) / len(values)
+                    if len(values) > 1 else 0.0) if mean_value is not None else None
+        deviation = variance ** 0.5 if variance is not None else None
+        return {
+            "samples": len(values),
+            "average_net_after_fees": mean_value,
+            "win_rate": sum(value > 0 for value in values) / len(values) if values else None,
+            "risk_adjusted_net_return": mean_value / deviation if deviation else None,
+        }
+    method_comparison = {
+        "training": {
+            "quick": method_metrics(train, "quick_exit_pnl"),
+            "trailing": method_metrics(train, "trailing_exit_pnl"),
+            "hold_to_settlement": method_metrics(train, "hold_pnl"),
+        },
+        "validation": {
+            "quick": method_metrics(validation, "quick_exit_pnl"),
+            "trailing": method_metrics(validation, "trailing_exit_pnl"),
+            "hold_to_settlement": method_metrics(validation, "hold_pnl"),
+        },
+    }
+    valid_method_scores = {
+        name: metrics["risk_adjusted_net_return"]
+        for name, metrics in method_comparison["validation"].items()
+        if metrics["samples"] >= 10 and metrics["risk_adjusted_net_return"] is not None
+    }
     extend = (
         len(train) >= 20 and len(validation) >= 10
         and sum(train_delta) / len(train_delta) >= 0.02
@@ -1009,6 +1047,11 @@ def exit_policy_learning(conn: sqlite3.Connection, strategy: str, lookback: int 
         "validation_hold_minus_trailing_per_trade": sum(validation_delta) / len(validation_delta) if validation_delta else None,
         "validation_passed": bool(extend),
         "policy": "patient_trailing" if extend else "standard_trailing",
+        "shadow_exit_method_comparison": method_comparison,
+        "best_risk_adjusted_validation_method": (
+            max(valid_method_scores, key=valid_method_scores.get) if valid_method_scores else None
+        ),
+        "method_comparison_activates_policy": False,
         "activation_net_per_contract": 0.20,
         "giveback_net_per_contract": 0.10 if extend else 0.05,
         "overfit_guard": "distinct market; chronological 70/30 split; min 20 train and 10 validation; both periods must favor hold by 2 cents net",

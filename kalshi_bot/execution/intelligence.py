@@ -1,0 +1,283 @@
+"""Small, auditable market features and guarded paper-only model training.
+
+The feature pipeline borrows common ideas from event-driven trading systems,
+FreqAI's chronological retraining, FinRL's train/validate discipline, and
+Qlib's reusable feature records.  It intentionally does not import or copy
+their code or models.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+from datetime import UTC, datetime
+from typing import Any
+
+from kalshi_bot.execution import state
+from kalshi_bot.execution.util import Book
+
+FEATURE_NAMES = ("mid", "spread", "depth_imbalance", "microprice_delta",
+                 "momentum_3", "momentum_10", "realized_volatility", "reversal",
+                 "volume_log", "liquidity_log", "spot_threshold_distance_pct")
+MODEL_MIN_SAMPLES = 100
+MODEL_MIN_VALIDATION = 20
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return min(high, max(low, value))
+
+
+def extract_market_features(book: Book, candles: list[dict], *, observed_at: float,
+                            spot: float | None = None, market_volume: float = 0.0,
+                            threshold: float | None = None) -> dict[str, Any]:
+    """Derive bounded book/candle features and an explicit data-quality result."""
+    bid, ask = book.best_bid, book.best_ask
+    bid_depth = sum(max(0.0, size) for _, size in book.bids[:5])
+    ask_depth = sum(max(0.0, size) for _, size in book.asks[:5])
+    both_sides = bid is not None and ask is not None
+    spread = ask - bid if both_sides else None
+    crossed = bool(both_sides and spread < -1e-9)
+    imbalance = ((bid_depth - ask_depth) / (bid_depth + ask_depth)
+                 if bid_depth + ask_depth > 0 else None)
+    microprice = (((ask * bid_depth + bid * ask_depth) / (bid_depth + ask_depth))
+                  if both_sides and bid_depth + ask_depth > 0 else None)
+    mid = (bid + ask) / 2 if both_sides else None
+    liquidity = bid_depth + ask_depth
+    closes = [float(row["close"]) for row in candles if row.get("close") is not None]
+    changes = [b - a for a, b in zip(closes, closes[1:])]
+    momentum_3 = closes[-1] - closes[-4] if len(closes) >= 4 else None
+    momentum_10 = closes[-1] - closes[-11] if len(closes) >= 11 else None
+    volatility = (math.sqrt(sum(change * change for change in changes[-10:]) /
+                            max(1, min(10, len(changes)))) if changes else None)
+    reversal = None
+    if len(changes) >= 4:
+        recent, prior = changes[-1], sum(changes[-4:-1])
+        if recent * prior < 0:
+            reversal = abs(recent)
+        else:
+            reversal = 0.0
+    candle_age = (max(0.0, observed_at - float(candles[-1].get("end_ts", 0)))
+                  if candles else None)
+    reasons = []
+    if not both_sides:
+        reasons.append("two_sided_book_missing")
+    if crossed:
+        reasons.append("crossed_book")
+    if bid_depth < 1 or ask_depth < 1:
+        reasons.append("insufficient_top_five_depth")
+    if spread is not None and spread > 0.20:
+        reasons.append("spread_over_20c")
+    if candle_age is not None and candle_age > 180:
+        reasons.append("stale_market_candles")
+    # Entries require an internally valid live two-sided quote. Candle data is
+    # useful context but is not required for non-candle strategies.
+    entry_allowed = both_sides and not crossed and bid_depth >= 1 and ask_depth >= 1 and spread <= 0.20
+    values = {
+        "mid": mid,
+        "spread": spread,
+        "depth_imbalance": imbalance,
+        "microprice_delta": microprice - mid if microprice is not None and mid is not None else None,
+        "momentum_3": momentum_3,
+        "momentum_10": momentum_10,
+        "realized_volatility": volatility,
+        "reversal": reversal,
+        "volume_log": math.log1p(max(0.0, float(market_volume or 0.0))),
+        "liquidity_log": math.log1p(liquidity),
+        "spot_threshold_distance_pct": ((spot - threshold) / threshold
+                                         if spot is not None and threshold else None),
+    }
+    return {
+        **values,
+        "observed_at": float(observed_at),
+        "quote_age_seconds": 0.0,
+        "candle_age_seconds": candle_age,
+        "bid_depth_top5": bid_depth,
+        "ask_depth_top5": ask_depth,
+        "spot_price": spot,
+        "quality": "reliable" if entry_allowed else "unreliable",
+        "entry_allowed": entry_allowed,
+        "rejection_reasons": reasons,
+    }
+
+
+def record_feature_sample(conn: sqlite3.Connection, ticker: str, features: dict,
+                          observed_at: str | None = None) -> None:
+    """Keep the first valid open-market observation per ticker for unbiased labels."""
+    if not features.get("entry_allowed"):
+        return
+    stamp = observed_at or datetime.fromtimestamp(float(features["observed_at"]), UTC).isoformat()
+    values = {name: features.get(name) for name in FEATURE_NAMES}
+    conn.execute(
+        "INSERT OR IGNORE INTO bot_market_feature_samples(ticker,observed_at,features_json,result,resolved_at) "
+        "VALUES(?,?,?,NULL,NULL)", (ticker, stamp, json.dumps(values, sort_keys=True)),
+    )
+    conn.commit()
+
+
+def resolve_feature_sample(conn: sqlite3.Connection, ticker: str, result: str,
+                           resolved_at: str | None = None) -> bool:
+    if result not in ("yes", "no", "void"):
+        return False
+    cur = conn.execute(
+        "UPDATE bot_market_feature_samples SET result=?,resolved_at=? "
+        "WHERE ticker=? AND result IS NULL",
+        (result, resolved_at or state.now_iso(), ticker),
+    )
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def _vector(payload: str | dict) -> list[float]:
+    row = json.loads(payload) if isinstance(payload, str) else payload
+    defaults = {"mid": 0.5, "spread": 0.2, "depth_imbalance": 0.0,
+                "microprice_delta": 0.0, "momentum_3": 0.0,
+                "momentum_10": 0.0, "realized_volatility": 0.0, "reversal": 0.0,
+                "volume_log": 0.0, "liquidity_log": 0.0,
+                "spot_threshold_distance_pct": 0.0}
+    out = []
+    for key in FEATURE_NAMES:
+        value = row.get(key)
+        if value is None or not math.isfinite(float(value)):
+            value = defaults[key]
+        out.append(float(value))
+    return out
+
+
+def _sigmoid(value: float) -> float:
+    value = _clamp(value, -30.0, 30.0)
+    return 1.0 / (1.0 + math.exp(-value))
+
+
+def _fit_logistic(train: list[tuple[list[float], int]],
+                  validation: list[tuple[list[float], int]], *, sample_count: int) -> dict | None:
+    if len(train) < MODEL_MIN_SAMPLES - MODEL_MIN_VALIDATION or len(validation) < MODEL_MIN_VALIDATION:
+        return None
+    means = [sum(row[0][i] for row in train) / len(train) for i in range(len(FEATURE_NAMES))]
+    scales = []
+    for i, mean in enumerate(means):
+        variance = sum((row[0][i] - mean) ** 2 for row in train) / len(train)
+        scales.append(max(math.sqrt(variance), 1e-6))
+    def norm(x):
+        return [(x[i] - means[i]) / scales[i] for i in range(len(x))]
+    x_train = [norm(row[0]) for row in train]
+    weights = [0.0] * len(FEATURE_NAMES)
+    bias = 0.0
+    rate, l2 = 0.08, 0.02
+    for _ in range(500):
+        grad = [0.0] * len(weights)
+        gb = 0.0
+        for x, (_, y) in zip(x_train, train):
+            error = _sigmoid(bias + sum(w * v for w, v in zip(weights, x))) - y
+            gb += error
+            for i, value in enumerate(x):
+                grad[i] += error * value
+        n = float(len(train))
+        bias -= rate * gb / n
+        weights = [w - rate * (grad[i] / n + l2 * w) for i, w in enumerate(weights)]
+    def predict(row):
+        x = norm(row[0])
+        return _sigmoid(bias + sum(w * v for w, v in zip(weights, x)))
+    predictions = [predict(row) for row in validation]
+    brier = sum((p - row[1]) ** 2 for p, row in zip(predictions, validation)) / len(validation)
+    baseline = sum((0.5 - row[1]) ** 2 for row in validation) / len(validation)
+    accuracy = sum((p >= 0.5) == bool(row[1]) for p, row in zip(predictions, validation)) / len(validation)
+    baseline_accuracy = max(sum(row[1] for row in validation), len(validation) - sum(row[1] for row in validation)) / len(validation)
+    # Activate only on a chronological holdout that beats both naive baselines.
+    validated = brier <= baseline - 0.005 and accuracy >= baseline_accuracy
+    return {
+        "version": 1,
+        "feature_names": list(FEATURE_NAMES),
+        "means": means,
+        "scales": scales,
+        "weights": weights,
+        "bias": bias,
+        "sample_count": sample_count,
+        "train_count": len(train),
+        "validation_count": len(validation),
+        "validation_brier": brier,
+        "baseline_brier": baseline,
+        "validation_accuracy": accuracy,
+        "baseline_accuracy": baseline_accuracy,
+        "validated": validated,
+        "trained_at": datetime.now(UTC).isoformat(),
+    }
+
+
+def train_candidate(samples: list[tuple[str, str, str]], active: dict | None = None) -> dict:
+    """Train on resolved, unique markets ordered by resolution time."""
+    rows = []
+    for ticker, resolved_at, raw in samples:
+        try:
+            values = json.loads(raw)
+            label = 1 if values.pop("__result") == "yes" else 0
+            rows.append((resolved_at, ticker, (_vector(values), label)))
+        except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+            continue
+    rows.sort(key=lambda row: (row[0], row[1]))
+    if active and active.get("validated") and active.get("validation_latest_timestamp"):
+        previous_validation_end = str(active["validation_latest_timestamp"])
+        train_rows = [row for row in rows if row[0] <= previous_validation_end]
+        validation_rows = [row for row in rows if row[0] > previous_validation_end]
+        if len(validation_rows) < MODEL_MIN_VALIDATION:
+            return {"status": "insufficient_fresh_validation", "sample_count": len(rows),
+                    "fresh_validation_count": len(validation_rows), "active_model_preserved": True}
+    else:
+        split = int(len(rows) * 0.70)
+        train_rows, validation_rows = rows[:split], rows[split:]
+    candidate = _fit_logistic(
+        [row[2] for row in train_rows], [row[2] for row in validation_rows],
+        sample_count=len(rows),
+    )
+    if candidate is None:
+        return {"status": "insufficient_data", "sample_count": len(rows), "active_model_preserved": bool(active)}
+    candidate["training_latest_timestamp"] = train_rows[-1][0] if train_rows else None
+    candidate["validation_latest_timestamp"] = validation_rows[-1][0] if validation_rows else None
+    previous_brier = (active or {}).get("validation_brier")
+    candidate["previous_model_validation_brier"] = previous_brier
+    if active and active.get("validated"):
+        active_predictions = [predict_yes(active, {name: value for name, value in zip(FEATURE_NAMES, row[2][0])})
+                              for row in validation_rows]
+        active_brier = sum((float(p) - row[2][1]) ** 2
+                           for p, row in zip(active_predictions, validation_rows)) / len(validation_rows)
+        candidate["active_model_fresh_validation_brier"] = active_brier
+        if candidate["validation_brier"] > active_brier - 0.005:
+            return {"status": "rejected", "candidate": candidate,
+                    "active_model_preserved": True, "rejection_reason": "did_not_beat_active_model_on_fresh_holdout"}
+    if active and active.get("validated") and not candidate["validated"]:
+        return {"status": "rejected", "candidate": candidate, "active_model_preserved": True}
+    return {"status": "activated" if candidate["validated"] else "rejected",
+            "candidate": candidate, "active_model_preserved": bool(active and not candidate["validated"])}
+
+
+def predict_yes(model: dict | None, features: dict) -> float | None:
+    if not model or not model.get("validated"):
+        return None
+    values = _vector(features)
+    norm = [(values[i] - float(model["means"][i])) / float(model["scales"][i])
+            for i in range(len(values))]
+    return _sigmoid(float(model["bias"]) + sum(float(w) * x for w, x in zip(model["weights"], norm)))
+
+
+def fit_from_database(conn: sqlite3.Connection, active: dict | None = None) -> dict:
+    rows = conn.execute(
+        "SELECT ticker,resolved_at,features_json,result FROM bot_market_feature_samples "
+        "WHERE result IN ('yes','no') ORDER BY resolved_at,ticker"
+    ).fetchall()
+    samples = []
+    for row in rows:
+        try:
+            features = json.loads(row["features_json"])
+            features["__result"] = row["result"]
+            samples.append((row["ticker"], row["resolved_at"] or "", json.dumps(features)))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+    return train_candidate(samples, active)
+
+
+def market_feature_report(conn: sqlite3.Connection) -> dict:
+    total = conn.execute("SELECT COUNT(*) FROM bot_market_feature_samples").fetchone()[0]
+    labeled = conn.execute("SELECT COUNT(*) FROM bot_market_feature_samples WHERE result IN ('yes','no')").fetchone()[0]
+    return {"feature_markets_recorded": int(total), "resolved_training_markets": int(labeled),
+            "minimum_model_samples": MODEL_MIN_SAMPLES}
+

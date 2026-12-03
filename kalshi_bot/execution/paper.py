@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from kalshi_bot.api.client import KalshiClient
 from kalshi_bot.backtest.fees import maker_fee, taker_fee
 from kalshi_bot.execution import state
-from kalshi_bot.execution.util import Book, parse_orderbook
+from kalshi_bot.execution.util import Book, now_iso, parse_orderbook
 from kalshi_bot.strategies.base import Signal
 
 
@@ -581,6 +581,8 @@ class PaperExecutor:
                     "strategy": item["strategy"],
                     "outcome": "trailing_exit",
                     "details": {
+                        "position_opened_at": str(position.get("updated_at") or ""),
+                        "exit_timestamp": now_iso(),
                         "entry_price": item["entry_price"],
                         "exit_price": exit_price,
                         "predicted_yes_probability": float(signal["fair_value"]) if signal and signal["fair_value"] is not None else None,

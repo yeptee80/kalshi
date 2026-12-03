@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from kalshi_bot.api.client import PROD_BASE, KalshiClient
 from kalshi_bot.execution import state
 from kalshi_bot.execution.external_validation import validate_resolved_market
+from kalshi_bot.execution.intelligence import resolve_feature_sample
 from kalshi_bot.execution.shadow import pending_shadow_tickers, settle_shadow_trades
 
 log = logging.getLogger("kalshi_bot.settle")
@@ -135,6 +136,10 @@ async def settle_open_positions(
             log.info("settle: %s not decisive (status=%s result=%r); skip",
                      ticker, market.get("status"), result)
             continue
+        try:
+            resolve_feature_sample(conn, ticker, result)
+        except Exception:
+            log.exception("settle: market-feature label update failed for %s", ticker)
         # Observation/learning sidecars must never prevent a real paper
         # position from being settled if their own persistence has a problem.
         try:
@@ -216,6 +221,8 @@ async def settle_open_positions(
                 conn.rollback()
                 continue
             timestamp = state.now_iso()
+            decision_details["position_opened_at"] = str(current["updated_at"] or "")
+            decision_details["exit_timestamp"] = timestamp
             conn.execute(
                 "INSERT INTO bot_settlements(ts,mode,strategy,ticker,contracts,result,payout,cost_basis,realized_pnl) "
                 "VALUES(?,?,?,?,?,?,?,?,?)",

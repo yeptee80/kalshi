@@ -14,10 +14,13 @@ import contextlib
 import datetime as dt
 import json
 import logging
+import math
+import re
 import signal as _signal
 import sqlite3
 import httpx
 from collections import Counter
+from statistics import median, pstdev
 
 from kalshi_bot.api.client import PROD_BASE, KalshiClient
 from kalshi_bot.backtest.runner import load_context
@@ -30,6 +33,10 @@ from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
 from kalshi_bot.execution.paper import PaperExecutor
 from kalshi_bot.execution.risk import RiskManager
 from kalshi_bot.execution import settle
+from kalshi_bot.execution.intelligence import (
+    extract_market_features, market_feature_report,
+    predict_yes, record_feature_sample, resolve_feature_sample,
+)
 from kalshi_bot.execution.shadow import (
     observe_shadow_quotes,
     record_shadow_signal,
@@ -81,6 +88,35 @@ def _refresh_accounting_gate(conn: sqlite3.Connection, cash: float) -> dict:
     if not ok:
         log.error("paper accounting entry gate ON: %s; scanning and settlement continue", reason)
     return report
+
+
+def _fresh_crypto_spot(conn: sqlite3.Connection, market: dict, now_ts: int) -> tuple[str | None, float | None]:
+    text = " ".join(str(market.get(key) or "") for key in ("ticker", "title", "subtitle", "yes_sub_title")).lower()
+    asset = "BTC" if any(token in text for token in ("btc", "bitcoin")) else "ETH" if any(token in text for token in ("eth", "ethereum")) else None
+    if not asset:
+        return None, None
+    rows = conn.execute(
+        "SELECT source,close,candle_ts FROM bot_external_candles WHERE asset=? AND candle_ts>=? "
+        "AND candle_ts<=? ORDER BY candle_ts DESC", (asset, now_ts - 180, now_ts + 2),
+    ).fetchall()
+    latest_by_source = {}
+    for row in rows:
+        latest_by_source.setdefault(row["source"], float(row["close"]))
+    if len(latest_by_source) < 2:
+        return asset, None
+    return asset, median(latest_by_source.values())
+
+
+def _contract_threshold(market: dict) -> float | None:
+    text = " ".join(str(market.get(key) or "") for key in ("title", "subtitle", "yes_sub_title"))
+    match = re.search(r"(?:above|below|over|under|at least|at most|greater than|less than)\s*\$?([0-9][0-9,]*(?:\.\d+)?)", text, re.I)
+    if not match:
+        return None
+    try:
+        value = float(match.group(1).replace(",", ""))
+        return value if math.isfinite(value) and value > 0 else None
+    except ValueError:
+        return None
 
 
 class ExecutionEngine:
@@ -138,6 +174,13 @@ class ExecutionEngine:
         )
 
         self._stop = asyncio.Event()
+        self.position_monitor_interval = 2.0
+        self.position_monitor_batch = 5
+        self.position_monitor_stats = {
+            "polls": 0, "quotes": 0, "errors": 0, "last_poll_at": None,
+            "last_position_count": 0, "max_position_quote_age_seconds": None,
+        }
+        self._position_monitor_cursor = 0
 
     def request_stop(self) -> None:
         self._stop.set()
@@ -168,6 +211,8 @@ class ExecutionEngine:
         )
 
         discovery_task = asyncio.create_task(self.discovery.run(self._stop), name="paper-market-discovery")
+        monitor_task = asyncio.create_task(self._fast_position_monitor(), name="paper-position-monitor")
+        learning_task = asyncio.create_task(self._background_model_training(), name="paper-model-training")
         try:
             while not self._stop.is_set():
                 try:
@@ -189,13 +234,249 @@ class ExecutionEngine:
                         timeout=self.interval,
                     )
         finally:
-            discovery_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await discovery_task
+            for task in (discovery_task, monitor_task, learning_task):
+                task.cancel()
+            for task in (discovery_task, monitor_task, learning_task):
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
             state.set_status(
                 self.conn, "engine_running", "false"
             )
             log.info("paper engine stopped")
+
+    async def _fast_position_monitor(self) -> None:
+        """Poll open-position books independently of full catalog scans."""
+        while not self._stop.is_set():
+            started = asyncio.get_running_loop().time()
+            try:
+                await self.monitor_positions_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.position_monitor_stats["errors"] += 1
+                log.exception("fast paper-position monitor failed; next poll will retry")
+            elapsed = asyncio.get_running_loop().time() - started
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=max(0.1, self.position_monitor_interval - elapsed))
+
+    async def monitor_positions_once(self) -> dict:
+        """Refresh a bounded round-robin batch, exiting only through paper logic."""
+        positions = state.get_positions(self.conn, "paper")
+        tickers = sorted(positions)
+        self.position_monitor_stats["polls"] += 1
+        self.position_monitor_stats["last_poll_at"] = now_iso()
+        self.position_monitor_stats["last_position_count"] = len(tickers)
+        if not tickers:
+            state.set_status(self.conn, "paper_position_monitor", json.dumps(self.position_monitor_stats, sort_keys=True))
+            return dict(self.position_monitor_stats)
+        start = self._position_monitor_cursor % len(tickers)
+        rotated = tickers[start:] + tickers[:start]
+        batch = rotated[:self.position_monitor_batch]
+        self._position_monitor_cursor = (start + len(batch)) % max(1, len(tickers))
+        monitor_loop = asyncio.get_running_loop()
+        observed = monitor_loop.time()
+        marks = {}
+        closed = []
+        failures = Counter()
+        for ticker in batch:
+            try:
+                raw = await asyncio.wait_for(self.client.get_orderbook(ticker), timeout=1.5)
+                book = parse_orderbook(raw)
+                self.position_monitor_stats["quotes"] += 1
+                position = state.get_positions(self.conn, "paper").get(ticker)
+                if position is None:
+                    continue
+                liquidation = book.best_bid if float(position["contracts"]) > 0 else book.best_ask
+                if liquidation is not None:
+                    marks[ticker] = liquidation
+                if not book.empty:
+                    closed.extend(self.executor.take_quick_profits({ticker: book}))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failures[type(exc).__name__] += 1
+                self.position_monitor_stats["errors"] += 1
+        elapsed = monitor_loop.time() - observed
+        self.position_monitor_stats["max_position_quote_age_seconds"] = round(elapsed, 3)
+        self.position_monitor_stats["last_errors"] = dict(failures)
+        self.position_monitor_stats["last_closed_positions"] = [row.get("ticker") for row in closed]
+        self.position_monitor_stats["poll_interval_seconds"] = self.position_monitor_interval
+        self.position_monitor_stats["api_limiter_minimum_request_interval_seconds"] = getattr(self.client, "_min_interval", None)
+        state.set_status(self.conn, "paper_position_monitor", json.dumps(self.position_monitor_stats, sort_keys=True))
+        if closed:
+            log.info("fast paper-position monitor closed %d position(s): %s", len(closed), [row["ticker"] for row in closed])
+        return dict(self.position_monitor_stats)
+
+    async def _background_model_training(self) -> None:
+        """Train only on settled, persistent market samples; retain champion on failure."""
+        while not self._stop.is_set():
+            try:
+                active_raw = state.get_status(self.conn, "adaptive_market_model", "{}") or "{}"
+                try:
+                    active = json.loads(active_raw)
+                except (TypeError, ValueError):
+                    active = {}
+                sample_count = int(self.conn.execute(
+                    "SELECT COUNT(*) FROM bot_market_feature_samples WHERE result IN ('yes','no')"
+                ).fetchone()[0])
+                last_count = int(state.get_status(self.conn, "adaptive_model_last_sample_count", "-1") or -1)
+                if sample_count > last_count:
+                    # SQLite reads stay on the event-loop thread; only the pure
+                    # CPU fit moves to the worker thread.
+                    rows = [(r["ticker"], r["resolved_at"] or "", r["features_json"], r["result"])
+                            for r in self.conn.execute(
+                                "SELECT ticker,resolved_at,features_json,result FROM bot_market_feature_samples "
+                                "WHERE result IN ('yes','no') ORDER BY resolved_at,ticker")]
+                    serializable = []
+                    for ticker, resolved_at, payload, result in rows:
+                        values = json.loads(payload)
+                        values["__result"] = result
+                        serializable.append((ticker, resolved_at, json.dumps(values)))
+                    from kalshi_bot.execution.intelligence import train_candidate
+                    result = await asyncio.to_thread(train_candidate, serializable, active or None)
+                    state.set_status(self.conn, "adaptive_market_model_training", json.dumps(result, sort_keys=True))
+                    state.set_status(self.conn, "adaptive_model_last_sample_count", str(sample_count))
+                    if result.get("status") == "activated":
+                        state.set_status(self.conn, "adaptive_market_model", json.dumps(result["candidate"], sort_keys=True))
+                        log.info("adaptive market model activated after chronological validation: n=%d brier=%.4f baseline=%.4f",
+                                 sample_count, result["candidate"]["validation_brier"], result["candidate"]["baseline_brier"])
+                    elif result.get("status") == "rejected":
+                        log.info("adaptive market model candidate rejected; validated model preserved: n=%d", sample_count)
+                    else:
+                        log.info("adaptive market model is waiting for resolved data: n=%d", sample_count)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("adaptive market model training failed; active model retained")
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=1800.0)
+
+    def _build_daily_report(self, equity: float, diagnostics: dict) -> dict:
+        """Persist an auditable, local daily paper performance summary."""
+        day = today_utc()
+        first = self.conn.execute(
+            "SELECT equity FROM bot_equity WHERE mode='paper' ORDER BY ts,rowid LIMIT 1"
+        ).fetchone()
+        day_start = state.equity_at_day_start(self.conn, "paper", day)
+        outcomes = self.conn.execute(
+            "SELECT strategy,ticker,outcome,realized_pnl,fees,details_json,ts "
+            "FROM bot_trade_outcomes WHERE mode='paper' ORDER BY ts"
+        ).fetchall()
+        wins = sum(float(row["realized_pnl"]) > 0 for row in outcomes)
+        losses = sum(float(row["realized_pnl"]) < 0 for row in outcomes)
+        daily_outcomes = [row for row in outcomes if str(row["ts"] or "").startswith(day)]
+        by_strategy: dict[str, dict] = {}
+        by_market: dict[str, dict] = {}
+        durations = []
+        for row in outcomes:
+            for key, bucket in ((row["strategy"], by_strategy), (row["ticker"], by_market)):
+                item = bucket.setdefault(key, {"completed": 0, "wins": 0, "losses": 0,
+                                               "net_after_fees": 0.0, "fees": 0.0})
+                item["completed"] += 1
+                item["wins"] += int(float(row["realized_pnl"]) > 0)
+                item["losses"] += int(float(row["realized_pnl"]) < 0)
+                item["net_after_fees"] += float(row["realized_pnl"])
+                item["fees"] += float(row["fees"] or 0)
+            try:
+                details = json.loads(row["details_json"] or "{}")
+                opened = details.get("position_opened_at")
+                exited = details.get("exit_timestamp") or row["ts"]
+                if opened:
+                    duration = (dt.datetime.fromisoformat(exited.replace("Z", "+00:00")) -
+                                dt.datetime.fromisoformat(opened.replace("Z", "+00:00"))).total_seconds()
+                    if duration >= 0:
+                        durations.append(duration)
+            except (TypeError, ValueError, json.JSONDecodeError, AttributeError):
+                continue
+        equity_rows = [float(row[0]) for row in self.conn.execute(
+            "SELECT equity FROM bot_equity WHERE mode='paper' ORDER BY ts,rowid")]
+        peak = -float("inf")
+        max_drawdown = 0.0
+        for value in equity_rows:
+            peak = max(peak, value)
+            if peak > 0:
+                max_drawdown = max(max_drawdown, (peak - value) / peak)
+        realized = sum(float(row["realized_pnl"]) for row in outcomes)
+        exit_method = {name: {"completed": 0, "net_after_fees": 0.0, "fees": 0.0,
+                              "wins": 0, "_trade_net": []}
+                       for name in ("trailing_or_quick_exit", "hold_to_settlement", "other")}
+        for row in outcomes:
+            kind = str(row["outcome"] or "")
+            if "trailing" in kind or "quick" in kind:
+                group = "trailing_or_quick_exit"
+            elif kind in ("yes", "no", "void", "settlement"):
+                group = "hold_to_settlement"
+            else:
+                group = "other"
+            exit_method[group]["completed"] += 1
+            exit_method[group]["net_after_fees"] += float(row["realized_pnl"])
+            exit_method[group]["fees"] += float(row["fees"] or 0)
+            exit_method[group]["wins"] += int(float(row["realized_pnl"]) > 0)
+            exit_method[group]["_trade_net"].append(float(row["realized_pnl"]))
+        for metrics in exit_method.values():
+            sample = metrics.pop("_trade_net")
+            metrics["win_rate"] = metrics["wins"] / metrics["completed"] if metrics["completed"] else None
+            metrics["average_net_per_trade"] = sum(sample) / len(sample) if sample else None
+            spread = pstdev(sample) if len(sample) > 1 else 0.0
+            metrics["risk_adjusted_net_return"] = (metrics["average_net_per_trade"] / spread
+                                                   if spread > 0 else None)
+        shadow = shadow_performance(self.conn)
+        health = [dict(row) for row in self.conn.execute(
+            "SELECT source,checked_at,status,detail FROM bot_external_source_health ORDER BY source")]
+        accounting = {}
+        try:
+            accounting = json.loads(state.get_status(self.conn, "paper_accounting_diagnostics", "{}") or "{}")
+        except (TypeError, ValueError):
+            pass
+        return {
+            "day_utc": day,
+            "starting_equity": float(first[0]) if first else float(self.settings.starting_balance),
+            "day_start_equity": day_start,
+            "current_equity": float(equity),
+            "net_profit_loss_since_start_after_fees": float(equity) - float(self.settings.starting_balance),
+            "realized_net_profit_loss_after_fees": realized,
+            "daily_realized_net_profit_loss_after_fees": sum(float(row["realized_pnl"]) for row in daily_outcomes),
+            "daily_completed_trades": len(daily_outcomes),
+            "daily_wins": sum(float(row["realized_pnl"]) > 0 for row in daily_outcomes),
+            "daily_losses": sum(float(row["realized_pnl"]) < 0 for row in daily_outcomes),
+            "completed_trades": len(outcomes),
+            "wins": wins,
+            "losses": losses,
+            "win_rate": wins / len(outcomes) if outcomes else None,
+            "maximum_drawdown_fraction": max_drawdown,
+            "average_trade_duration_seconds": sum(durations) / len(durations) if durations else None,
+            "duration_sample_count": len(durations),
+            "performance_by_strategy": by_strategy,
+            "performance_by_market": by_market,
+            "exit_method_counts": exit_method,
+            "shadow_strategy_results": shadow,
+            "learning": {
+                "market_model": diagnostics.get("adaptive_model", {}),
+                "strategy_learning": diagnostics.get("learning", {}),
+                "exit_learning": diagnostics.get("exit_learning", {}),
+                "activation_requires_out_of_sample_improvement": True,
+            },
+            "accounting": {
+                "reconciliation_difference": accounting.get("cash_reconciliation_difference"),
+                "accounting_halt": state.get_status(self.conn, "paper_accounting_halt", "on"),
+                "risk_halt": state.get_status(self.conn, "kill_switch", "off"),
+                "risk_limits": diagnostics.get("risk_limits", {}),
+                "open_positions": accounting.get("open_position_count", 0),
+            },
+            "data_coverage": {
+                "markets": diagnostics.get("markets", 0),
+                "orderbooks": diagnostics.get("books", 0),
+                "market_data_quality": diagnostics.get("market_data_quality", {}),
+                "source_health": health,
+                "errors": diagnostics.get("orderbook_failures", {}),
+                "feature_samples": diagnostics.get("feature_coverage", {}),
+            },
+            "processing": {
+                "cycle_seconds": diagnostics.get("cycle_duration_seconds"),
+                "position_monitor": diagnostics.get("position_monitor", {}),
+                "api_request_stats": diagnostics.get("api_request_stats", {}),
+            },
+        }
 
     async def cycle(self) -> None:
         # Reserve the shared Kalshi request lane for live positions, open orders,
@@ -207,6 +488,7 @@ class ExecutionEngine:
             self.client.discovery_paused = False
 
     async def _cycle_impl(self) -> None:
+        cycle_started = asyncio.get_running_loop().time()
         now = dt.datetime.now(dt.UTC)
         book_budget_seconds = 20.0
 
@@ -388,6 +670,12 @@ class ExecutionEngine:
         books: dict[str, Book] = {}
         states: list[MarketState] = []
         marks: dict[str, float] = {}
+        feature_quality_counts = Counter()
+        active_model_raw = state.get_status(self.conn, "adaptive_market_model", "{}") or "{}"
+        try:
+            active_model = json.loads(active_model_raw)
+        except (TypeError, ValueError):
+            active_model = {}
 
         book_failures = Counter()
         skipped_books_budget = 0
@@ -428,6 +716,36 @@ class ExecutionEngine:
             elif book.best_bid is not None:
                 marks[ticker] = book.best_bid
 
+            state.record_live_candle(
+                self.conn, market, int(now.timestamp()),
+                book.best_bid, book.best_ask,
+            )
+            recent_candles = state.recent_live_candles(
+                self.conn, int(now.timestamp()) - 20 * 60,
+            ).get(ticker, [])
+            asset, spot = _fresh_crypto_spot(self.conn, market, int(now.timestamp()))
+            threshold = _contract_threshold(market)
+            try:
+                volume = float(market.get("volume_24h_fp") or market.get("volume_fp") or market.get("volume") or 0.0)
+            except (TypeError, ValueError):
+                volume = 0.0
+            features = extract_market_features(
+                book, recent_candles, observed_at=now.timestamp(), spot=spot,
+                market_volume=volume, threshold=threshold,
+            )
+            if spot is not None and threshold is not None:
+                features["contract_threshold"] = threshold
+                features["spot_threshold_distance_pct"] = (spot - threshold) / threshold
+            features["underlying_asset"] = asset
+            features["active_model_yes_probability"] = predict_yes(active_model, features)
+            market["_paper_intelligence"] = features
+            feature_quality_counts[features["quality"]] += 1
+            if str(market.get("status") or "").lower() == "open":
+                record_feature_sample(self.conn, ticker, features, now.isoformat())
+            resolved_result = str(market.get("result") or "").lower()
+            if resolved_result in ("yes", "no", "void"):
+                resolve_feature_sample(self.conn, ticker, resolved_result)
+
             if market.get("_paper_position_only"):
                 continue
             states.append(
@@ -453,10 +771,6 @@ class ExecutionEngine:
                 )
             )
 
-            state.record_live_candle(
-                self.conn, market, int(now.timestamp()),
-                book.best_bid, book.best_ask,
-            )
             observe_shadow_quotes(
                 self.conn, ticker, book.best_bid, book.best_ask,
             )
@@ -604,6 +918,16 @@ class ExecutionEngine:
                 for sig in signals:
                     n_signals += 1
 
+                    features = market_state.meta.get("_paper_intelligence") or {}
+                    model_probability = features.get("active_model_yes_probability")
+                    if model_probability is not None:
+                        # Model influence is deliberately capped at 20%; it is
+                        # used only after a chronological validation beat the
+                        # naive baseline. This changes entry valuation, never size limits.
+                        sig.fair_value = min(0.99, max(0.01,
+                            0.80 * float(sig.fair_value) + 0.20 * float(model_probability)))
+                        sig.reason = (sig.reason + f" | validated_model_yes={float(model_probability):.4f}")[:500]
+
                     exec_price = (
                         book.best_ask
                         if sig.side == "yes"
@@ -623,6 +947,13 @@ class ExecutionEngine:
 
                     elif exec_price is None:
                         reason = "no opposing liquidity"
+
+                    elif not (features.get("entry_allowed") is True):
+                        reason = "unreliable market data: " + ",".join(features.get("rejection_reasons") or ["unknown"])
+
+                    elif ("candle" in sig.strategy and features.get("candle_age_seconds") is not None
+                          and float(features["candle_age_seconds"]) > 120):
+                        reason = "stale candle data"
 
                     else:
                         decision = self.risk.check(
@@ -691,10 +1022,20 @@ class ExecutionEngine:
         diagnostics = {
             "cycle_number": self._cycle_number + 1,
             "completed_at": now_iso(),
+            "cycle_duration_seconds": round(asyncio.get_running_loop().time() - cycle_started, 3),
             "markets": len(markets),
             "books": len(books),
             "orderbook_failures": dict(book_failures),
             "books_skipped_cycle_budget": skipped_books_budget,
+            "market_data_quality": dict(feature_quality_counts),
+            "feature_coverage": market_feature_report(self.conn),
+            "adaptive_model": {
+                "active": bool(active_model.get("validated")),
+                "sample_count": active_model.get("sample_count", 0),
+                "validation_brier": active_model.get("validation_brier"),
+                "training_status": state.get_status(self.conn, "adaptive_market_model_training", "not_started"),
+            },
+            "position_monitor": dict(self.position_monitor_stats),
             "discovery": dict(self.discovery.report),
             "active_signals": n_signals,
             "opportunities": n_signals + n_shadow_signals,
@@ -725,6 +1066,10 @@ class ExecutionEngine:
         self._cycle_number += 1
         state.set_status(self.conn, "paper_cycle_count", str(self._cycle_number))
         state.set_status(self.conn, "paper_last_completed_cycle", json.dumps(diagnostics, sort_keys=True))
+        daily_report = self._build_daily_report(equity, diagnostics)
+        daily_key = f"paper_daily_report:{today_utc()}"
+        state.set_status(self.conn, daily_key, json.dumps(daily_report, sort_keys=True))
+        state.set_status(self.conn, "paper_daily_report_latest", json.dumps(daily_report, sort_keys=True))
 
         log.info(
             "paper cycle completed #%d: %d cached markets, %d books, "
