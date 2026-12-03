@@ -12,18 +12,38 @@ import argparse
 import asyncio
 import contextlib
 import datetime as dt
+import json
 import logging
+import math
+import re
 import signal as _signal
 import sqlite3
+import httpx
+from collections import Counter
+from statistics import median, pstdev
 
 from kalshi_bot.api.client import PROD_BASE, KalshiClient
+from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.backtest.runner import load_context
 from kalshi_bot.config import Settings, get_settings
-from kalshi_bot.data.collector import collect_markets
+from kalshi_bot.data.external.sports_reference import update_market_references
+from kalshi_bot.data.external.market_sources import refresh_public_market_sources
+from kalshi_bot.data.store import dollars
 from kalshi_bot.execution import state
+from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
 from kalshi_bot.execution.paper import PaperExecutor
 from kalshi_bot.execution.risk import RiskManager
 from kalshi_bot.execution import settle
+from kalshi_bot.execution.intelligence import (
+    extract_market_features, market_feature_report,
+    predict_yes, record_feature_sample, resolve_feature_sample,
+    training_samples_from_database,
+)
+from kalshi_bot.execution.shadow import (
+    observe_shadow_quotes,
+    record_shadow_signal,
+    shadow_performance,
+)
 from kalshi_bot.execution.util import (
     Book,
     now_iso,
@@ -32,10 +52,122 @@ from kalshi_bot.execution.util import (
 )
 from kalshi_bot.strategies import STRATEGIES
 from kalshi_bot.strategies.base import MarketState, Strategy
+from kalshi_bot.strategies.sports_combo import settle_simulated_combos
 
 log = logging.getLogger("kalshi_bot.engine")
 
-DEFAULT_SERIES = ["KXHIGHNY"]
+# The previous 1.5-second wrapper routinely cancelled public GETs before the
+# shared 3-rps limiter or a transient Railway/network delay could complete.
+# Keep this bounded, but let the HTTP client's own connect/read deadlines do
+# the primary timeout work.
+ORDERBOOK_REQUEST_TIMEOUT_SECONDS = 8.0
+
+DEFAULT_SERIES = ["AUTO"]
+DEFAULT_STRATEGIES = [
+    "cross_market_candles", "sports_devig", "inplay_favorite",
+    "expiry_convergence",
+]
+HIGH_PRICE_ENTRY_THRESHOLD = 0.85
+HIGH_PRICE_MIN_EXPECTED_NET = 0.01
+HIGH_PRICE_MIN_RETURN_ON_RISK = 0.02
+HIGH_PRICE_MAX_MODEL_DISAGREEMENT = 0.10
+
+
+def review_high_price_entry(
+    side: str, side_price: float, strategy_side_probability: float,
+    validated_side_probability: float | None,
+) -> dict:
+    """Require an independently validated edge before risking near-par contracts."""
+    price = float(side_price)
+    fee = taker_fee(price, 1.0)
+    upside = max(0.0, 1.0 - price - fee)
+    downside = price + fee
+    if validated_side_probability is None:
+        return {
+            "allowed": False, "reason": "validated independent probability unavailable",
+            "fee_per_contract": fee, "maximum_upside_after_fee": upside,
+            "downside_risk_with_fee": downside, "expected_net_per_contract": None,
+            "model_disagreement": None,
+        }
+    probability = min(1.0, max(0.0, float(validated_side_probability)))
+    strategy_probability = min(1.0, max(0.0, float(strategy_side_probability)))
+    expected_net = probability - price - fee
+    disagreement = abs(strategy_probability - probability)
+    if upside < HIGH_PRICE_MIN_EXPECTED_NET:
+        reason = "insufficient remaining upside after entry fee"
+    elif disagreement > HIGH_PRICE_MAX_MODEL_DISAGREEMENT:
+        reason = "strategy estimate conflicts with validated independent model"
+    elif expected_net < HIGH_PRICE_MIN_EXPECTED_NET:
+        reason = "expected net value after fees below minimum"
+    elif downside <= 0 or expected_net / downside < HIGH_PRICE_MIN_RETURN_ON_RISK:
+        reason = "expected return is too small relative to downside risk"
+    else:
+        reason = "validated probability supports positive fee-aware expected value"
+    return {
+        "allowed": reason == "validated probability supports positive fee-aware expected value",
+        "reason": reason, "fee_per_contract": fee,
+        "maximum_upside_after_fee": upside, "downside_risk_with_fee": downside,
+        "expected_net_per_contract": expected_net, "model_disagreement": disagreement,
+        "validated_side_probability": probability,
+    }
+
+
+def _refresh_accounting_gate(conn: sqlite3.Connection, cash: float) -> dict:
+    """Persist a fail-closed entry gate from independent cash-flow evidence."""
+    report = state.paper_accounting_diagnostics(conn, cash, {})
+    flow = report.get("cash_flow_reconciliation") or {}
+    settlement_rows = report.get("settlement_cash_reconciliation_by_ticker") or []
+    settlement_ok = all(abs(float(row.get("difference", 0.0))) < 0.005 for row in settlement_rows)
+    cash_ok = abs(float(report.get("cash_reconciliation_difference", float("inf")))) < 0.005
+    ok = cash_ok and bool(flow.get("ok")) and settlement_ok
+    state.set_status(conn, "paper_accounting_halt", "off" if ok else "on")
+    reason = "" if ok else (
+        f"cash_vs_ledger={float(report.get('cash_reconciliation_difference', 0.0)):+.4f}; "
+        f"fill_or_settlement_mismatches={len(flow.get('mismatches') or [])}; "
+        f"first_mismatch={(flow.get('mismatches') or [{}])[0].get('ticker', 'none')}/"
+        f"{(flow.get('mismatches') or [{}])[0].get('kind', 'none')}; "
+        f"settlement_audit_ok={settlement_ok}"
+    )
+    state.set_status(conn, "paper_accounting_halt_reason", reason)
+    state.set_status(conn, "paper_accounting_gate_checked_at", now_iso())
+    state.set_status(conn, "paper_accounting_gate_report", json.dumps({
+        "ok": ok,
+        "cash_reconciliation_difference": report.get("cash_reconciliation_difference"),
+        "cash_flow_reconciliation": flow,
+        "settlement_cash_reconciliation_by_ticker": settlement_rows,
+    }, sort_keys=True))
+    if not ok:
+        log.error("paper accounting entry gate ON: %s; scanning and settlement continue", reason)
+    return report
+
+
+def _fresh_crypto_spot(conn: sqlite3.Connection, market: dict, now_ts: int) -> tuple[str | None, float | None]:
+    text = " ".join(str(market.get(key) or "") for key in ("ticker", "title", "subtitle", "yes_sub_title")).lower()
+    asset = "BTC" if any(token in text for token in ("btc", "bitcoin")) else "ETH" if any(token in text for token in ("eth", "ethereum")) else None
+    if not asset:
+        return None, None
+    rows = conn.execute(
+        "SELECT source,close,candle_ts FROM bot_external_candles WHERE asset=? AND candle_ts>=? "
+        "AND candle_ts<=? ORDER BY candle_ts DESC", (asset, now_ts - 180, now_ts + 2),
+    ).fetchall()
+    latest_by_source = {}
+    for row in rows:
+        latest_by_source.setdefault(row["source"], float(row["close"]))
+    if len(latest_by_source) < 2:
+        return asset, None
+    return asset, median(latest_by_source.values())
+
+
+def _contract_threshold(market: dict) -> float | None:
+    text = " ".join(str(market.get(key) or "") for key in ("title", "subtitle", "yes_sub_title"))
+    match = re.search(r"(?:above|below|over|under|at least|at most|greater than|less than)\s*\$?([0-9][0-9,]*(?:\.\d+)?)", text, re.I)
+    if not match:
+        return None
+    try:
+        value = float(match.group(1).replace(",", ""))
+        return value if math.isfinite(value) and value > 0 else None
+    except ValueError:
+        return None
 
 
 class ExecutionEngine:
@@ -64,11 +196,26 @@ class ExecutionEngine:
         self.settings = settings
         self.mode = "paper"
         self.strategies = strategies
+        selected = {strategy.name for strategy in strategies}
+        self.shadow_strategies = []
+        for name, strategy_type in STRATEGIES.items():
+            if name in selected:
+                continue
+            try:
+                self.shadow_strategies.append(strategy_type())
+            except Exception:
+                log.exception("could not initialize paper shadow strategy %s", name)
         self.series = series
         self.client = client
         self.executor = executor
         self.conn = conn if conn is not None else state.connect()
         self.interval = interval
+        self.discovery = IncrementalMarketDiscovery(
+            client, self.conn,
+            additional_series=[ticker for ticker in series if ticker != "AUTO"],
+        )
+        self.client.discovery_paused = False
+        self._cycle_number = int(state.get_status(self.conn, "paper_cycle_count", "0") or 0)
 
         self.risk = RiskManager(
             settings,
@@ -78,6 +225,14 @@ class ExecutionEngine:
         )
 
         self._stop = asyncio.Event()
+        self.position_monitor_interval = 2.0
+        self.position_monitor_batch = 5
+        self.position_monitor_stats = {
+            "polls": 0, "quotes": 0, "errors": 0, "last_poll_at": None,
+            "last_position_count": 0, "max_position_quote_age_seconds": None,
+        }
+        self._position_monitor_cursor = 0
+        self._last_settlement_log_signature = None
 
     def request_stop(self) -> None:
         self._stop.set()
@@ -107,6 +262,10 @@ class ExecutionEngine:
             self.conn, "mode", "paper"
         )
 
+        discovery_task = asyncio.create_task(self.discovery.run(self._stop), name="paper-market-discovery")
+        monitor_task = asyncio.create_task(self._fast_position_monitor(), name="paper-position-monitor")
+        learning_task = asyncio.create_task(self._background_model_training(), name="paper-model-training")
+        settlement_task = asyncio.create_task(self._settlement_monitor(), name="paper-settlement-monitor")
         try:
             while not self._stop.is_set():
                 try:
@@ -128,13 +287,430 @@ class ExecutionEngine:
                         timeout=self.interval,
                     )
         finally:
+            for task in (discovery_task, monitor_task, learning_task, settlement_task):
+                task.cancel()
+            for task in (discovery_task, monitor_task, learning_task, settlement_task):
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
             state.set_status(
                 self.conn, "engine_running", "false"
             )
             log.info("paper engine stopped")
 
+    async def _fast_position_monitor(self) -> None:
+        """Poll open-position books independently of full catalog scans."""
+        while not self._stop.is_set():
+            started = asyncio.get_running_loop().time()
+            try:
+                await self.monitor_positions_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.position_monitor_stats["errors"] += 1
+                log.exception("fast paper-position monitor failed; next poll will retry")
+            elapsed = asyncio.get_running_loop().time() - started
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=max(0.1, self.position_monitor_interval - elapsed))
+
+    async def _settlement_monitor(self) -> None:
+        """Settle expired paper positions independently of catalog and trade cycles."""
+        while not self._stop.is_set():
+            started = asyncio.get_running_loop().time()
+            cash_before = float(self.executor.cash)
+            try:
+                records = await settle.settle_open_positions(
+                    self.client, self.conn, "paper",
+                )
+                cash_after = state.recover_paper_cash(self.conn, self.settings.starting_balance)
+                self.executor.cash = cash_after
+                audit = _refresh_accounting_gate(self.conn, cash_after)
+                metrics_raw = state.get_status(self.conn, "settlement_worker_metrics", "{}") or "{}"
+                try:
+                    metrics = json.loads(metrics_raw)
+                except (TypeError, ValueError):
+                    metrics = {}
+                pending = int(metrics.get("progress_pending", 0) or 0)
+                timeouts = int(metrics.get("timeouts", 0) or 0)
+                expired_pending = int(metrics.get("expired_positions_pending", 0) or 0)
+                status = "partial" if pending or timeouts or expired_pending else "ok"
+                state.set_status(self.conn, "settlement_step_status", status)
+                state.set_status(
+                    self.conn, "settlement_step_error",
+                    f"expired_positions={expired_pending}; pending_retries={pending}; timeouts={timeouts}"
+                    if status == "partial" else "",
+                )
+                signature = (
+                    status, pending, timeouts, expired_pending,
+                    int(metrics.get("deferred_backoff", 0)),
+                    round(float(metrics.get("expired_cost_basis_pending", 0.0)), 2),
+                    round(float(metrics.get("trapped_cost_basis", 0.0)), 2),
+                    round(cash_after - cash_before, 2),
+                    bool(audit.get("cash_flow_reconciliation", {}).get("ok")),
+                )
+                if records or signature != self._last_settlement_log_signature:
+                    log.info(
+                        "PAPER SETTLEMENT worker status=%s settled=%d attempted=%d lookups=%d "
+                        "timeouts=%d deferred=%d expired_positions_pending=%d "
+                        "expired_cost_basis_pending=%.2f retry_rows=%d trapped_cost_basis=%.2f "
+                        "cash_delta=%+.4f accounting_reconciled=%s duration_seconds=%.3f",
+                        status, len(records), int(metrics.get("attempted", 0)),
+                        int(metrics.get("lookups", 0)), timeouts,
+                        int(metrics.get("deferred_backoff", 0)), expired_pending,
+                        float(metrics.get("expired_cost_basis_pending", 0.0)), pending,
+                        float(metrics.get("trapped_cost_basis", 0.0)), cash_after - cash_before,
+                        bool(audit.get("cash_flow_reconciliation", {}).get("ok")),
+                        asyncio.get_running_loop().time() - started,
+                    )
+                    self._last_settlement_log_signature = signature
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                state.set_status(self.conn, "settlement_step_status", "error")
+                state.set_status(self.conn, "settlement_step_error", f"{type(exc).__name__}: {str(exc)[:180]}")
+                log.exception("independent paper settlement pass failed; positions remain retryable")
+            elapsed = asyncio.get_running_loop().time() - started
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=max(5.0, 15.0 - elapsed))
+
+    async def monitor_positions_once(self) -> dict:
+        """Refresh a bounded round-robin batch, exiting only through paper logic."""
+        positions = state.get_positions(self.conn, "paper")
+        tickers = sorted(positions)
+        self.position_monitor_stats["polls"] += 1
+        self.position_monitor_stats["last_poll_at"] = now_iso()
+        self.position_monitor_stats["last_position_count"] = len(tickers)
+        if not tickers:
+            state.set_status(self.conn, "paper_position_monitor", json.dumps(self.position_monitor_stats, sort_keys=True))
+            return dict(self.position_monitor_stats)
+        start = self._position_monitor_cursor % len(tickers)
+        rotated = tickers[start:] + tickers[:start]
+        batch = rotated[:self.position_monitor_batch]
+        self._position_monitor_cursor = (start + len(batch)) % max(1, len(tickers))
+        monitor_loop = asyncio.get_running_loop()
+        observed = monitor_loop.time()
+        marks = {}
+        closed = []
+        failures = Counter()
+        for ticker in batch:
+            position = state.get_positions(self.conn, "paper").get(ticker)
+            if position is None:
+                continue
+            try:
+                raw = await asyncio.wait_for(
+                    self.client.get_orderbook(ticker),
+                    timeout=ORDERBOOK_REQUEST_TIMEOUT_SECONDS,
+                )
+                book = parse_orderbook(raw)
+                self.position_monitor_stats["quotes"] += 1
+                liquidation = book.best_bid if float(position["contracts"]) > 0 else book.best_ask
+                if liquidation is not None:
+                    marks[ticker] = liquidation
+                # The executor logs HOLD for missing liquidity and for positions
+                # below/inside the trailing trigger. Keep this call unconditional.
+                closed.extend(self.executor.take_quick_profits({ticker: book}))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failures[type(exc).__name__] += 1
+                self.position_monitor_stats["errors"] += 1
+                self.executor._log_hold(
+                    ticker, position, None,
+                    f"independent monitor quote failed; position remains open; error={type(exc).__name__}",
+                )
+        elapsed = monitor_loop.time() - observed
+        self.position_monitor_stats["max_position_quote_age_seconds"] = round(elapsed, 3)
+        self.position_monitor_stats["last_errors"] = dict(failures)
+        self.position_monitor_stats["last_closed_positions"] = [row.get("ticker") for row in closed]
+        self.position_monitor_stats["poll_interval_seconds"] = self.position_monitor_interval
+        self.position_monitor_stats["api_limiter_minimum_request_interval_seconds"] = getattr(self.client, "_min_interval", None)
+        state.set_status(self.conn, "paper_position_monitor", json.dumps(self.position_monitor_stats, sort_keys=True))
+        if closed:
+            log.info("fast paper-position monitor closed %d position(s): %s", len(closed), [row["ticker"] for row in closed])
+        return dict(self.position_monitor_stats)
+
+    async def _background_model_training(self) -> None:
+        """Train only on settled, persistent market samples; retain champion on failure."""
+        while not self._stop.is_set():
+            try:
+                active_raw = state.get_status(self.conn, "adaptive_market_model", "{}") or "{}"
+                try:
+                    active = json.loads(active_raw)
+                except (TypeError, ValueError):
+                    active = {}
+                existing_samples = training_samples_from_database(self.conn)
+                sample_count = len(existing_samples)
+                last_count = int(state.get_status(self.conn, "adaptive_model_last_sample_count", "-1") or -1)
+                if sample_count > last_count:
+                    # SQLite reads stay on the event-loop thread; only the pure
+                    # CPU fit moves to the worker thread.
+                    from kalshi_bot.execution.intelligence import train_candidate
+                    result = await asyncio.to_thread(train_candidate, existing_samples, active or None)
+                    state.set_status(self.conn, "adaptive_market_model_training", json.dumps(result, sort_keys=True))
+                    state.set_status(self.conn, "adaptive_model_last_sample_count", str(sample_count))
+                    if result.get("status") == "activated":
+                        state.set_status(self.conn, "adaptive_market_model", json.dumps(result["candidate"], sort_keys=True))
+                        log.info("adaptive market model activated after chronological validation: n=%d brier=%.4f baseline=%.4f",
+                                 sample_count, result["candidate"]["validation_brier"], result["candidate"]["baseline_brier"])
+                    elif result.get("status") == "rejected":
+                        log.info("adaptive market model candidate rejected; validated model preserved: n=%d", sample_count)
+                    else:
+                        log.info("adaptive market model is waiting for resolved data: n=%d", sample_count)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("adaptive market model training failed; active model retained")
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=1800.0)
+
+    def _build_daily_report(self, equity: float, diagnostics: dict) -> dict:
+        """Persist an auditable, local daily paper performance summary."""
+        day = today_utc()
+        first = self.conn.execute(
+            "SELECT equity FROM bot_equity WHERE mode='paper' ORDER BY ts,rowid LIMIT 1"
+        ).fetchone()
+        day_start = state.equity_at_day_start(self.conn, "paper", day)
+        outcomes = self.conn.execute(
+            "SELECT strategy,ticker,outcome,realized_pnl,fees,details_json,ts "
+            "FROM bot_trade_outcomes WHERE mode='paper' ORDER BY ts"
+        ).fetchall()
+        wins = sum(float(row["realized_pnl"]) > 0 for row in outcomes)
+        losses = sum(float(row["realized_pnl"]) < 0 for row in outcomes)
+        daily_outcomes = [row for row in outcomes if str(row["ts"] or "").startswith(day)]
+        by_strategy: dict[str, dict] = {}
+        by_market: dict[str, dict] = {}
+        by_category: dict[str, dict] = {}
+        by_entry_price: dict[str, dict] = {}
+        durations = []
+        market_categories = {}
+        for ticker in {str(row["ticker"]) for row in outcomes}:
+            market_row = self.conn.execute("SELECT raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
+            try:
+                market_payload = json.loads(market_row["raw"] or "{}") if market_row else {}
+            except (TypeError, ValueError, json.JSONDecodeError):
+                market_payload = {}
+            market_categories[ticker] = str(
+                market_payload.get("_paper_category") or market_payload.get("category") or "unknown"
+            )
+
+        def add_performance(bucket: dict, key: str, row) -> None:
+            item = bucket.setdefault(key, {"completed": 0, "wins": 0, "losses": 0,
+                                           "net_after_fees": 0.0, "fees": 0.0})
+            net = float(row["realized_pnl"])
+            item["completed"] += 1
+            item["wins"] += int(net > 0)
+            item["losses"] += int(net < 0)
+            item["net_after_fees"] += net
+            item["fees"] += float(row["fees"] or 0)
+
+        for row in outcomes:
+            add_performance(by_strategy, str(row["strategy"] or "unknown"), row)
+            add_performance(by_market, str(row["ticker"] or "unknown"), row)
+            category = market_categories.get(str(row["ticker"]), "unknown")
+            add_performance(by_category, category, row)
+            try:
+                details = json.loads(row["details_json"] or "{}")
+                if not isinstance(details, dict):
+                    details = {}
+            except (TypeError, ValueError, json.JSONDecodeError):
+                details = {}
+            entry_price = details.get("entry_contract_price")
+            if entry_price is None:
+                entry_price = details.get("entry_price")
+            try:
+                if entry_price is not None:
+                    price = float(entry_price)
+                    if 0.0 <= price < 0.50:
+                        price_bucket = "under_50c"
+                    elif price < 0.70:
+                        price_bucket = "50_to_69c"
+                    elif price < 0.85:
+                        price_bucket = "70_to_84c"
+                    elif price < 0.95:
+                        price_bucket = "85_to_94c"
+                    else:
+                        price_bucket = "95c_plus"
+                    add_performance(by_entry_price, price_bucket, row)
+            except (TypeError, ValueError):
+                pass
+            try:
+                opened = details.get("position_opened_at")
+                exited = details.get("exit_timestamp") or row["ts"]
+                if opened:
+                    duration = (dt.datetime.fromisoformat(exited.replace("Z", "+00:00")) -
+                                dt.datetime.fromisoformat(opened.replace("Z", "+00:00"))).total_seconds()
+                    if duration >= 0:
+                        durations.append(duration)
+            except (TypeError, ValueError, AttributeError):
+                pass
+        equity_rows = [float(row[0]) for row in self.conn.execute(
+            "SELECT equity FROM bot_equity WHERE mode='paper' ORDER BY ts,rowid")]
+        peak = -float("inf")
+        max_drawdown = 0.0
+        for value in equity_rows:
+            peak = max(peak, value)
+            if peak > 0:
+                max_drawdown = max(max_drawdown, (peak - value) / peak)
+        realized = sum(float(row["realized_pnl"]) for row in outcomes)
+        exit_method = {name: {"completed": 0, "net_after_fees": 0.0, "fees": 0.0,
+                              "wins": 0, "_trade_net": []}
+                       for name in ("trailing_or_quick_exit", "hold_to_settlement", "other")}
+        for row in outcomes:
+            kind = str(row["outcome"] or "")
+            if "trailing" in kind or "quick" in kind:
+                group = "trailing_or_quick_exit"
+            elif kind in ("yes", "no", "void", "settlement"):
+                group = "hold_to_settlement"
+            else:
+                group = "other"
+            exit_method[group]["completed"] += 1
+            exit_method[group]["net_after_fees"] += float(row["realized_pnl"])
+            exit_method[group]["fees"] += float(row["fees"] or 0)
+            exit_method[group]["wins"] += int(float(row["realized_pnl"]) > 0)
+            exit_method[group]["_trade_net"].append(float(row["realized_pnl"]))
+        for metrics in exit_method.values():
+            sample = metrics.pop("_trade_net")
+            metrics["win_rate"] = metrics["wins"] / metrics["completed"] if metrics["completed"] else None
+            metrics["average_net_per_trade"] = sum(sample) / len(sample) if sample else None
+            spread = pstdev(sample) if len(sample) > 1 else 0.0
+            metrics["risk_adjusted_net_return"] = (metrics["average_net_per_trade"] / spread
+                                                   if spread > 0 else None)
+        shadow = shadow_performance(self.conn)
+        shadow_entry_ranges: dict[str, dict] = {}
+        for row in self.conn.execute(
+            "SELECT entry_price,hold_pnl,quick_exit_pnl,trailing_exit_pnl "
+            "FROM bot_shadow_trades WHERE status='settled' AND entry_price IS NOT NULL"
+        ):
+            entry = float(row["entry_price"])
+            if entry < 0.50:
+                price_bucket = "under_50c"
+            elif entry < 0.70:
+                price_bucket = "50_to_69c"
+            elif entry < 0.85:
+                price_bucket = "70_to_84c"
+            elif entry < 0.95:
+                price_bucket = "85_to_94c"
+            else:
+                price_bucket = "95c_plus"
+            bucket = shadow_entry_ranges.setdefault(price_bucket, {})
+            for method, column in (
+                ("hold_to_settlement", "hold_pnl"),
+                ("quick_exit", "quick_exit_pnl"),
+                ("trailing_exit", "trailing_exit_pnl"),
+            ):
+                value = row[column]
+                if value is None:
+                    continue
+                item = bucket.setdefault(method, {"samples": 0, "net_per_contract": 0.0, "wins": 0})
+                item["samples"] += 1
+                item["net_per_contract"] += float(value)
+                item["wins"] += int(float(value) > 0)
+        for bucket in shadow_entry_ranges.values():
+            for item in bucket.values():
+                item["average_net_per_contract"] = item["net_per_contract"] / item["samples"]
+                item["win_rate"] = item["wins"] / item["samples"]
+        try:
+            settlement_progress = json.loads(
+                state.get_status(self.conn, "settlement_worker_metrics", "{}") or "{}"
+            )
+        except (TypeError, ValueError):
+            settlement_progress = {}
+        health = [dict(row) for row in self.conn.execute(
+            "SELECT source,checked_at,status,detail FROM bot_external_source_health ORDER BY source")]
+        accounting = {}
+        try:
+            accounting = json.loads(state.get_status(self.conn, "paper_accounting_diagnostics", "{}") or "{}")
+        except (TypeError, ValueError):
+            pass
+        return {
+            "day_utc": day,
+            "starting_equity": float(first[0]) if first else float(self.settings.starting_balance),
+            "day_start_equity": day_start,
+            "current_equity": float(equity),
+            "net_profit_loss_since_start_after_fees": float(equity) - float(self.settings.starting_balance),
+            "realized_net_profit_loss_after_fees": realized,
+            "daily_realized_net_profit_loss_after_fees": sum(float(row["realized_pnl"]) for row in daily_outcomes),
+            "daily_completed_trades": len(daily_outcomes),
+            "daily_wins": sum(float(row["realized_pnl"]) > 0 for row in daily_outcomes),
+            "daily_losses": sum(float(row["realized_pnl"]) < 0 for row in daily_outcomes),
+            "completed_trades": len(outcomes),
+            "wins": wins,
+            "losses": losses,
+            "win_rate": wins / len(outcomes) if outcomes else None,
+            "maximum_drawdown_fraction": max_drawdown,
+            "average_trade_duration_seconds": sum(durations) / len(durations) if durations else None,
+            "duration_sample_count": len(durations),
+            "performance_by_strategy": by_strategy,
+            "performance_by_market": by_market,
+            "performance_by_market_category": by_category,
+            "performance_by_entry_price_range": by_entry_price,
+            "exit_method_counts": exit_method,
+            "close_timing": self._close_timing_counts(day),
+            "shadow_strategy_results": shadow,
+            "shadow_performance_by_entry_price_range": shadow_entry_ranges,
+            "settlement_status": settlement_progress,
+            "learning": {
+                "market_model": diagnostics.get("adaptive_model", {}),
+                "strategy_learning": diagnostics.get("learning", {}),
+                "exit_learning": diagnostics.get("exit_learning", {}),
+                "activation_requires_out_of_sample_improvement": True,
+            },
+            "accounting": {
+                "reconciliation_difference": accounting.get("cash_reconciliation_difference"),
+                "accounting_halt": state.get_status(self.conn, "paper_accounting_halt", "on"),
+                "risk_halt": state.get_status(self.conn, "kill_switch", "off"),
+                "risk_limits": diagnostics.get("risk_limits", {}),
+                "open_positions": accounting.get("open_position_count", 0),
+            },
+            "data_coverage": {
+                "markets": diagnostics.get("markets", 0),
+                "orderbooks": diagnostics.get("books", 0),
+                "market_data_quality": diagnostics.get("market_data_quality", {}),
+                "source_health": health,
+                "errors": diagnostics.get("orderbook_failures", {}),
+                "feature_samples": diagnostics.get("feature_coverage", {}),
+            },
+            "processing": {
+                "cycle_seconds": diagnostics.get("cycle_duration_seconds"),
+                "position_monitor": diagnostics.get("position_monitor", {}),
+                "api_request_stats": diagnostics.get("api_request_stats", {}),
+            },
+        }
+
+    def _close_timing_counts(self, day: str | None = None) -> dict:
+        """Count actual early-close outcome events and expiration settlements."""
+        params = ()
+        early_filter = "mode='paper' AND (outcome LIKE '%trailing_exit%' OR outcome LIKE '%quick_exit%')"
+        settle_filter = "mode='paper'"
+        if day:
+            early_filter = f"({early_filter}) AND substr(ts,1,10)=?"
+            settle_filter += " AND substr(ts,1,10)=?"
+            params = (day,)
+        early = self.conn.execute(
+            f"SELECT COUNT(*) FROM bot_trade_outcomes WHERE {early_filter}", params,
+        ).fetchone()[0]
+        settlements = self.conn.execute(
+            f"SELECT COUNT(*) FROM bot_settlements WHERE {settle_filter}", params,
+        ).fetchone()[0]
+        return {
+            "period_utc": day or "all_time",
+            "early_close_events": int(early),
+            "expiration_settlement_events": int(settlements),
+            "note": "Counts close events; partial exits and later settlement can both occur for one position.",
+        }
+
     async def cycle(self) -> None:
+        # Reserve the shared Kalshi request lane for live positions, open orders,
+        # and this cycle's paper decisions. Background catalog work yields here.
+        self.client.discovery_paused = True
+        try:
+            await self._cycle_impl()
+        finally:
+            self.client.discovery_paused = False
+
+    async def _cycle_impl(self) -> None:
+        cycle_started = asyncio.get_running_loop().time()
         now = dt.datetime.now(dt.UTC)
+        book_budget_seconds = 20.0
 
         state.set_status(
             self.conn, "last_heartbeat", now_iso()
@@ -146,53 +722,190 @@ class ExecutionEngine:
             self.conn, "mode", "paper"
         )
 
-        # Settle resolved simulated positions.
+        # Rebuild runtime cash from the durable ledger on each trade cycle.
+        # The settlement worker runs independently and only exposes committed
+        # payouts here; no in-memory or uncommitted payout is trusted.
+        runtime_cash_before_recovery = float(self.executor.cash)
+        recovered_cash = state.recover_paper_cash(self.conn, self.settings.starting_balance)
+        if abs(runtime_cash_before_recovery - recovered_cash) >= 0.005:
+            recovery_reason = "runtime cash refreshed from committed ledger flows; reconciliation gate remains authoritative"
+            recovery_event = {
+                "at": now_iso(),
+                "runtime_cash_before": runtime_cash_before_recovery,
+                "ledger_cash_after": recovered_cash,
+                "difference": recovered_cash - runtime_cash_before_recovery,
+                "reason": recovery_reason,
+                "source": "committed paper cash ledger; no correction ledger row is written",
+            }
+            state.set_status(self.conn, "paper_cash_recovery_event", json.dumps(recovery_event, sort_keys=True))
+            recovery_count = int(state.get_status(self.conn, "paper_cash_recovery_count", "0") or 0) + 1
+            state.set_status(self.conn, "paper_cash_recovery_count", str(recovery_count))
+            log.warning(
+                "PAPER CASH RECONCILIATION event=%d before=%.2f after=%.2f delta=%+.2f "
+                "reason=%s",
+                recovery_count, runtime_cash_before_recovery, recovered_cash,
+                recovered_cash - runtime_cash_before_recovery, recovery_reason,
+            )
+        self.executor.cash = recovered_cash
+        _refresh_accounting_gate(self.conn, self.executor.cash)
+
+        # Trade from the latest persisted/cache snapshot. Discovery runs in its
+        # own task, so a full catalog scan can never gate this paper cycle.
+        positions = state.get_positions(self.conn, "paper")
+        resting = state.load_resting_orders(self.conn)
+        required_tickers = set(positions) | {str(row.get("ticker")) for row in resting if row.get("ticker")}
+        markets = self.discovery.cycle_batch(required_tickers, limit=40)
+        markets = list({m["ticker"]: m for m in markets if m.get("ticker")}.values())
+        market_counts = Counter(
+            m.get("_paper_market_type", "other") for m in markets
+        )
+        state.set_status(
+            self.conn, "market_counts", json.dumps(dict(market_counts), sort_keys=True)
+        )
+        crypto_markets = [m for m in markets if any(
+            word in " ".join(str(m.get(k) or "") for k in ("ticker", "title", "subtitle", "yes_sub_title")).lower()
+            for word in ("btc", "bitcoin", "eth", "ethereum")
+        )]
+        crypto_15m = [m for m in crypto_markets if m.get("_paper_market_type") == "15_minute"]
+        log.info(
+            "paper scan batch: analyzed=%d types=%s crypto_analyzed=%d crypto_15m_analyzed=%d btc_eth_tickers=%s",
+            len(markets), dict(market_counts), len(crypto_markets), len(crypto_15m),
+            [m.get("ticker") for m in crypto_markets[:20]],
+        )
+        discovery_report = dict(self.discovery.report)
+        if discovery_report:
+            state.set_status(self.conn, "market_discovery_report",
+                             json.dumps(discovery_report, sort_keys=True))
+            log.info(
+                "MARKET DISCOVERY discovered_last_iteration=%d filtered_last_iteration=%d "
+                "eligible_last_iteration=%d eligible_cached=%d analyzed_batch=%d categories_cached=%s "
+                "types_cached=%s reasons=%s upcoming=%d newly_opened=%d",
+                discovery_report.get("total_discovered_last_iteration", 0),
+                discovery_report.get("filtered_last_iteration", 0),
+                discovery_report.get("eligible_last_iteration", 0),
+                discovery_report.get("eligible_cached_markets", 0), len(markets),
+                discovery_report.get("category_counts", {}),
+                discovery_report.get("market_type_counts", {}),
+                discovery_report.get("last_scan_counts", {}),
+                discovery_report.get("upcoming_last_iteration", 0),
+                discovery_report.get("newly_opened_markets", 0),
+            )
+            state.set_status(
+                self.conn, "upcoming_market_count",
+                str(discovery_report.get("upcoming_markets", 0)),
+            )
+            state.set_status(
+                self.conn, "newly_opened_market_count",
+                str(discovery_report.get("newly_opened_markets", 0)),
+            )
+
+        # Read-only public exchange/cross-market data; no credentials or orders.
         try:
-            settled = await settle.settle_open_positions(
-                self.client,
-                self.conn,
-                "paper",
-            )
-            if settled:
-                self.executor.cash += sum(
-                    r.payout for r in settled
-                )
-                log.info(
-                    "settled %d simulated positions",
-                    len(settled),
-                )
+            external_status = await asyncio.wait_for(refresh_public_market_sources(self.conn), timeout=8.0)
+            if external_status.get("updated"):
+                log.info("external public data refresh: %s", external_status.get("sources"))
         except Exception:
-            log.exception("settlement step failed")
+            log.exception("external public data refresh failed; continuing paper scan")
 
-        # Fetch open markets from configured series.
-        markets: list[dict] = []
-
-        for series_ticker in self.series:
-            markets.extend(
-                await collect_markets(
-                    self.client,
-                    self.conn,
-                    series_ticker,
-                    status="open",
-                )
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._refresh_listed_combo_markets(), timeout=5.0)
+        try:
+            combo_settlements = await asyncio.wait_for(
+                settle_simulated_combos(self.conn, self.client), timeout=5.0,
             )
+            if combo_settlements["resolved_legs"]:
+                log.info("paper sports combos resolved: %s", combo_settlements)
+        except Exception:
+            log.exception("paper combo outcome observation failed")
+
+        # Optional sportsbook data. Budgeted requests are public GETs only and
+        # are skipped unless the user supplies their own API key.
+        if self.settings.odds_api_key:
+            try:
+                odds_status = await asyncio.wait_for(update_market_references(
+                    self.conn, self.settings.odds_api_key, markets,
+                    daily_credit_limit=self.settings.sports_odds_daily_credits,
+                ), timeout=8.0)
+                log.info(
+                    "sportsbook refresh: status=%s reason=%s sports_market_candidates=%d sports_requested=%d api_calls=%d "
+                    "matched_markets=%d credits_used_today=%s daily_credit_limit=%d",
+                    "updated" if odds_status.get("updated") else "skipped",
+                    odds_status.get("reason", "completed"),
+                    odds_status.get("sports_market_candidates", 0),
+                    len(odds_status.get("sports", [])),
+                    len(odds_status.get("requests", [])),
+                    odds_status.get("matched_markets", 0),
+                    odds_status.get("credits_used", "unknown"),
+                    self.settings.sports_odds_daily_credits,
+                )
+                self.conn.execute(
+                    "INSERT INTO bot_external_source_health(source,checked_at,status,detail) VALUES(?,?,?,?) "
+                    "ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,status=excluded.status,detail=excluded.detail",
+                    ("the_odds_api", now.isoformat(), "ok" if odds_status.get("updated") else "skipped",
+                     str(odds_status.get("reason") or f"matched {odds_status.get('matched_markets', 0)} markets")[:180]),
+                )
+                self.conn.commit()
+            except httpx.HTTPStatusError as exc:
+                # Never log request URLs: The Odds API key is passed as a query parameter.
+                log.error("sportsbook reference request failed: HTTP %s; key value redacted", exc.response.status_code)
+                state.set_status(self.conn, "sports_odds_last_refresh", now.isoformat())
+                self.conn.execute(
+                    "INSERT INTO bot_external_source_health(source,checked_at,status,detail) VALUES(?,?,?,?) "
+                    "ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,status=excluded.status,detail=excluded.detail",
+                    ("the_odds_api", now.isoformat(), "error", f"HTTP {exc.response.status_code}; key value redacted"),
+                )
+                self.conn.commit()
+            except Exception as exc:
+                log.error("sportsbook reference refresh failed (%s); continuing paper scan; details redacted", type(exc).__name__)
+                state.set_status(self.conn, "sports_odds_last_refresh", now.isoformat())
+                self.conn.execute(
+                    "INSERT INTO bot_external_source_health(source,checked_at,status,detail) VALUES(?,?,?,?) "
+                    "ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,status=excluded.status,detail=excluded.detail",
+                    ("the_odds_api", now.isoformat(), "error", "Provider request failed; see engine log"),
+                )
+                self.conn.commit()
+        else:
+            log.info("sportsbook refresh skipped: ODDS_API_KEY is not configured in the running service environment")
 
         # Build market states from public orderbooks.
         books: dict[str, Book] = {}
         states: list[MarketState] = []
         marks: dict[str, float] = {}
+        feature_quality_counts = Counter()
+        active_model_raw = state.get_status(self.conn, "adaptive_market_model", "{}") or "{}"
+        try:
+            active_model = json.loads(active_model_raw)
+        except (TypeError, ValueError):
+            active_model = {}
 
+        book_failures = Counter()
+        skipped_books_budget = 0
+        books_started = asyncio.get_running_loop().time()
         for market in markets:
             ticker = market["ticker"]
 
+            # Protect the cycle's completion time. Required position/resting
+            # tickers are ordered first; remaining catalog candidates yield when
+            # the bounded quote window is exhausted.
+            if asyncio.get_running_loop().time() - books_started >= book_budget_seconds:
+                skipped_books_budget += 1
+                continue
+
             try:
-                book = parse_orderbook(
-                    await self.client.get_orderbook(ticker)
+                remaining_budget = max(
+                    0.25,
+                    book_budget_seconds - (asyncio.get_running_loop().time() - books_started),
                 )
-            except Exception:
+                book = parse_orderbook(await asyncio.wait_for(
+                    self.client.get_orderbook(ticker),
+                    timeout=min(ORDERBOOK_REQUEST_TIMEOUT_SECONDS, remaining_budget),
+                ))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                book_failures[type(exc).__name__] += 1
                 log.warning(
-                    "orderbook fetch failed for %s",
-                    ticker,
+                    "paper orderbook unavailable for %s (%s)", ticker, type(exc).__name__,
                 )
                 continue
 
@@ -201,9 +914,48 @@ class ExecutionEngine:
 
             books[ticker] = book
 
-            if book.best_bid is not None:
+            position = positions.get(ticker)
+            if position:
+                # A long YES is liquidated at the YES bid; a long NO is
+                # liquidated at the NO bid, represented by 1 - YES ask.
+                liquidation_mark = book.best_bid if position["contracts"] > 0 else book.best_ask
+                if liquidation_mark is not None:
+                    marks[ticker] = liquidation_mark
+            elif book.best_bid is not None:
                 marks[ticker] = book.best_bid
 
+            state.record_live_candle(
+                self.conn, market, int(now.timestamp()),
+                book.best_bid, book.best_ask,
+            )
+            recent_candles = state.recent_live_candles(
+                self.conn, int(now.timestamp()) - 20 * 60,
+            ).get(ticker, [])
+            asset, spot = _fresh_crypto_spot(self.conn, market, int(now.timestamp()))
+            threshold = _contract_threshold(market)
+            try:
+                volume = float(market.get("volume_24h_fp") or market.get("volume_fp") or market.get("volume") or 0.0)
+            except (TypeError, ValueError):
+                volume = 0.0
+            features = extract_market_features(
+                book, recent_candles, observed_at=now.timestamp(), spot=spot,
+                market_volume=volume, threshold=threshold,
+            )
+            if spot is not None and threshold is not None:
+                features["contract_threshold"] = threshold
+                features["spot_threshold_distance_pct"] = (spot - threshold) / threshold
+            features["underlying_asset"] = asset
+            features["active_model_yes_probability"] = predict_yes(active_model, features)
+            market["_paper_intelligence"] = features
+            feature_quality_counts[features["quality"]] += 1
+            if str(market.get("status") or "").lower() == "open":
+                record_feature_sample(self.conn, ticker, features, now.isoformat())
+            resolved_result = str(market.get("result") or "").lower()
+            if resolved_result in ("yes", "no", "void"):
+                resolve_feature_sample(self.conn, ticker, resolved_result)
+
+            if market.get("_paper_position_only"):
+                continue
             states.append(
                 MarketState(
                     ticker=ticker,
@@ -227,11 +979,27 @@ class ExecutionEngine:
                 )
             )
 
+            observe_shadow_quotes(
+                self.conn, ticker, book.best_bid, book.best_ask,
+            )
+
+        # Keep the local rolling candle window small while retaining enough
+        # history for a 15-minute cross-market signal and crash recovery.
+        self.conn.execute(
+            "DELETE FROM bot_live_candles WHERE end_ts < ?",
+            (int(now.timestamp()) - 20 * 60,),
+        )
+        self.conn.commit()
+
         # Check existing simulated resting orders.
+        self.risk.refresh_expired_daily_halt()
         killed = self.risk.kill_switch_on()
 
-        if not killed:
-            for fill in self.executor.check_resting(books):
+        accounting_blocked = (state.get_status(self.conn, "paper_accounting_halt", "off") or "off").lower() in ("on", "true", "1")
+        if not killed and not accounting_blocked:
+            for fill in self.executor.check_resting(
+                books, active_tickers={m["ticker"] for m in markets}
+            ):
                 log.info(
                     "paper resting fill: %s %s x%.1f",
                     fill.ticker,
@@ -239,8 +1007,38 @@ class ExecutionEngine:
                     fill.contracts,
                 )
 
+        # Evaluate existing positions before opening new ones.
+        closed = self.executor.take_quick_profits(books)
+        for item in closed:
+            log.info("paper profit exit: %s estimated net=%.2f", item["ticker"], item["estimated_net_profit"])
+
         # Update equity and daily P/L.
         equity = self.executor.snapshot_equity(marks)
+        accounting_raw = state.get_status(self.conn, "paper_accounting_diagnostics", "{}") or "{}"
+        try:
+            accounting = json.loads(accounting_raw)
+            log.info(
+                "paper accounting audit: equity=%.2f cycle_delta=%+.2f cash=%.2f cash_delta=%+.2f "
+                "open_mark_delta=%+.2f open_positions=%d basis=%.2f marked=%.2f "
+                "unrealized_gross=%+.2f realized_net=%+.2f fees=%.2f shadow_hold_pnl=%+.2f "
+                "cash_reconciliation=%+.4f",
+                accounting.get("equity", equity),
+                accounting.get("equity_change_since_previous_snapshot") or 0.0,
+                accounting.get("cash", 0.0),
+                accounting.get("cash_change_since_previous_snapshot") or 0.0,
+                accounting.get("open_mark_change_since_previous_snapshot") or 0.0,
+                accounting.get("open_position_count", 0),
+                accounting.get("open_cost_basis", 0.0), accounting.get("open_marked_value", 0.0),
+                accounting.get("unrealized_gross_pnl", 0.0), accounting.get("realized_trade_net_pnl", 0.0),
+                accounting.get("fees_recorded_in_fills", 0.0),
+                accounting.get("shadow", {}).get("hold_pnl", 0.0),
+                accounting.get("cash_reconciliation_difference", 0.0),
+            )
+        except (TypeError, ValueError):
+            log.warning("paper accounting diagnostic unavailable; status row was malformed")
+
+        # Recheck after settlement/exit fills and before considering new signals.
+        _refresh_accounting_gate(self.conn, self.executor.cash)
 
         day_start = state.equity_at_day_start(
             self.conn,
@@ -259,12 +1057,45 @@ class ExecutionEngine:
             "daily_pnl",
             f"{daily_pnl:.2f}",
         )
+        daily_loss_threshold = -max(0.0, equity) * 0.10
+        state.set_status(self.conn, "daily_loss_limit_amount", f"{daily_loss_threshold:.2f}")
+        state.set_status(self.conn, "daily_loss_limit_basis_equity", f"{equity:.2f}")
+        try:
+            current_accounting = json.loads(
+                state.get_status(self.conn, "paper_accounting_diagnostics", "{}") or "{}"
+            )
+        except (TypeError, ValueError):
+            current_accounting = {}
+        if self.risk.clear_proven_stale_accounting_halt(
+            equity, daily_pnl, current_accounting,
+        ):
+            log.warning(
+                "cleared legacy daily-loss halt after proving same-day ledger mismatch caused a false breach; "
+                "equity=%.2f daily_pnl=%.2f limit=%.2f cash_reconciliation=%+.4f",
+                equity, daily_pnl, daily_loss_threshold,
+                current_accounting.get("cash_reconciliation_difference", 0.0),
+            )
+        # The stale-halt check is deliberately after live accounting and risk
+        # metrics are refreshed. A cleared switch can resume new paper signals
+        # this cycle; resting orders skipped earlier in the cycle wait until the
+        # next cycle, so no order is replayed as a side effect of recovery.
+        killed = self.risk.kill_switch_on()
+        if self.risk.kill_switch_on():
+            log.warning(
+                "paper kill switch remains on: reason=%s trigger_type=%s triggered_at=%s "
+                "daily_pnl=%.2f current_dynamic_threshold=%.2f halt_day=%s",
+                state.get_status(self.conn, "halt_reason", "") or "unspecified",
+                state.get_status(self.conn, "kill_switch_trigger_type", "unknown") or "unknown",
+                state.get_status(self.conn, "kill_switch_triggered_at", "unknown") or "unknown",
+                daily_pnl, daily_loss_threshold,
+                state.get_status(self.conn, "daily_loss_halt_day", "") or "",
+            )
 
         # Update bankroll for dynamic position sizing.
         self.risk.bankroll = equity
 
         # Generate signals and simulate approved trades.
-        ctx = load_context()
+        ctx = load_context(self.conn)
 
         ctx.positions = {
             ticker: position["contracts"]
@@ -275,74 +1106,306 @@ class ExecutionEngine:
 
         n_signals = 0
         n_acted = 0
+        n_shadow_signals = 0
+        risk_blocks = Counter()
+        no_signal_counts = Counter()
 
+        # Gather and rank paper opportunities before spending any remaining
+        # exposure. Score uses sourced strategy probabilities, current ask/bid,
+        # fee model, visible top-five liquidity, time-to-close, data quality,
+        # and validated strategy shrinkage. No probability is synthesized here.
+        ranked_signals = []
         for market_state in states:
-            book = books[market_state.ticker]
-
+            book = books.get(market_state.ticker)
+            if book is None:
+                continue
+            features = market_state.meta.get("_paper_intelligence") or {}
             for strategy in self.strategies:
-                signals = strategy.generate_signals(
-                    market_state, ctx
-                )
-
+                signals = strategy.generate_signals(market_state, ctx)
+                if not signals:
+                    no_signal_counts[strategy.name] += 1
                 for sig in signals:
                     n_signals += 1
-
-                    exec_price = (
-                        book.best_ask
-                        if sig.side == "yes"
-                        else book.best_bid
-                    )
-
-                    acted = False
-
-                    if (
-                        killed
-                        or self.risk.kill_switch_on()
-                    ):
-                        reason = "kill_switch on"
-
-                    elif exec_price is None:
-                        reason = "no opposing liquidity"
-
-                    else:
-                        decision = self.risk.check(
-                            sig, exec_price
+                    model_probability = features.get("active_model_yes_probability")
+                    if model_probability is not None:
+                        sig.fair_value = min(0.99, max(0.01,
+                            0.80 * float(sig.fair_value) + 0.20 * float(model_probability)))
+                        sig.reason = (sig.reason + f" | validated_model_yes={float(model_probability):.4f}")[:500]
+                    market_quote = book.best_ask if sig.side == "yes" else book.best_bid
+                    side_price = market_quote if sig.side == "yes" else (1.0 - market_quote if market_quote is not None else None)
+                    probability = sig.fair_value if sig.side == "yes" else 1.0 - sig.fair_value
+                    edge = probability - side_price - taker_fee(side_price, 1.0) if side_price is not None else -1.0
+                    high_price_review = None
+                    if side_price is not None and side_price >= HIGH_PRICE_ENTRY_THRESHOLD:
+                        model_side_probability = (
+                            model_probability if sig.side == "yes"
+                            else (1.0 - model_probability if model_probability is not None else None)
                         )
-                        reason = decision.reason
+                        high_price_review = review_high_price_entry(
+                            sig.side, side_price, probability, model_side_probability,
+                        )
+                    depth_levels = book.asks if sig.side == "yes" else book.bids
+                    visible = sum(max(0.0, float(size)) for _, size in depth_levels[:5])
+                    liquidity_factor = min(1.0, visible / max(1.0, float(sig.contracts)))
+                    data_factor = 1.0 if features.get("entry_allowed") is True else 0.0
+                    try:
+                        hours = market_state.hours_to_close()
+                    except (TypeError, ValueError):
+                        hours = None
+                    time_factor = 0.75 if hours is None else 1.0 / (1.0 + max(0.0, hours - 24.0) / 24.0)
+                    learning = state.strategy_learning(self.conn, sig.strategy)
+                    risk_factor = float(learning.get("risk_multiplier", 1.0))
+                    priority = edge * liquidity_factor * data_factor * time_factor * risk_factor
+                    ranked_signals.append((priority, edge, liquidity_factor, time_factor, risk_factor,
+                                           high_price_review,
+                                           market_state, book, sig))
 
-                        if decision.allowed:
-                            result = await self.executor.execute(
-                                sig,
-                                decision.contracts,
-                                book,
-                            )
-                            acted = result is not None
+        ranked_signals.sort(key=lambda row: row[0], reverse=True)
+        for priority, rank_edge, liquidity_factor, time_factor, risk_factor, high_price_review, market_state, book, sig in ranked_signals:
+            features = market_state.meta.get("_paper_intelligence") or {}
+            exec_price = book.best_ask if sig.side == "yes" else book.best_bid
 
-                    state.record_signal(
-                        self.conn,
-                        sig.strategy,
-                        sig.ticker,
-                        sig.side,
-                        sig.contracts,
-                        sig.fair_value,
-                        exec_price,
-                        (
-                            f"{sig.reason} "
-                            f"| risk: {reason}"
-                        ),
-                        acted,
+            acted = False
+            fill = None
+            decision_contracts = sig.contracts
+
+            if (
+                killed
+                or self.risk.kill_switch_on()
+            ):
+                reason = "kill_switch on"
+
+            elif (state.get_status(self.conn, "paper_accounting_halt", "off") or "off").lower() in ("on", "true", "1"):
+                reason = "accounting reconciliation halt"
+
+            elif exec_price is None:
+                reason = "no opposing liquidity"
+
+            elif high_price_review is not None and not high_price_review["allowed"]:
+                reason = (
+                    f"high-priced contract rejected: {high_price_review['reason']}; "
+                    f"expected_net={high_price_review['expected_net_per_contract']}; "
+                    f"upside={high_price_review['maximum_upside_after_fee']:.4f}; "
+                    f"downside={high_price_review['downside_risk_with_fee']:.4f}"
+                )
+
+            elif not (features.get("entry_allowed") is True):
+                reason = "unreliable market data: " + ",".join(features.get("rejection_reasons") or ["unknown"])
+
+            elif ("candle" in sig.strategy and features.get("candle_age_seconds") is not None
+                  and float(features["candle_age_seconds"]) > 120):
+                reason = "stale candle data"
+
+            else:
+                decision = self.risk.check(
+                    sig, exec_price
+                )
+                reason = decision.reason
+                decision_contracts = decision.contracts
+
+                if decision.allowed:
+                    fill = await self.executor.execute(
+                        sig,
+                        decision.contracts,
+                        book,
                     )
+                    acted = fill is not None
+                    if not acted:
+                        reason = "paper executor did not fill"
 
-                    n_acted += int(acted)
+            side_current_price = (
+                exec_price if sig.side == "yes" else
+                (1.0 - exec_price if exec_price is not None else None)
+            )
+            if fill is not None and not fill.resting:
+                entry_price = float(fill.price)
+                trade_fee = float(fill.fee)
+                decision_name = "filled"
+                contracts_for_log = float(fill.contracts)
+                net_for_log = -trade_fee
+            elif fill is not None and fill.resting:
+                entry_price = float(sig.limit_price if sig.side == "yes" else 1.0 - sig.limit_price)
+                trade_fee = taker_fee(entry_price, float(fill.contracts))
+                decision_name = "queued"
+                contracts_for_log = float(fill.contracts)
+                net_for_log = -trade_fee
+            else:
+                entry_price = side_current_price
+                trade_fee = taker_fee(entry_price, float(decision_contracts)) if entry_price is not None and decision_contracts else 0.0
+                decision_name = "blocked"
+                contracts_for_log = float(decision_contracts or sig.contracts)
+                net_for_log = -trade_fee if entry_price is not None else None
+            log.info(
+                "PAPER BUY decision=%s contract=%s category=%s name=%r side=%s contracts=%.2f "
+                "entry_price=%s current_price=%s exit_price=n/a fees=%s "
+                "net_pnl_after_fees=%s ranked_net_edge_per_contract=%+.5f liquidity_factor=%.3f "
+                "time_factor=%.3f learned_risk_factor=%.3f high_price_expected_net=%s "
+                "high_price_upside=%s high_price_downside=%s reason=%s",
+                decision_name, sig.ticker,
+                market_state.meta.get("_paper_category") or market_state.meta.get("category") or "unknown",
+                str(market_state.meta.get("title") or market_state.meta.get("subtitle") or sig.ticker)[:120],
+                sig.side, contracts_for_log,
+                f"{entry_price:.4f}" if entry_price is not None else "unavailable",
+                f"{side_current_price:.4f}" if side_current_price is not None else "unavailable",
+                f"{trade_fee:.4f}" if fill is not None and not fill.resting else f"estimated:{trade_fee:.4f}",
+                f"{net_for_log:+.4f}" if net_for_log is not None else "unavailable",
+                rank_edge, liquidity_factor, time_factor, risk_factor,
+                f"{high_price_review['expected_net_per_contract']:+.4f}"
+                if high_price_review and high_price_review["expected_net_per_contract"] is not None else "n/a",
+                f"{high_price_review['maximum_upside_after_fee']:.4f}" if high_price_review else "n/a",
+                f"{high_price_review['downside_risk_with_fee']:.4f}" if high_price_review else "n/a",
+                f"{sig.reason}; {reason}",
+            )
+
+            state.record_signal(
+                self.conn,
+                sig.strategy,
+                sig.ticker,
+                sig.side,
+                sig.contracts,
+                sig.fair_value,
+                exec_price,
+                (
+                    f"{sig.reason} "
+                    f"| risk: {reason}"
+                ),
+                acted,
+            )
+            shadow_entry_price = None
+            if exec_price is not None:
+                shadow_entry_price = exec_price if sig.side == "yes" else 1.0 - exec_price
+            if not acted:
+                risk_blocks[reason] += 1
+            n_shadow_signals += int(record_shadow_signal(
+                self.conn, sig, shadow_entry_price, observed_at=now,
+                acted=acted, skip_reason=reason,
+            ))
+
+            n_acted += int(acted)
+        for market_state in states:
+            book = books.get(market_state.ticker)
+            if book is None:
+                continue
+
+            # Run every non-selected strategy as an independent paper-only
+            # shadow. It writes observations and never reaches the executor.
+            for strategy in self.shadow_strategies:
+                try:
+                    signals = strategy.generate_signals(market_state, ctx)
+                except Exception:
+                    log.exception("shadow strategy failed: %s", strategy.name)
+                    continue
+                if not signals:
+                    no_signal_counts[strategy.name] += 1
+                for sig in signals:
+                    entry_quote = book.best_ask if sig.side == "yes" else book.best_bid
+                    entry_price = (
+                        entry_quote if sig.side == "yes"
+                        else (1.0 - entry_quote if entry_quote is not None else None)
+                    )
+                    if record_shadow_signal(
+                        self.conn, sig, entry_price, observed_at=now,
+                        acted=False, skip_reason="parallel shadow only",
+                    ):
+                        n_shadow_signals += 1
+
+        feature_coverage = market_feature_report(self.conn)
+        try:
+            training_status = json.loads(
+                state.get_status(self.conn, "adaptive_market_model_training", "{}") or "{}"
+            )
+        except (TypeError, ValueError):
+            training_status = {"status": "unavailable"}
+        model_samples = int(feature_coverage.get("resolved_training_markets", 0) or 0)
+        diagnostics = {
+            "cycle_number": self._cycle_number + 1,
+            "completed_at": now_iso(),
+            "cycle_duration_seconds": round(asyncio.get_running_loop().time() - cycle_started, 3),
+            "markets": len(markets),
+            "markets_selected_for_analysis": len(markets),
+            "eligible_markets_cached": int(self.discovery.report.get("eligible_cached_markets", len(self.discovery.market_cache))),
+            "markets_discovered_last_iteration": int(self.discovery.report.get("total_discovered_last_iteration", 0)),
+            "markets_filtered_last_iteration": int(self.discovery.report.get("filtered_last_iteration", 0)),
+            "market_categories_cached": self.discovery.report.get("category_counts", {}),
+            "opportunity_ranking": {
+                "method": "fee-adjusted strategy edge x visible liquidity x time-to-close x validated risk shrinkage",
+                "candidates": len(ranked_signals),
+                "top_candidates": [
+                    {"ticker": row[6].ticker, "strategy": row[8].strategy,
+                     "rank_score": round(float(row[0]), 6), "expected_net_edge_per_contract": round(float(row[1]), 6),
+                     "visible_liquidity_factor": round(float(row[2]), 4),
+                     "high_price_review": row[5]}
+                    for row in ranked_signals[:10]
+                ],
+            },
+            "books": len(books),
+            "orderbook_failures": dict(book_failures),
+            "books_skipped_cycle_budget": skipped_books_budget,
+            "market_data_quality": dict(feature_quality_counts),
+            "feature_coverage": feature_coverage,
+            "adaptive_model": {
+                "active": bool(active_model.get("validated")),
+                "sample_count": active_model.get("sample_count", 0),
+                "available_training_samples": model_samples,
+                "minimum_samples": 100,
+                "training_progress": min(1.0, model_samples / 100.0),
+                "validation_brier": active_model.get("validation_brier"),
+                "training_status": training_status,
+            },
+            "close_timing": self._close_timing_counts(),
+            "position_monitor": dict(self.position_monitor_stats),
+            "discovery": dict(self.discovery.report),
+            "active_signals": n_signals,
+            "opportunities": n_signals + n_shadow_signals,
+            "paper_actions": n_acted,
+            "simulated_trades": n_acted,
+            "new_shadow_signals": n_shadow_signals,
+            "parallel_shadow_strategies": len(self.shadow_strategies),
+            "risk_block_reasons": dict(risk_blocks),
+            "no_signal_by_strategy": dict(no_signal_counts),
+            "learning": {
+                strategy.name: state.strategy_learning(self.conn, strategy.name)
+                for strategy in self.strategies + self.shadow_strategies
+            },
+            "exit_learning": {
+                strategy.name: state.exit_policy_learning(self.conn, strategy.name)
+                for strategy in self.strategies + self.shadow_strategies
+            },
+            "api_request_stats": dict(getattr(self.client, "request_stats", {})),
+            "risk_limits": {
+                "protected_reserve_rate": 0.20,
+                "per_trade_rate_of_available": 0.03,
+                "total_exposure_rate_of_available": 0.10,
+                "daily_loss_rate_of_equity": 0.10,
+            },
+        }
+        state.set_status(self.conn, "paper_cycle_diagnostics", json.dumps(diagnostics, sort_keys=True))
+        log.info(
+            "PAPER LEARNING samples=%d minimum=100 active=%s active_samples=%s "
+            "training_status=%s validation_brier=%s",
+            model_samples, diagnostics["adaptive_model"]["active"],
+            diagnostics["adaptive_model"]["sample_count"], training_status.get("status", "unknown"),
+            diagnostics["adaptive_model"]["validation_brier"],
+        )
+        state.set_status(self.conn, "shadow_strategy_performance", json.dumps(shadow_performance(self.conn), sort_keys=True))
+        self._cycle_number += 1
+        state.set_status(self.conn, "paper_cycle_count", str(self._cycle_number))
+        state.set_status(self.conn, "paper_last_completed_cycle", json.dumps(diagnostics, sort_keys=True))
+        daily_report = self._build_daily_report(equity, diagnostics)
+        daily_key = f"paper_daily_report:{today_utc()}"
+        state.set_status(self.conn, daily_key, json.dumps(daily_report, sort_keys=True))
+        state.set_status(self.conn, "paper_daily_report_latest", json.dumps(daily_report, sort_keys=True))
 
         log.info(
-            "paper cycle: %d markets, %d books, "
-            "%d signals, %d simulated actions, "
+            "paper cycle completed #%d: %d cached markets, %d books, "
+            "%d signals, %d simulated actions, %d new shadow observations, "
             "equity=%.2f daily_pnl=%.2f%s",
+            self._cycle_number,
             len(markets),
             len(books),
             n_signals,
             n_acted,
+            n_shadow_signals,
             equity,
             daily_pnl,
             (
@@ -351,6 +1414,66 @@ class ExecutionEngine:
                 else ""
             ),
         )
+        if n_acted == 0:
+            if n_signals:
+                log.info("paper scan inactivity: signals were blocked or could not fill; reasons=%s", dict(risk_blocks))
+            elif not books:
+                log.info("paper scan inactivity: no usable order books; no trades forced")
+            else:
+                log.info("paper scan inactivity: strategies found no fee-aware entry; no trades forced")
+
+    async def _refresh_listed_combo_markets(self) -> None:
+        """Cache publicly listed Kalshi combo legs and quotes with read-only GETs."""
+        previous = state.get_status(self.conn, "listed_combo_last_refresh", "") or ""
+        now = dt.datetime.now(dt.UTC)
+        if previous:
+            try:
+                if (now - dt.datetime.fromisoformat(previous.replace("Z", "+00:00"))).total_seconds() < 1800:
+                    return
+            except ValueError:
+                pass
+        cursor = None
+        pages = 0
+        updated = 0
+        while pages < 5:
+            try:
+                response = await self.client.get_multivariate_events(
+                    with_nested_markets=True, limit=200, cursor=cursor,
+                )
+            except Exception:
+                log.exception("listed combo market refresh failed")
+                return
+            events = response.get("events") or []
+            observed = now.isoformat()
+            for event in events:
+                for market in event.get("markets") or []:
+                    selected = market.get("mve_selected_legs") or []
+                    normalized = []
+                    for leg in selected:
+                        ticker = leg.get("market_ticker") or leg.get("ticker")
+                        side = str(leg.get("side") or "").lower()
+                        if ticker and side in ("yes", "no"):
+                            normalized.append({"market_ticker": ticker, "side": side})
+                    if len(normalized) < 2 or not market.get("ticker"):
+                        continue
+                    normalized.sort(key=lambda item: (item["market_ticker"], item["side"]))
+                    yes_bid = dollars(market.get("yes_bid_dollars", market.get("yes_bid")))
+                    yes_ask = dollars(market.get("yes_ask_dollars", market.get("yes_ask")))
+                    self.conn.execute(
+                        "INSERT INTO bot_kalshi_combo_markets(ticker,selected_legs_json,yes_bid,yes_ask,updated_at) "
+                        "VALUES(?,?,?,?,?) ON CONFLICT(ticker) DO UPDATE SET "
+                        "selected_legs_json=excluded.selected_legs_json,yes_bid=excluded.yes_bid,"
+                        "yes_ask=excluded.yes_ask,updated_at=excluded.updated_at",
+                        (market["ticker"], json.dumps(normalized, separators=(",", ":")), yes_bid, yes_ask, observed),
+                    )
+                    updated += 1
+            pages += 1
+            cursor = response.get("cursor")
+            if not cursor or not events:
+                break
+        state.set_status(self.conn, "listed_combo_last_refresh", now.isoformat())
+        state.set_status(self.conn, "listed_combo_markets_seen", str(updated))
+        self.conn.commit()
 
 
 def _f(value) -> float | None:
@@ -392,11 +1515,13 @@ def build(
         for name in args.strategies
     ]
 
+    scan_series = list(dict.fromkeys([*args.series, "AUTO"]))
+
     return ExecutionEngine(
         settings=settings,
         mode="paper",
         strategies=strategies,
-        series=args.series,
+        series=scan_series,
         client=client,
         executor=executor,
         conn=conn,
@@ -427,7 +1552,7 @@ def main() -> None:
     parser.add_argument(
         "--strategies",
         nargs="+",
-        default=["expiry_convergence"],
+        default=DEFAULT_STRATEGIES,
         choices=sorted(STRATEGIES),
     )
 

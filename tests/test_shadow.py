@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+import datetime as dt
+
+import pytest
+
+from kalshi_bot.execution import state
+from kalshi_bot.execution.shadow import (
+    observe_shadow_quotes,
+    record_shadow_signal,
+    settle_shadow_trades,
+    shadow_performance,
+)
+from kalshi_bot.execution.settle import settle_open_positions
+from kalshi_bot.strategies.base import Signal
+
+
+def test_shadow_records_are_paper_only_fee_aware_and_restart_persistent(tmp_path):
+    path = tmp_path / "shadow.db"
+    conn = state.connect(path)
+    signal = Signal("MKT-S", "yes", 10, 0.8, strategy="shadow-test")
+    now = dt.datetime.now(dt.UTC)
+    assert record_shadow_signal(conn, signal, 0.50, observed_at=now, skip_reason="risk cap")
+    assert not record_shadow_signal(conn, signal, 0.50, observed_at=now, skip_reason="duplicate")
+    observe_shadow_quotes(conn, "MKT-S", 0.64, 0.66)
+    row = conn.execute("SELECT * FROM bot_shadow_trades").fetchone()
+    assert row["quick_exit_pnl"] is not None
+    observe_shadow_quotes(conn, "MKT-S", 0.85, 0.87)
+    observe_shadow_quotes(conn, "MKT-S", 0.76, 0.78)
+    row = conn.execute("SELECT * FROM bot_shadow_trades").fetchone()
+    assert row["trailing_exit_pnl"] is not None
+    assert row["best_exit_pnl"] > row["trailing_exit_pnl"]
+    assert settle_shadow_trades(conn, "MKT-S", "yes") == 1
+    settled = conn.execute("SELECT hold_pnl,status FROM bot_shadow_trades").fetchone()
+    assert settled["status"] == "settled"
+    assert settled["hold_pnl"] > 0
+    assert shadow_performance(conn)[0]["settled"] == 1
+    conn.close()
+
+    reopened = state.connect(path)
+    assert reopened.execute("SELECT COUNT(*) FROM bot_shadow_trades WHERE status='settled'").fetchone()[0] == 1
+    reopened.close()
+
+
+def test_shadow_learning_waits_for_distinct_market_sample_floor(tmp_path):
+    conn = state.connect(tmp_path / "learning.db")
+    for i in range(5):
+        state.record_trade_outcome(conn, "guarded", f"ACTUAL-{i}", "no", -1)
+    early = state.strategy_learning(conn, "guarded")
+    assert early["risk_multiplier"] == 1.0
+    assert early["samples"] == 5
+
+    for i in range(29):
+        stamp = dt.datetime.now(dt.UTC) + dt.timedelta(minutes=i)
+        signal = Signal(f"MISSED-{i}", "yes", 1, 0.8, strategy="guarded")
+        record_shadow_signal(conn, signal, 0.9, observed_at=stamp, skip_reason="total exposure cap")
+        settle_shadow_trades(conn, signal.ticker, "no")
+    # Counterfactuals are compared, but executed decisions are adjusted only
+    # after an independent walk-forward validation set of real outcomes.
+    for i in range(29):
+        state.record_trade_outcome(conn, "guarded", f"ACTUAL-MORE-{i}", "no", -1)
+    learned = state.strategy_learning(conn, "guarded")
+    assert learned["samples"] == 34
+    assert learned["training_samples"] >= 20
+    assert learned["validation_samples"] >= 10
+    assert learned["shadow_market_samples"] == 29
+    assert learned["validation_passed"] is True
+    assert learned["risk_multiplier"] == 0.5
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_shadow_only_market_is_resolved_without_a_real_position(tmp_path):
+    conn = state.connect(tmp_path / "shadow-settle.db")
+    signal = Signal("SHADOW-ONLY", "yes", 1, 0.7, strategy="shadow-only")
+    record_shadow_signal(conn, signal, 0.5, observed_at=dt.datetime.now(dt.UTC))
+
+    class SettledClient:
+        async def get_market(self, ticker):
+            return {"ticker": ticker, "status": "settled", "result": "yes"}
+
+    assert await settle_open_positions(SettledClient(), conn, "paper") == []
+    row = conn.execute("SELECT status,hold_pnl FROM bot_shadow_trades").fetchone()
+    assert row["status"] == "settled"
+    assert row["hold_pnl"] > 0
+    conn.close()

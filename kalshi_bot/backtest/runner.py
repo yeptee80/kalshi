@@ -7,24 +7,76 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
+import time
+from statistics import median
+from zoneinfo import ZoneInfo
 
 from kalshi_bot.backtest.engine import Backtester, BacktestResult
 from kalshi_bot.data.store import connect
+from kalshi_bot.execution import state
 from kalshi_bot.strategies import STRATEGIES
 from kalshi_bot.strategies.base import Context, Strategy
 
 
-def load_context() -> Context:
+def load_context(conn=None) -> Context:
     """Load all stored external signals into a Context keyed by
     (source, key, target_date); dict payloads are parsed from raw JSON."""
-    conn = connect()
+    owns_conn = conn is None
+    conn = conn or connect()
     signals = {}
     for r in conn.execute("SELECT source, key, target_date, raw, value FROM external_signals"):
         payload = json.loads(r["raw"]) if r["raw"] else r["value"]
         signals[(r["source"], r["key"], r["target_date"])] = payload
-    conn.close()
-    return Context(signals=signals)
+    try:
+        cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(minutes=15)).isoformat()
+        refs = conn.execute(
+            "SELECT ticker,event_ticker,raw_json FROM bot_sports_reference_snapshots "
+            "WHERE observed_at>=? ORDER BY observed_at DESC", (cutoff,),
+        )
+        for row in refs:
+            payload = json.loads(row["raw_json"])
+            start_raw = payload.get("commence_time")
+            if not start_raw:
+                continue
+            start = dt.datetime.fromisoformat(str(start_raw).replace("Z", "+00:00"))
+            target_date = start.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+            key = ("sportsbook_reference", row["event_ticker"], target_date)
+            entry = signals.setdefault(key, {"_start_time": start.isoformat()})
+            entry.setdefault("_start_time", start.isoformat())
+            entry[row["ticker"]] = float(payload["probability"])
+    except Exception:
+        pass
+    try:
+        market_candles = state.recent_live_candles(
+            conn, int(time.time()) - 15 * 60
+        )
+    except Exception:
+        market_candles = {}
+    try:
+        cutoff = int(time.time()) - 15 * 60
+        for asset in ("BTC", "ETH"):
+            rows = conn.execute(
+                "SELECT candle_ts,source,close FROM bot_external_candles "
+                "WHERE asset=? AND candle_ts>=? ORDER BY candle_ts,source", (asset, cutoff),
+            )
+            by_minute: dict[int, list[tuple[str, float]]] = {}
+            for row in rows:
+                by_minute.setdefault(int(row["candle_ts"]), []).append((row["source"], float(row["close"])))
+            series = []
+            for ts, values in sorted(by_minute.items()):
+                if len({source for source, _ in values}) < 2:
+                    continue
+                series.append({"end_ts": ts, "close": float(median(v for _, v in values)),
+                               "venue_count": len(values), "sources": [source for source, _ in values]})
+            if series:
+                signals[("crypto_spot", asset, "series")] = series
+    except Exception:
+        pass
+    if owns_conn:
+        conn.close()
+    return Context(signals=signals, market_candles=market_candles)
 
 
 def load_data(series: list[str], settled_only: bool = True):

@@ -7,12 +7,15 @@ tables exist, and the kill-switch write round-trip.
 from __future__ import annotations
 
 import sqlite3
+import datetime as dt
+import json
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from kalshi_bot.ui.server import create_app
+from kalshi_bot.execution import state as execution_state
 
 
 @pytest.fixture()
@@ -90,9 +93,71 @@ def test_status_empty_db(client: TestClient) -> None:
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == {}
-    assert body["trading_mode"] in ("paper", "demo", "live")
-    assert "max_daily_loss" in body["risk_limits"]
+    assert body["trading_mode"] == "paper"
+    assert body["risk_limits"]["starting_balance"] == 1000.0
+    assert body["risk_limits"]["protected_reserve_rate"] == 0.20
+    assert body["risk_limits"]["per_trade_rate"] == 0.03
+    assert body["risk_limits"]["total_open_rate"] == 0.10
+    assert body["risk_limits"]["daily_loss_rate"] == 0.10
     assert "server_time" in body
+
+
+def test_sports_reference_and_combo_views_degrade_cleanly(client: TestClient) -> None:
+    assert client.get("/api/sports/references").json() == {
+        "references": [], "latest_api_usage": None,
+    }
+    assert client.get("/api/sports/combos/listed").json() == {"listed_combo_markets": []}
+    assert client.get("/api/sports/combos/performance").json() == {
+        "performance_by_legs_and_strategy": [],
+    }
+
+
+def test_data_sources_distinguishes_unchecked_from_connected(client: TestClient) -> None:
+    body = client.get("/api/data-sources").json()
+    assert body["connection_checks"][0]["status"] == "not_checked"
+    assert body["configured_credentials"]["the_odds_api"] is False
+    assert body["sports_availability"]["status"] == "not_connected"
+
+
+def test_combo_simulation_requires_fresh_sourced_legs_and_persists_paper_only(db_path: Path, client: TestClient) -> None:
+    conn = execution_state.connect(db_path)
+    observed = dt.datetime.now(dt.UTC).isoformat()
+    for ticker, team in (("KXNFLGAME-EVENT-YES", "Home"), ("KXNFLGAME-EVENT-ALT", "Away")):
+        reference = {"selection": team, "home_team": "Home", "away_team": "Away", "market_kind": "moneyline"}
+        conn.execute(
+            "INSERT INTO bot_sports_reference_snapshots(observed_at,ticker,event_ticker,sport_key,market_key,line,yes_probability,yes_decimal_odds,no_decimal_odds,bookmaker_count,bookmakers,source,raw_json) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (observed, ticker, "KXNFLGAME-EVENT", "americanfootball_nfl", "h2h", None, .6, 1.7, None, 2,
+             '["book-a","book-b"]', "The Odds API", json.dumps(reference)),
+        )
+    conn.commit()
+    conn.close()
+
+    response = client.post("/api/sports/combos/simulate", json={
+        "legs": [{"ticker": "KXNFLGAME-EVENT-YES", "side": "yes"},
+                 {"ticker": "KXNFLGAME-EVENT-ALT", "side": "no"}],
+        "stake": 10, "entry_price": .20,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["mode"] == "paper_analysis_only"
+    assert body["potential_payout"] == 50
+    assert body["fees"] is not None
+    assert body["expected_value"] is not None
+    assert body["quote_basis"] == "user-entered scenario price"
+    history = client.get("/api/sports/combos/performance").json()["performance_by_legs_and_strategy"]
+    assert history == []  # pending scenario is tracked, not falsely counted as a result
+    recent = client.get("/api/performance").json()["sports_combo_history"]
+    assert recent[0]["status"] == "simulated_pending"
+
+
+def test_combo_simulation_fails_closed_without_exact_reference(client: TestClient) -> None:
+    response = client.post("/api/sports/combos/simulate", json={
+        "legs": [{"ticker": "MISSING-A", "side": "yes"},
+                 {"ticker": "MISSING-B", "side": "no"}],
+        "stake": 5,
+    })
+    assert response.status_code == 409
 
 
 @pytest.mark.parametrize(
@@ -192,6 +257,8 @@ def test_kill_switch_round_trip(db_path: Path, client: TestClient) -> None:
     status = client.get("/api/status").json()["status"]
     assert status["kill_switch"] == "on"
     assert status["halt_reason"] == "manual via UI"
+    assert status["kill_switch_trigger_type"] == "manual"
+    assert status["kill_switch_triggered_at"]
 
     r = client.post("/api/kill_switch", json={"on": False})
     assert r.json()["kill_switch"] == "off"
@@ -210,6 +277,34 @@ def test_kill_switch_preserves_other_status_keys(db_path: Path, client: TestClie
 
 def test_kill_switch_rejects_bad_body(client: TestClient) -> None:
     assert client.post("/api/kill_switch", json={}).status_code == 422
+
+
+def test_upcoming_and_shadow_endpoints_are_safe_before_engine_initializes(client: TestClient) -> None:
+    upcoming = client.get("/api/upcoming-markets").json()
+    shadow = client.get("/api/shadow-performance").json()
+    assert upcoming["watchlist"] == []
+    assert upcoming["paper_only"] is True
+    assert shadow["strategies"] == []
+    assert shadow["external_validation"] == []
+    assert shadow["paper_only"] is True
+
+
+def test_compact_diagnostics_endpoint_exposes_reports_without_credentials(db_path: Path, client: TestClient) -> None:
+    _seed(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT INTO bot_status(key,value) VALUES(?,?)",
+        ("incremental_market_discovery", json.dumps({"eligible_cached_markets": 83, "category_counts": {"Crypto": 12}})),
+    )
+    conn.execute("INSERT INTO bot_status(key,value) VALUES(?,?)", ("ODDS_API_KEY", "must-not-be-returned"))
+    conn.commit()
+    conn.close()
+
+    response = client.get("/api/diagnostics")
+    assert response.status_code == 200
+    assert response.json()["paper_only"] is True
+    assert response.json()["diagnostics"]["incremental_market_discovery"]["eligible_cached_markets"] == 83
+    assert "must-not-be-returned" not in response.text
 
 
 # ---------------------------------------------------------------- static SPA

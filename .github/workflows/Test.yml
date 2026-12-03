@@ -3,7 +3,7 @@ name: Kalshi Bot Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, paper-upgrade]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -39,3 +39,6 @@ jobs:
           LIVE_TRADING_ACK: "no"
         run: |
           python -m pytest -q
+
+      - name: Smoke-check public read-only data feeds
+        run: python scripts/verify_public_feeds.py

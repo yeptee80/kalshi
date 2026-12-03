@@ -46,10 +46,8 @@
   <section class="panel panel-equity">
     <div class="panel-head">
       <h2>Equity</h2>
-      <div class="seg" id="equity-modes" role="tablist" aria-label="Equity mode">
-        <button role="tab" data-mode="paper" class="on">paper</button>
-        <button role="tab" data-mode="demo">demo</button>
-        <button role="tab" data-mode="live">live</button>
+      <div class="seg" id="equity-modes" aria-label="Trading mode">
+        <span class="on">paper account</span>
       </div>
       <span class="panel-stat num" id="equity-latest"></span>
     </div>
@@ -58,6 +56,12 @@
       <div class="chart-tip" id="equity-tip" hidden></div>
       <p class="empty" id="equity-empty" hidden>No equity points yet — the engine writes one per loop once it starts.</p>
     </div>
+  </section>
+
+  <section class="panel panel-performance">
+    <div class="panel-head"><h2>Paper performance</h2></div>
+    <dl id="performance-summary" class="performance-summary"></dl>
+    <p class="empty" id="performance-empty" hidden>No completed paper trades yet.</p>
   </section>
 
   <section class="panel panel-positions">

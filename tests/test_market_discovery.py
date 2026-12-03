@@ -1,0 +1,307 @@
+from __future__ import annotations
+
+import datetime as dt
+from collections import Counter
+
+import pytest
+
+from kalshi_bot.data.collector import discover_fifteen_minute_markets, is_fifteen_minute_series
+from kalshi_bot.execution import state
+
+
+class PagedMarketClient:
+    def __init__(self):
+        self.last_market_discovery_report = None
+        self.requests = []
+
+    async def get_series_list(self):
+        return [
+            {"ticker": "KXBTC15M", "title": "Bitcoin 15 Minute", "category": "Crypto"},
+            {"ticker": "KXETH15M", "frequency": "15m", "category": "Crypto"},
+            {"ticker": "KXNFLGAME", "category": "Sports"},
+        ]
+
+    async def get_markets(self, *, series_ticker=None, status=None, min_close_ts=None,
+                          max_close_ts=None, limit=1000, cursor=None):
+        self.requests.append((series_ticker, cursor))
+        if series_ticker == "KXBTC15M":
+            return {"markets": [market("KXBTC15M-BTC-YES"), market("KXBTC15M-BTC-NO")], "cursor": None}
+        if series_ticker == "KXETH15M":
+            return {"markets": [market("KXETH15M-ETH-YES")], "cursor": None}
+        if cursor is None:
+            return {"markets": [market("KXOTHER-EVENT", "General open market")], "cursor": "page-2"}
+        return {"markets": [market("KXBTC15M-BTC-YES"), market("KXNFLGAME-EVENT", "Football game winner")], "cursor": None}
+
+
+def market(ticker, title="Bitcoin price in 15 minutes"):
+    return {"ticker": ticker, "series_ticker": ticker.split("-", 1)[0],
+            "title": title, "status": "open", "close_time": "2099-01-01T00:00:00Z",
+            "volume_fp": "100"}
+
+
+@pytest.mark.asyncio
+async def test_discovery_paginates_and_restores_targeted_btc_eth_series():
+    client = PagedMarketClient()
+    results = await discover_fifteen_minute_markets(client, include_supported_sports=True)
+    by_ticker = {item["ticker"]: item for item in results}
+    report = client.last_market_discovery_report
+
+    assert report["total_discovered"] == 5
+    assert report["filtered"] == 4
+    assert report["eligible"] == 4
+    assert report["rejection_reasons"]["not_short_interval_or_supported_sports"] == 1
+    assert by_ticker["KXBTC15M-BTC-NO"]["_paper_market_type"] == "15_minute"
+    assert by_ticker["KXETH15M-ETH-YES"]["_paper_market_type"] == "15_minute"
+    assert by_ticker["KXNFLGAME-EVENT"]["_paper_market_type"] == "moneyline"
+    assert report["global_pages"] == 2
+    assert report["targeted_series_pages"] == 4
+    assert report["targeted_series_count"] == 3
+    assert report["close_window_pages"] == 2
+    assert report["close_window_page_limit_hit"] is False
+    assert ("KXBTC15M", None) in client.requests
+    assert ("KXETH15M", None) in client.requests
+    assert ("KXNFLGAME", None) in client.requests
+
+
+def test_series_detection_uses_original_series_ticker_and_frequency_metadata():
+    assert is_fifteen_minute_series({"ticker": "KXBTC15M"})
+    assert is_fifteen_minute_series({"ticker": "KXTEST", "frequency": "Every 15 minutes"})
+    assert not is_fifteen_minute_series({"ticker": "KXTEST", "frequency": "Daily"})
+
+
+def test_incremental_discovery_keeps_all_categories_and_premarket_rows(tmp_path):
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "all-categories.db")
+
+    class Client:
+        pass
+
+    discovery = IncrementalMarketDiscovery(Client(), conn)
+    categories = {
+        "KXSTOCK": "Financial", "KXINDEX": "Financial", "KXCOM": "Commodities",
+        "KXWEATHER": "Climate and Weather", "KXECON": "Economics", "KXBTC15M": "Crypto",
+    }
+    discovery._series = {ticker: {"ticker": ticker, "category": category}
+                        for ticker, category in categories.items()}
+    rows = [market(f"{ticker}-OPEN", f"{category} contract") | {"series_ticker": ticker}
+            for ticker, category in categories.items()]
+    counts = discovery._ingest(rows)
+
+    assert counts["eligible"] == len(categories)
+    assert {item["_paper_category"] for item in discovery.market_cache.values()} == set(categories.values())
+    assert all(item["_paper_market_type"] == "general" for item in discovery.market_cache.values()
+               if item["series_ticker"] != "KXBTC15M")
+    assert discovery.market_cache["KXBTC15M-OPEN"]["_paper_market_type"] == "15_minute"
+
+    upcoming = market("KXSTOCK-NEXT", "Upcoming stock market") | {
+        "series_ticker": "KXSTOCK", "status": "unopened",
+        "open_time": "2099-01-01T09:30:00Z", "close_time": "2099-01-01T16:00:00Z",
+    }
+    prepared, reason = discovery._prepare_market(upcoming)
+    assert prepared is None and reason == "upcoming"
+    assert conn.execute("SELECT COUNT(*) FROM bot_upcoming_markets WHERE ticker='KXSTOCK-NEXT'").fetchone()[0] == 1
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_catalog_attribute_error_does_not_block_btc_eth_priority_scans(tmp_path):
+    conn = state.connect(tmp_path / "catalog-error.db")
+
+    class BrokenCatalogClient:
+        def __init__(self):
+            self.market_requests = []
+
+        async def get_series_list(self):
+            raise AttributeError("catalog shape changed")
+
+        async def get_markets(self, *, series_ticker=None, status=None, limit=1000, cursor=None):
+            self.market_requests.append((series_ticker, status))
+            return {"markets": [], "cursor": None}
+
+    client = BrokenCatalogClient()
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    discovery = IncrementalMarketDiscovery(client, conn)
+    assert discovery._sports_cursors == {}
+    stop = __import__("asyncio").Event()
+
+    async def stop_after_one_iteration():
+        stop.set()
+        return Counter()
+
+    discovery._scan_global_upcoming = stop_after_one_iteration
+    await discovery.run(stop)
+
+    assert ("KXBTC15M", "open") in client.market_requests
+    assert ("KXETH15M", "open") in client.market_requests
+    assert discovery.report["catalog_error"] == "AttributeError"
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_malformed_catalog_rows_are_ignored_not_raised(tmp_path):
+    conn = state.connect(tmp_path / "malformed-catalog.db")
+
+    class MalformedCatalogClient:
+        async def get_series_list(self):
+            return [None, "not-a-series", {"ticker": "KXBTC15M", "category": "Crypto"}]
+
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    discovery = IncrementalMarketDiscovery(MalformedCatalogClient(), conn)
+    await discovery._refresh_series_catalog()
+    assert discovery.report["malformed_series_rows"] == 2
+    assert "KXBTC15M" in discovery._short_series
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_malformed_market_page_does_not_raise_attribute_error_or_stop_eth_scan(tmp_path):
+    conn = state.connect(tmp_path / "malformed-page.db")
+
+    class ShapeChangingClient:
+        def __init__(self):
+            self.calls = []
+
+        async def get_markets(self, *, series_ticker=None, status=None, limit=1000, cursor=None):
+            self.calls.append((series_ticker, status))
+            if series_ticker == "KXBTC15M":
+                return None
+            return {"markets": [], "cursor": None}
+
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    client = ShapeChangingClient()
+    discovery = IncrementalMarketDiscovery(client, conn)
+    counts = await discovery._scan_priority()
+    assert counts["request_error:TypeError"] >= 2
+    assert ("KXETH15M", "open") in client.calls
+    assert not any("AttributeError" in key for key in counts)
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_priority_cursor_resets_and_market_discovery_recovers(tmp_path):
+    """A stale BTC pagination cursor cannot strand the 15-minute lane."""
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "stale-cursor-recovery.db")
+
+    class CursorClient:
+        def __init__(self):
+            self.calls = []
+            self.failed_stale_cursor = False
+
+        async def get_markets(self, *, series_ticker=None, status=None, limit=1000, cursor=None):
+            self.calls.append((series_ticker, status, cursor))
+            if series_ticker == "KXBTC15M" and status == "open" and cursor == "stale" and not self.failed_stale_cursor:
+                self.failed_stale_cursor = True
+                raise TimeoutError("old cursor request timed out")
+            if series_ticker == "KXBTC15M" and status == "open" and cursor is None:
+                return {"markets": [market("KXBTC15M-RECOVERED")], "cursor": None}
+            return {"markets": [], "cursor": None}
+
+    client = CursorClient()
+    discovery = IncrementalMarketDiscovery(client, conn)
+    discovery._series_cursors[("KXBTC15M", "open")] = "stale"
+    await discovery._scan_priority()
+    assert ("KXBTC15M", "open") not in discovery._series_cursors
+    await discovery._scan_priority()
+    assert "KXBTC15M-RECOVERED" in discovery.market_cache
+    assert ("KXBTC15M", "open", None) in client.calls
+    conn.close()
+
+
+def test_expired_cache_entries_are_removed_and_fresh_markets_remain(tmp_path):
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "expired-cache-prune.db")
+
+    class Client:
+        pass
+
+    discovery = IncrementalMarketDiscovery(Client(), conn)
+    expired = market("KXZEC15M-EXPIRED") | {"close_time": "2000-01-01T00:00:00Z"}
+    fresh = market("KXZEC15M-FRESH")
+    discovery.market_cache = {expired["ticker"]: expired, fresh["ticker"]: fresh}
+    discovery._seen_at = {ticker: 1e20 for ticker in discovery.market_cache}
+    discovery._prune()
+    assert set(discovery.market_cache) == {fresh["ticker"]}
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_preopen_market_is_persisted_then_prioritized_when_it_opens(tmp_path):
+    class LifecycleClient:
+        def __init__(self):
+            self.phase = "preopen"
+
+        async def get_series_list(self):
+            return [{"ticker": "KXBTC15M", "title": "Bitcoin 15 minute", "category": "Crypto"}]
+
+        async def get_markets(self, *, series_ticker=None, status=None, min_close_ts=None,
+                              max_close_ts=None, limit=1000, cursor=None):
+            if min_close_ts is not None:
+                return {"markets": [], "cursor": None}
+            if status == "unopened":
+                if self.phase == "preopen":
+                    return {"markets": [upcoming_market()], "cursor": None}
+                return {"markets": [], "cursor": None}
+            if self.phase == "preopen":
+                return {"markets": [], "cursor": None}
+            return {"markets": [old_open_market(), newly_open_market()], "cursor": None}
+
+    conn = state.connect(tmp_path / "lifecycle.db")
+    client = LifecycleClient()
+    assert await discover_fifteen_minute_markets(client, conn, max_pages=2) == []
+    assert client.last_market_discovery_report["upcoming_markets"] == 1
+    assert conn.execute("SELECT opened_at FROM bot_upcoming_markets WHERE ticker='KXBTC15M-NEXT'").fetchone()["opened_at"] is None
+
+    client.phase = "live"
+    live = await discover_fifteen_minute_markets(client, conn, max_pages=2)
+    assert live[0]["ticker"] == "KXBTC15M-NEXT"
+    assert live[0]["_paper_newly_opened"] is True
+    assert client.last_market_discovery_report["newly_opened_markets"] == 1
+    assert conn.execute("SELECT opened_at FROM bot_upcoming_markets WHERE ticker='KXBTC15M-NEXT'").fetchone()["opened_at"]
+    conn.close()
+
+
+def upcoming_market():
+    return {"ticker": "KXBTC15M-NEXT", "series_ticker": "KXBTC15M", "title": "Bitcoin 15 minute", 
+            "status": "unopened", "open_time": "2099-01-01T00:00:00Z", "close_time": "2099-01-01T00:15:00Z"}
+
+
+def old_open_market():
+    now = dt.datetime.now(dt.UTC)
+    opened = now - dt.timedelta(minutes=20)
+    closes = now + dt.timedelta(minutes=10)
+    return {"ticker": "KXBTC15M-OLD", "series_ticker": "KXBTC15M", "title": "Bitcoin 15 minute",
+            "status": "open", "open_time": opened.isoformat(), "close_time": closes.isoformat()}
+
+
+def newly_open_market():
+    recent = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=1)
+    return {"ticker": "KXBTC15M-NEXT", "series_ticker": "KXBTC15M", "title": "Bitcoin 15 minute",
+            "status": "open", "open_time": recent.isoformat(), "close_time": (recent+dt.timedelta(minutes=15)).isoformat()}
+
+
+def test_catalog_pagination_cursors_survive_discovery_restart(tmp_path):
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "cursor-persistence.db")
+    discovery = IncrementalMarketDiscovery(object(), conn)
+    discovery._series_cursors[("KXBTC15M", "open")] = "btc-next-page"
+    discovery._sports_cursors["KXNFLGAME"] = "sports-next-page"
+    discovery._upcoming_cursor = "upcoming-next-page"
+    discovery._short_offset = 3
+    discovery._sports_offset = 2
+    discovery._save_cursors()
+
+    restarted = IncrementalMarketDiscovery(object(), conn)
+    assert restarted._series_cursors[("KXBTC15M", "open")] == "btc-next-page"
+    assert restarted._sports_cursors["KXNFLGAME"] == "sports-next-page"
+    assert restarted._upcoming_cursor == "upcoming-next-page"
+    assert restarted._short_offset == 3
+    assert restarted._sports_offset == 2
+    conn.close()
