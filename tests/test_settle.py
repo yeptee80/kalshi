@@ -162,3 +162,23 @@ def test_malformed_settlement_response_does_not_delete_position(tmp_path):
     records = asyncio.run(settle.settle_open_positions(MalformedClient(), conn, "paper"))
     assert records == []
     assert ticker in state.get_positions(conn, "paper")
+
+
+def test_settlement_writes_are_atomic_when_learning_write_fails(tmp_path):
+    conn = _conn(tmp_path)
+    ticker = "KXFOO-ATOMIC"
+    state.apply_fill_to_position(conn, "paper", ticker, 10.0, 0.4, "s")
+    conn.execute(
+        "CREATE TRIGGER reject_outcome BEFORE INSERT ON bot_trade_outcomes "
+        "BEGIN SELECT RAISE(ABORT,'injected learning write failure'); END"
+    )
+    client = FakeClient({ticker: {"status": "settled", "result": "yes"}})
+
+    with pytest.raises(Exception, match="injected learning write failure"):
+        asyncio.run(settle.settle_open_positions(client, conn, "paper"))
+
+    assert ticker in state.get_positions(conn, "paper")
+    assert conn.execute("SELECT COUNT(*) AS n FROM bot_settlements").fetchone()["n"] == 0
+    assert conn.execute("SELECT COUNT(*) AS n FROM bot_cash_ledger WHERE kind='settlement'").fetchone()["n"] == 0
+    assert conn.execute("SELECT COUNT(*) AS n FROM bot_trade_outcomes").fetchone()["n"] == 0
+    conn.close()

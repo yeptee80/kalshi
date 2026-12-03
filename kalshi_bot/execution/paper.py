@@ -354,35 +354,18 @@ class PaperExecutor:
         )
 
         cost = qty * price + fee
-        self.cash -= cost
-        state.record_cash_flow(self.conn, ticker, "paper_fill", -cost)
-
-        state.record_fill(
-            self.conn,
-            MODE,
-            strategy,
-            ticker,
-            side,
-            qty,
-            price,
-            fee,
-            order_id=order_id or self._new_id(),
-        )
-
         signed_qty = qty if side == "yes" else -qty
-
-        state.apply_fill_to_position(
-            self.conn,
-            MODE,
-            ticker,
-            signed_qty,
-            yes_price,
-            strategy,
+        state.record_paper_fill_and_cash(
+            self.conn, ticker=ticker, strategy=strategy, side=side,
+            contracts=qty, price=price, fee=fee,
+            order_id=order_id or self._new_id(), cash_delta=-cost,
+            signed_yes_contracts=signed_qty, yes_price=yes_price,
         )
+        self.cash -= cost
 
         # A new entry changes the average cost basis.
         self.profit_peaks.pop(ticker, None)
-        state.delete_profit_peak(self.conn, ticker)
+        # The fill transaction removed the persisted peak atomically.
 
         return PaperFill(
             ticker,
@@ -555,9 +538,6 @@ class PaperExecutor:
 
             proceeds = qty * exit_price - fee
 
-            self.cash += proceeds
-            state.record_cash_flow(self.conn, ticker, "trailing_exit", proceeds)
-
             closing_side = (
                 "no" if signed_qty > 0 else "yes"
             )
@@ -570,26 +550,13 @@ class PaperExecutor:
                 item["strategy"] + "_trailing_exit"
             )
 
-            state.record_fill(
-                self.conn,
-                MODE,
-                strategy,
-                ticker,
-                closing_side,
-                qty,
-                exit_price,
-                fee,
-                order_id=self._new_id(),
+            state.record_paper_fill_and_cash(
+                self.conn, ticker=ticker, strategy=strategy, side=closing_side,
+                contracts=qty, price=exit_price, fee=fee,
+                order_id=self._new_id(), cash_delta=proceeds,
+                signed_yes_contracts=signed_change, yes_price=yes_price,
             )
-
-            state.apply_fill_to_position(
-                self.conn,
-                MODE,
-                ticker,
-                signed_change,
-                yes_price,
-                strategy,
-            )
+            self.cash += proceeds
 
             state.record_trade_outcome(
                 self.conn, item["strategy"], ticker, "trailing_exit",

@@ -257,6 +257,8 @@ def test_kill_switch_round_trip(db_path: Path, client: TestClient) -> None:
     status = client.get("/api/status").json()["status"]
     assert status["kill_switch"] == "on"
     assert status["halt_reason"] == "manual via UI"
+    assert status["kill_switch_trigger_type"] == "manual"
+    assert status["kill_switch_triggered_at"]
 
     r = client.post("/api/kill_switch", json={"on": False})
     assert r.json()["kill_switch"] == "off"

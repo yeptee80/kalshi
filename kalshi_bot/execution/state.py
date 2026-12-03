@@ -363,8 +363,44 @@ def paper_accounting_diagnostics(
     ).fetchall()
     flow_by_kind = {str(row["kind"]): float(row["amount"] or 0) for row in flow_rows}
     flow_count_by_kind = {str(row["kind"]): int(row["rows"] or 0) for row in flow_rows}
+    flow_ticker_rows = conn.execute(
+        "SELECT ticker,kind,COALESCE(SUM(amount),0) AS amount,COUNT(*) AS rows "
+        "FROM bot_cash_ledger WHERE mode='paper' GROUP BY ticker,kind ORDER BY ticker,kind",
+    ).fetchall()
+    flow_by_ticker = {}
+    for row in flow_ticker_rows:
+        flow_by_ticker.setdefault(str(row["ticker"]), {})[str(row["kind"])] = {
+            "amount": float(row["amount"] or 0), "rows": int(row["rows"] or 0),
+        }
     flow_total = sum(flow_by_kind.values())
     expected_cash = baseline + flow_total
+
+    settlement_cash_rows = conn.execute(
+        "SELECT s.ticker,COALESCE(SUM(s.payout),0) AS recorded_payout,"
+        "COALESCE((SELECT SUM(l.amount) FROM bot_cash_ledger l WHERE l.mode='paper' "
+        "AND l.kind='settlement' AND l.ticker=s.ticker),0) AS ledger_payout,"
+        "COUNT(*) AS settlement_rows FROM bot_settlements s WHERE s.mode='paper' "
+        "GROUP BY s.ticker ORDER BY s.ticker",
+    ).fetchall()
+    settlement_cash_audit = [{
+        "ticker": str(row["ticker"]),
+        "settlement_rows": int(row["settlement_rows"] or 0),
+        "settlement_payout_total": float(row["recorded_payout"] or 0),
+        "ledger_payout_total": float(row["ledger_payout"] or 0),
+        "difference": float(row["ledger_payout"] or 0) - float(row["recorded_payout"] or 0),
+    } for row in settlement_cash_rows]
+
+    # Compare past equity snapshots with the ledger as it stood at each time.
+    # This shows when a discrepancy first appeared and whether it is growing,
+    # without writing a balancing entry or changing cash.
+    cash_history = conn.execute(
+        "SELECT e.ts,e.cash,ROUND(e.cash-(?+COALESCE((SELECT SUM(l.amount) "
+        "FROM bot_cash_ledger l WHERE l.mode=e.mode AND l.ts<=e.ts),0)),4) AS difference "
+        "FROM bot_equity e WHERE e.mode='paper' ORDER BY e.ts,rowid",
+        (baseline,),
+    ).fetchall()
+    first_cash_gap = next((dict(row) for row in cash_history if abs(float(row["difference"] or 0)) >= 0.005), None)
+    latest_cash_gap = dict(cash_history[-1]) if cash_history else None
 
     open_basis = 0.0
     marked_value = 0.0
@@ -431,8 +467,20 @@ def paper_accounting_diagnostics(
         "cash_ledger_net_flow": flow_total,
         "cash_ledger_by_kind": flow_by_kind,
         "cash_ledger_rows_by_kind": flow_count_by_kind,
+        "cash_ledger_by_ticker_and_kind": flow_by_ticker,
         "cash_reconstructed_from_ledger": expected_cash,
         "cash_reconciliation_difference": float(cash) - expected_cash,
+        "cash_reconciliation_history": {
+            "first_snapshot_with_gap": first_cash_gap,
+            "latest_snapshot": latest_cash_gap,
+            "classification": (
+                "no historical gap in equity snapshots" if first_cash_gap is None else
+                "historical and currently stable" if latest_cash_gap and
+                abs(float(latest_cash_gap["difference"] or 0) - (float(cash) - expected_cash)) < 0.005 else
+                "historical gap changed since the last equity snapshot"
+            ),
+        },
+        "settlement_cash_reconciliation_by_ticker": settlement_cash_audit,
         "open_position_count": len(position_rows),
         "open_cost_basis": open_basis,
         "open_marked_value": marked_value,
@@ -476,6 +524,59 @@ def record_cash_flow(
         (ts or now_iso(), mode, ticker, kind, float(amount)),
     )
     conn.commit()
+
+
+def record_paper_fill_and_cash(
+    conn: sqlite3.Connection, *, ticker: str, strategy: str, side: str,
+    contracts: float, price: float, fee: float, order_id: str,
+    cash_delta: float, signed_yes_contracts: float, yes_price: float,
+) -> None:
+    """Atomically persist a paper fill, its cash flow, and position change.
+
+    The caller updates its in-memory cash only after this transaction commits.
+    This prevents a SQLite write/commit exception from changing runtime cash
+    without a matching durable ledger entry.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "INSERT INTO bot_cash_ledger(ts,mode,ticker,kind,amount) VALUES(?,?,?,?,?)",
+            (now_iso(), "paper", ticker, "paper_fill" if cash_delta < 0 else "trailing_exit", float(cash_delta)),
+        )
+        conn.execute(
+            "INSERT INTO bot_fills(ts,mode,strategy,ticker,side,contracts,price,fee,order_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (now_iso(), "paper", strategy, ticker, side, float(contracts), float(price), float(fee), order_id),
+        )
+        row = conn.execute(
+            "SELECT contracts,avg_price FROM bot_positions WHERE ticker=? AND mode='paper'",
+            (ticker,),
+        ).fetchone()
+        old_qty = float(row["contracts"]) if row else 0.0
+        old_avg = float(row["avg_price"]) if row else 0.0
+        new_qty = old_qty + float(signed_yes_contracts)
+        if abs(new_qty) < 1e-9:
+            conn.execute("DELETE FROM bot_positions WHERE ticker=? AND mode='paper'", (ticker,))
+        else:
+            same_direction = old_qty == 0 or (old_qty > 0) == (signed_yes_contracts > 0)
+            if same_direction:
+                avg = (abs(old_qty) * old_avg + abs(signed_yes_contracts) * yes_price) / abs(new_qty)
+            elif (new_qty > 0) == (old_qty > 0):
+                avg = old_avg
+            else:
+                avg = yes_price
+            conn.execute(
+                "INSERT INTO bot_positions(ticker,mode,contracts,avg_price,strategy,updated_at) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(ticker,mode) DO UPDATE SET "
+                "contracts=excluded.contracts,avg_price=excluded.avg_price,"
+                "strategy=excluded.strategy,updated_at=excluded.updated_at",
+                (ticker, "paper", new_qty, avg, strategy, now_iso()),
+            )
+        conn.execute("DELETE FROM bot_profit_peaks WHERE ticker=?", (ticker,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def save_profit_peak(conn: sqlite3.Connection, ticker: str, peak: float) -> None:

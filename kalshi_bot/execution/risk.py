@@ -48,8 +48,24 @@ class RiskManager:
     def halt(self, reason: str) -> None:
         state.set_status(self.conn, "kill_switch", "on")
         state.set_status(self.conn, "halt_reason", reason)
+        state.set_status(self.conn, "kill_switch_triggered_at", state.now_iso())
+        state.set_status(
+            self.conn, "kill_switch_trigger_type",
+            "daily_loss" if reason.startswith("daily loss") else "risk_or_manual",
+        )
         if reason.startswith("daily loss"):
             state.set_status(self.conn, "daily_loss_halt_day", today_utc())
+            equity = self._equity()
+            raw = state.get_status(self.conn, "daily_pnl", "0") or "0"
+            try:
+                daily_pnl = float(raw)
+            except (TypeError, ValueError):
+                daily_pnl = None
+            state.set_status(self.conn, "kill_switch_trigger_equity", f"{equity:.8f}")
+            state.set_status(self.conn, "kill_switch_trigger_daily_pnl",
+                             "invalid" if daily_pnl is None else f"{daily_pnl:.8f}")
+            state.set_status(self.conn, "kill_switch_trigger_threshold",
+                             f"{-equity * DAILY_LOSS_FRACTION:.8f}")
 
     def _reset_expired_daily_halt(self) -> None:
         if not self.kill_switch_on():

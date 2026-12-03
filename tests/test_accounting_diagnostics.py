@@ -73,3 +73,37 @@ def test_realized_wins_losses_and_fees_are_reported_separately(tmp_path):
     assert report["realized_trade_losses_count"] == 1
     assert report["shadow"]["cash_impact"] == 0.0
     conn.close()
+
+
+def test_cash_gap_diagnostics_preserve_and_date_historical_difference(tmp_path):
+    conn = state.connect(tmp_path / "historical-gap.db")
+    state.set_status(conn, "paper_cash_baseline", "1000.00000000")
+    state.record_equity(conn, "paper", cash=954.0, exposure=0.0, equity=954.0)
+
+    report = state.paper_accounting_diagnostics(conn, cash=954.0, marks={})
+
+    assert report["cash_reconciliation_difference"] == -46.0
+    assert report["cash_reconciliation_history"]["first_snapshot_with_gap"]["difference"] == -46.0
+    assert report["cash_reconciliation_history"]["classification"] == "historical and currently stable"
+    # Diagnostics are observational: no adjustment is posted to the ledger.
+    assert conn.execute("SELECT COUNT(*) AS n FROM bot_cash_ledger").fetchone()["n"] == 0
+    conn.close()
+
+
+def test_failed_fill_persistence_does_not_move_runtime_cash(tmp_path):
+    conn = state.connect(tmp_path / "failed-fill.db")
+    executor = PaperExecutor(NoNetworkClient(), conn, starting_cash=1000.0)
+    conn.execute(
+        "CREATE TRIGGER reject_fill BEFORE INSERT ON bot_fills "
+        "BEGIN SELECT RAISE(ABORT,'injected failure'); END"
+    )
+    cash_before = executor.cash
+
+    import pytest
+    with pytest.raises(Exception, match="injected failure"):
+        executor._fill("KXFAIL", "yes", 10, 0.5, "test", taker=True)
+
+    assert executor.cash == cash_before
+    assert conn.execute("SELECT COUNT(*) AS n FROM bot_cash_ledger").fetchone()["n"] == 0
+    assert conn.execute("SELECT COUNT(*) AS n FROM bot_positions").fetchone()["n"] == 0
+    conn.close()

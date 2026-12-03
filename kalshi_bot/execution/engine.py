@@ -204,8 +204,19 @@ class ExecutionEngine:
                     "settled %d simulated positions",
                     len(settled),
                 )
-        except Exception:
-            log.exception("settlement step failed")
+            state.set_status(self.conn, "settlement_step_status", "ok")
+            state.set_status(self.conn, "settlement_step_error", "")
+        except asyncio.TimeoutError as exc:
+            state.set_status(self.conn, "settlement_step_status", "timeout")
+            state.set_status(self.conn, "settlement_step_error", "TimeoutError after 8 seconds")
+            log.error("settlement step timed out after 8 seconds; open positions remain retryable")
+        except Exception as exc:
+            state.set_status(self.conn, "settlement_step_status", "error")
+            state.set_status(
+                self.conn, "settlement_step_error",
+                f"{type(exc).__name__}: {str(exc)[:240]}",
+            )
+            log.exception("settlement step failed (error_type=%s)", type(exc).__name__)
 
         # Trade from the latest persisted/cache snapshot. Discovery runs in its
         # own task, so a full catalog scan can never gate this paper cycle.
@@ -473,6 +484,19 @@ class ExecutionEngine:
             "daily_pnl",
             f"{daily_pnl:.2f}",
         )
+        daily_loss_threshold = -max(0.0, equity) * 0.10
+        state.set_status(self.conn, "daily_loss_limit_amount", f"{daily_loss_threshold:.2f}")
+        state.set_status(self.conn, "daily_loss_limit_basis_equity", f"{equity:.2f}")
+        if self.risk.kill_switch_on():
+            log.warning(
+                "paper kill switch remains on: reason=%s trigger_type=%s triggered_at=%s "
+                "daily_pnl=%.2f current_dynamic_threshold=%.2f halt_day=%s",
+                state.get_status(self.conn, "halt_reason", "") or "unspecified",
+                state.get_status(self.conn, "kill_switch_trigger_type", "unknown") or "unknown",
+                state.get_status(self.conn, "kill_switch_triggered_at", "unknown") or "unknown",
+                daily_pnl, daily_loss_threshold,
+                state.get_status(self.conn, "daily_loss_halt_day", "") or "",
+            )
 
         # Update bankroll for dynamic position sizing.
         self.risk.bankroll = equity

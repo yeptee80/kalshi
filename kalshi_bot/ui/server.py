@@ -480,6 +480,16 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (halt_reason,),
             )
+            if body.on:
+                trigger_values = {
+                    "kill_switch_triggered_at": dt.datetime.now(dt.UTC).isoformat(),
+                    "kill_switch_trigger_type": "manual",
+                }
+                conn.executemany(
+                    "INSERT INTO bot_status(key,value) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    list(trigger_values.items()),
+                )
             conn.commit()
         except sqlite3.OperationalError as exc:
             raise HTTPException(status_code=500, detail=f"failed to write kill switch: {exc}")

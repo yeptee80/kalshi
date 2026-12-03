@@ -193,6 +193,9 @@ def test_daily_loss_halt_triggers(conn):
     assert not d.allowed
     assert state.get_status(conn, "kill_switch") == "on"
     assert "daily loss" in (state.get_status(conn, "halt_reason") or "")
+    assert state.get_status(conn, "kill_switch_trigger_type") == "daily_loss"
+    assert float(state.get_status(conn, "kill_switch_trigger_daily_pnl")) == pytest.approx(-101.0)
+    assert float(state.get_status(conn, "kill_switch_trigger_threshold")) == pytest.approx(-100.0)
     assert not rm.check(sig_yes(), price=0.94).allowed
 
 
@@ -209,6 +212,20 @@ def test_daily_loss_uses_day_start_equity(conn):
     assert not rm.daily_loss_breached()
     state.set_status(conn, "daily_pnl", "-151.00")
     assert rm.daily_loss_breached()
+
+
+def test_manual_kill_switch_remains_on_when_displayed_loss_is_below_limit(conn):
+    rm = RiskManager(make_settings(), conn, "paper", bankroll=1000.0)
+    rm.halt("manual via UI")
+    state.record_equity(conn, "paper", 938.16, 0.0, 939.09)
+    state.set_status(conn, "daily_pnl", "-60.91")
+
+    decision = rm.check(sig_yes(), price=0.94)
+
+    assert not decision.allowed
+    assert state.get_status(conn, "kill_switch") == "on"
+    assert state.get_status(conn, "halt_reason") == "manual via UI"
+    assert state.get_status(conn, "kill_switch_trigger_type") == "risk_or_manual"
 
 
 # -- risk sizing -------------------------------------------------------------

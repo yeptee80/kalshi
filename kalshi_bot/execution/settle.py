@@ -159,15 +159,50 @@ async def settle_open_positions(
                 "WHERE mode='paper' AND ticker=?", (ticker,),
             ).fetchone()
         fees = float(fee_row["fees"] or 0)
-        state.record_settlement(conn, mode, strategy, ticker, qty, result,
-                                payout, cost_basis, pnl)
-        state.record_cash_flow(conn, ticker, "settlement", payout)
-        state.record_trade_outcome(
-            conn, strategy, ticker, result, pnl - fees, fees=fees,
-        )
-        conn.execute("DELETE FROM bot_positions WHERE ticker=? AND mode=?",
-                     (ticker, mode))
-        conn.commit()
+
+        # These rows are one accounting event. The old sequence committed the
+        # settlement, cash ledger, outcome, and position deletion separately;
+        # a process exit between commits could credit cash while leaving the
+        # position open (and credit it again on the next cycle). Keep all four
+        # writes atomic and re-check the position after acquiring the lock.
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT contracts,avg_price,strategy,updated_at FROM bot_positions "
+                "WHERE ticker=? AND mode=?", (ticker, mode),
+            ).fetchone()
+            if current is None:
+                conn.rollback()
+                continue
+            current_qty = float(current["contracts"])
+            current_avg = float(current["avg_price"])
+            if abs(current_qty - float(qty)) > 1e-9 or abs(current_avg - float(avg)) > 1e-9:
+                # The position changed after the initial read. Recalculate on
+                # the next cycle rather than settling a stale quantity.
+                conn.rollback()
+                continue
+            timestamp = state.now_iso()
+            conn.execute(
+                "INSERT INTO bot_settlements(ts,mode,strategy,ticker,contracts,result,payout,cost_basis,realized_pnl) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (timestamp, mode, strategy, ticker, qty, result, payout, cost_basis, pnl),
+            )
+            conn.execute(
+                "INSERT INTO bot_cash_ledger(ts,mode,ticker,kind,amount) VALUES(?,?,?,?,?)",
+                (timestamp, mode, ticker, "settlement", float(payout)),
+            )
+            conn.execute(
+                "INSERT INTO bot_trade_outcomes(ts,mode,strategy,ticker,outcome,realized_pnl,fees) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (timestamp, mode, strategy, ticker, result, float(pnl - fees), fees),
+            )
+            conn.execute(
+                "DELETE FROM bot_positions WHERE ticker=? AND mode=?", (ticker, mode),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         records.append(SettlementRecord(ticker, strategy, qty, result,
                                         payout, cost_basis, pnl))
         log.info("settle: %s result=%s payout=%.2f pnl=%+.2f",
