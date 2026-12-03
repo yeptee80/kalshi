@@ -10,11 +10,13 @@ from kalshi_bot.backtest.fees import maker_fee, taker_fee
 from kalshi_bot.config import Settings
 from kalshi_bot.data.collector import sports_market_kind
 from kalshi_bot.execution import state
+from kalshi_bot.execution.engine import ExecutionEngine
 from kalshi_bot.execution.live import LiveExecutor
 from kalshi_bot.execution.paper import PaperExecutor
 from kalshi_bot.execution.risk import RiskManager
 from kalshi_bot.execution.util import Book, parse_orderbook
 from kalshi_bot.strategies.base import Signal
+from kalshi_bot.strategies import STRATEGIES
 
 
 class FakeClient:
@@ -150,6 +152,20 @@ def test_risk_rejects_nonpaper_mode(conn):
     assert "paper" in d.reason
 
 
+def test_engine_builds_parallel_nonexecuting_shadow_strategies(conn):
+    client = FakeClient()
+    executor = PaperExecutor(client, conn, starting_cash=1000.0)
+    selected = STRATEGIES["sports_devig"]()
+    engine = ExecutionEngine(
+        make_settings(), "paper", [selected], ["AUTO"], client, executor,
+        conn=conn, interval=60.0, bankroll=1000.0,
+    )
+    shadow_names = {strategy.name for strategy in engine.shadow_strategies}
+    assert "sports_devig" not in shadow_names
+    assert "cross_market_candles" in shadow_names
+    assert len(shadow_names) == len(STRATEGIES) - 1
+
+
 # -- kill switch and daily loss ---------------------------------------------
 
 
@@ -216,9 +232,11 @@ def test_recent_losses_reduce_strategy_size_without_exceeding_caps(conn):
     rm = RiskManager(make_settings(), conn, "paper", bankroll=1000.0)
     signal = sig_yes(contracts=100, fair=0.945)
     full_size = rm.size(signal, price=0.94)
-    for pnl in (-1, -2, -1, -3, -1):
-        state.record_trade_outcome(conn, "test", "MKT-A", "closed", pnl)
-    assert state.strategy_learning(conn, "test")["risk_multiplier"] == 0.5
+    for i in range(20):
+        state.record_trade_outcome(conn, "test", f"MKT-{i}", "closed", -1)
+    learning = state.strategy_learning(conn, "test")
+    assert learning["samples"] == 20
+    assert learning["risk_multiplier"] == 0.5
     assert rm.size(signal, price=0.94) == full_size // 2
 
 
@@ -239,6 +257,30 @@ async def test_resting_orders_and_reserved_exposure_recover(conn):
     recovered = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
     assert len(recovered.resting) == 1
     assert state.total_exposure(conn, "paper") == pytest.approx(9.0)
+
+
+@pytest.mark.asyncio
+async def test_multiple_simultaneous_paper_trades_stay_inside_percentage_limits(conn):
+    settings = make_settings()
+    risk = RiskManager(settings, conn, "paper", bankroll=1000.0)
+    executor = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
+    book = Book(bids=[(0.49, 100.0)], asks=[(0.50, 100.0)])
+    filled = []
+    for ticker in ("SIM-A", "SIM-B", "SIM-C", "SIM-D", "SIM-E"):
+        signal = sig_yes(ticker=ticker, contracts=100, fair=0.80)
+        decision = risk.check(signal, price=0.50)
+        if not decision.allowed:
+            continue
+        fill = await executor.execute(signal, decision.contracts, book)
+        if fill:
+            filled.append(fill)
+
+    assert len(filled) == 4
+    assert len(state.get_positions(conn, "paper")) == 4
+    assert state.total_exposure(conn, "paper") <= 80.0 + 1e-9
+    assert all(state.market_exposure(conn, "paper", fill.ticker) <= 24.0 + 1e-9 for fill in filled)
+    assert executor.cash >= 200.0
+    assert not risk.check(sig_yes("SIM-F", contracts=100, fair=0.80), price=0.50).allowed
 
 
 def test_live_quote_candles_persist_and_aggregate(conn):

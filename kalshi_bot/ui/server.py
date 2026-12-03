@@ -21,6 +21,8 @@ from pydantic import BaseModel, Field
 
 from kalshi_bot.config import DB_PATH, PROJECT_ROOT, get_settings
 from kalshi_bot.execution import state as execution_state
+from kalshi_bot.execution.external_validation import validation_summary
+from kalshi_bot.execution.shadow import shadow_performance
 from kalshi_bot.strategies.sports_combo import (
     combo_learning,
     compare_combo_sizes,
@@ -108,6 +110,32 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 round(n * (last - avg), 4) if last is not None and avg is not None else None
             )
         return {"positions": rows}
+
+    @app.get("/api/upcoming-markets")
+    def api_upcoming_markets(limit: int = 100) -> dict:
+        now = dt.datetime.now(dt.UTC).isoformat()
+        rows = _query(
+            db,
+            "SELECT ticker,event_ticker,series_ticker,title,open_time,close_time,status,first_seen_at,last_seen_at "
+            "FROM bot_upcoming_markets WHERE opened_at IS NULL AND "
+            "(status IN ('unopened','initialized','pending') OR open_time>=?) "
+            "ORDER BY open_time LIMIT ?",
+            (now, max(1, min(limit, 500))),
+        )
+        return {"watchlist": rows, "count": len(rows), "paper_only": True}
+
+    @app.get("/api/shadow-performance")
+    def api_shadow_performance() -> dict:
+        conn = _connect(db)
+        try:
+            try:
+                strategies = shadow_performance(conn)
+                validation = validation_summary(conn)
+            except sqlite3.OperationalError:
+                strategies, validation = [], []
+            return {"strategies": strategies, "external_validation": validation, "paper_only": True}
+        finally:
+            conn.close()
 
     @app.get("/api/fills")
     def api_fills(mode: str | None = None, limit: int = 50) -> dict:

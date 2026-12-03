@@ -32,6 +32,8 @@ from dataclasses import dataclass
 
 from kalshi_bot.api.client import PROD_BASE, KalshiClient
 from kalshi_bot.execution import state
+from kalshi_bot.execution.external_validation import validate_resolved_market
+from kalshi_bot.execution.shadow import pending_shadow_tickers, settle_shadow_trades
 
 log = logging.getLogger("kalshi_bot.settle")
 
@@ -73,8 +75,11 @@ async def settle_open_positions(
     if mode != "paper":
         raise RuntimeError("REFUSED: settlement is paper-only")
     records: list[SettlementRecord] = []
-    for ticker, pos in state.get_positions(conn, mode).items():
-        qty, avg, strategy = pos["contracts"], pos["avg_price"], pos["strategy"]
+    positions = state.get_positions(conn, mode)
+    shadow_tickers = set(pending_shadow_tickers(conn))
+    tickers = sorted(set(positions) | shadow_tickers)
+    for ticker in tickers:
+        pos = positions.get(ticker)
         try:
             market = await client.get_market(ticker)
         except Exception:
@@ -85,6 +90,14 @@ async def settle_open_positions(
             log.info("settle: %s not decisive (status=%s result=%r); skip",
                      ticker, market.get("status"), result)
             continue
+        settled_shadow = settle_shadow_trades(conn, ticker, result)
+        validations = validate_resolved_market(conn, market, result)
+        if settled_shadow or validations:
+            log.info("paper observation resolution: %s shadow=%d external_validations=%d",
+                     ticker, settled_shadow, validations)
+        if pos is None:
+            continue
+        qty, avg, strategy = pos["contracts"], pos["avg_price"], pos["strategy"]
         cost_basis, payout, pnl = _payout(qty, avg, result)
         prior = conn.execute(
             "SELECT MAX(ts) AS ts FROM bot_settlements WHERE mode='paper' AND ticker=?",

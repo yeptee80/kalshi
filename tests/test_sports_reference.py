@@ -6,6 +6,7 @@ import httpx
 from kalshi_bot.data.collector import sports_market_kind
 from kalshi_bot.data.external.sports_reference import flatten_event_odds, match_market_reference, update_market_references
 from kalshi_bot.execution import state
+from kalshi_bot.config import Settings
 
 
 @pytest.fixture
@@ -96,11 +97,20 @@ async def test_sports_odds_refresh_makes_request_for_discovered_supported_league
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         empty = await update_market_references(conn, "test-key-not-logged", [], client=client)
         result = await update_market_references(conn, "test-key-not-logged", [market], client=client)
+        cooled = await update_market_references(conn, "test-key-not-logged", [market], client=client)
     assert empty["reason"] == "no supported sports markets"
     assert len(requested) == 1
     assert requested[0].url.path.endswith("/sports/americanfootball_nfl/odds")
     assert result["updated"] is True
     assert result["sports"] == ["americanfootball_nfl"]
     assert result["requests"][0]["credits"] == 1
+    assert cooled["reason"] == "refresh interval"
+    assert len(requested) == 1
     conn.close()
+
+
+def test_railway_odds_environment_name_maps_to_settings(monkeypatch):
+    monkeypatch.setenv("ODDS_API_KEY", "test-secret-value")
+    settings = Settings(_env_file=None)
+    assert settings.odds_api_key == "test-secret-value"
 

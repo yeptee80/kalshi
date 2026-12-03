@@ -16,6 +16,7 @@ Conventions:
 from __future__ import annotations
 
 import sqlite3
+import json
 from pathlib import Path
 
 from kalshi_bot.data.store import connect as _connect
@@ -245,6 +246,60 @@ CREATE TABLE IF NOT EXISTS bot_sports_availability_snapshots (
 );
 CREATE INDEX IF NOT EXISTS idx_bot_sports_availability_latest
     ON bot_sports_availability_snapshots(sport,observed_at DESC);
+CREATE TABLE IF NOT EXISTS bot_upcoming_markets (
+    ticker TEXT PRIMARY KEY,
+    event_ticker TEXT,
+    series_ticker TEXT,
+    title TEXT NOT NULL DEFAULT '',
+    open_time TEXT,
+    close_time TEXT,
+    status TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    opened_at TEXT,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bot_upcoming_open_time
+    ON bot_upcoming_markets(open_time,status);
+CREATE TABLE IF NOT EXISTS bot_shadow_trades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    side TEXT NOT NULL,
+    fair_value REAL NOT NULL,
+    entry_price REAL,
+    entry_fee REAL NOT NULL DEFAULT 0,
+    signal_bucket INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    acted INTEGER NOT NULL DEFAULT 0,
+    skip_reason TEXT NOT NULL DEFAULT '',
+    best_exit_pnl REAL,
+    quick_exit_pnl REAL,
+    trailing_exit_pnl REAL,
+    market_result TEXT,
+    hold_pnl REAL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    settled_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_shadow_signal_bucket
+    ON bot_shadow_trades(strategy,ticker,side,signal_bucket);
+CREATE INDEX IF NOT EXISTS idx_bot_shadow_pending
+    ON bot_shadow_trades(status,ticker,strategy);
+CREATE TABLE IF NOT EXISTS bot_external_signal_validation (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    signal_at TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    predicted_yes REAL,
+    actual_result TEXT NOT NULL,
+    score REAL NOT NULL,
+    details TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(source,ticker,signal_at,metric)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_external_validation_source
+    ON bot_external_signal_validation(source,created_at DESC);
 """
 
 
@@ -354,25 +409,86 @@ def record_trade_outcome(
     conn.commit()
 
 
-def strategy_learning(conn: sqlite3.Connection, strategy: str, lookback: int = 20) -> dict:
-    rows = conn.execute(
-        "SELECT realized_pnl FROM bot_trade_outcomes WHERE mode='paper' AND strategy=? "
-        "ORDER BY id DESC LIMIT ?", (strategy, int(lookback)),
+def strategy_learning(conn: sqlite3.Connection, strategy: str, lookback: int = 100) -> dict:
+    """Conservative persistent learning from distinct settled markets.
+
+    Shadow-only missed signals contribute at most one observation per ticker.
+    A 20-observation 50/50 prior and 20 distinct market minimum prevent small
+    samples from changing sizing. Learning may reduce size, never raise caps.
+    """
+    actual = conn.execute(
+        "SELECT ticker,SUM(realized_pnl) AS pnl,MAX(id) AS latest_id "
+        "FROM bot_trade_outcomes WHERE mode='paper' AND strategy=? "
+        "GROUP BY ticker ORDER BY latest_id DESC LIMIT ?",
+        (strategy, int(lookback)),
     ).fetchall()
-    values = [float(r["realized_pnl"]) for r in rows]
+    actual_tickers = {str(r["ticker"]) for r in actual}
+    shadow = conn.execute(
+        "SELECT s.ticker,s.hold_pnl AS pnl,s.id AS latest_id FROM bot_shadow_trades s "
+        "JOIN (SELECT ticker,MAX(id) AS latest_id FROM bot_shadow_trades "
+        "WHERE strategy=? AND status='settled' AND acted=0 AND hold_pnl IS NOT NULL GROUP BY ticker) latest "
+        "ON latest.latest_id=s.id ORDER BY s.id DESC LIMIT ?",
+        (strategy, int(lookback)),
+    ).fetchall()
+    values = [float(r["pnl"]) for r in actual]
+    values.extend(float(r["pnl"]) for r in shadow if str(r["ticker"]) not in actual_tickers)
+    values = values[:max(1, int(lookback))]
     n = len(values)
-    if n < 5:
-        return {"samples": n, "win_rate": None, "net_pnl": sum(values), "risk_multiplier": 1.0}
-    win_rate = sum(v > 0 for v in values) / n
-    # Learn conservatively: poor recent results trim signal size, while history
-    # never raises the hard 3% / 10% risk ceilings.
-    if sum(values) < 0 or win_rate < 0.40:
-        multiplier = 0.50
-    elif win_rate < 0.50:
-        multiplier = 0.75
-    else:
-        multiplier = 1.0
-    return {"samples": n, "win_rate": win_rate, "net_pnl": sum(values), "risk_multiplier": multiplier}
+    wins = sum(v > 0 for v in values)
+    posterior_win_rate = (wins + 10.0) / (n + 20.0) if n else None
+    multiplier = 1.0
+    if n >= 20 and sum(values) < 0:
+        if posterior_win_rate is not None and posterior_win_rate < 0.42:
+            multiplier = 0.50
+        elif posterior_win_rate is not None and posterior_win_rate < 0.48:
+            multiplier = 0.75
+    return {
+        "samples": n,
+        "actual_market_samples": len(actual),
+        "shadow_market_samples": sum(str(r["ticker"]) not in actual_tickers for r in shadow),
+        "win_rate": wins / n if n else None,
+        "posterior_win_rate": posterior_win_rate,
+        "net_pnl": sum(values),
+        "risk_multiplier": multiplier,
+        "minimum_samples": 20,
+        "overfit_guard": "20 distinct markets plus 20-observation 50/50 prior; multiplier capped at 1.0",
+    }
+
+
+def record_upcoming_market(conn: sqlite3.Connection, market: dict, observed_at: str | None = None) -> None:
+    """Persist a pre-open watchlist row; do not create an executable order."""
+    observed_at = observed_at or now_iso()
+    ticker = str(market.get("ticker") or "")
+    if not ticker:
+        return
+    conn.execute(
+        "INSERT INTO bot_upcoming_markets(ticker,event_ticker,series_ticker,title,open_time,close_time,status,first_seen_at,last_seen_at,opened_at,payload_json) "
+        "VALUES(?,?,?,?,?,?,?,?,?,NULL,?) ON CONFLICT(ticker) DO UPDATE SET "
+        "event_ticker=excluded.event_ticker,series_ticker=excluded.series_ticker,title=excluded.title,"
+        "open_time=excluded.open_time,close_time=excluded.close_time,status=excluded.status,"
+        "last_seen_at=excluded.last_seen_at,payload_json=excluded.payload_json",
+        (ticker, market.get("event_ticker"), market.get("series_ticker"),
+         str(market.get("title") or market.get("subtitle") or ""), market.get("open_time"),
+         market.get("close_time"), str(market.get("status") or "unopened"), observed_at,
+         observed_at, json.dumps(market, separators=(",", ":"))),
+    )
+    conn.commit()
+
+
+def mark_upcoming_market_open(conn: sqlite3.Connection, ticker: str, observed_at: str | None = None) -> bool:
+    """Mark the first observed opening after pre-open monitoring."""
+    observed_at = observed_at or now_iso()
+    row = conn.execute(
+        "SELECT opened_at FROM bot_upcoming_markets WHERE ticker=?", (ticker,)
+    ).fetchone()
+    if row is None or row["opened_at"]:
+        return False
+    conn.execute(
+        "UPDATE bot_upcoming_markets SET status='open',opened_at=?,last_seen_at=? WHERE ticker=?",
+        (observed_at, observed_at, ticker),
+    )
+    conn.commit()
+    return True
 
 
 def record_live_candle(conn: sqlite3.Connection, market: dict, ts: int, bid: float | None,

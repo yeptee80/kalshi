@@ -30,6 +30,11 @@ from kalshi_bot.execution import state
 from kalshi_bot.execution.paper import PaperExecutor
 from kalshi_bot.execution.risk import RiskManager
 from kalshi_bot.execution import settle
+from kalshi_bot.execution.shadow import (
+    observe_shadow_quotes,
+    record_shadow_signal,
+    shadow_performance,
+)
 from kalshi_bot.execution.util import (
     Book,
     now_iso,
@@ -75,6 +80,15 @@ class ExecutionEngine:
         self.settings = settings
         self.mode = "paper"
         self.strategies = strategies
+        selected = {strategy.name for strategy in strategies}
+        self.shadow_strategies = []
+        for name, strategy_type in STRATEGIES.items():
+            if name in selected:
+                continue
+            try:
+                self.shadow_strategies.append(strategy_type())
+            except Exception:
+                log.exception("could not initialize paper shadow strategy %s", name)
         self.series = series
         self.client = client
         self.executor = executor
@@ -213,16 +227,26 @@ class ExecutionEngine:
                              json.dumps(discovery_report, sort_keys=True))
             log.info(
                 "market discovery report: discovered=%d filtered=%d eligible=%d categories=%s "
-                "rejections=%s global_pages=%d targeted_15m_pages=%d page_limit_hit=%s series_error=%s",
+                "rejections=%s global_pages=%d targeted_series_pages=%d upcoming=%d newly_opened=%d page_limit_hit=%s series_error=%s",
                 discovery_report.get("total_discovered", 0),
                 discovery_report.get("filtered", 0),
                 discovery_report.get("eligible", 0),
                 discovery_report.get("category_counts", {}),
                 discovery_report.get("rejection_reasons", {}),
                 discovery_report.get("global_pages", 0),
-                discovery_report.get("targeted_15m_pages", 0),
+                discovery_report.get("targeted_series_pages", 0),
+                discovery_report.get("upcoming_markets", 0),
+                discovery_report.get("newly_opened_markets", 0),
                 discovery_report.get("page_limit_hit", False),
                 discovery_report.get("series_lookup_error"),
+            )
+            state.set_status(
+                self.conn, "upcoming_market_count",
+                str(discovery_report.get("upcoming_markets", 0)),
+            )
+            state.set_status(
+                self.conn, "newly_opened_market_count",
+                str(discovery_report.get("newly_opened_markets", 0)),
             )
 
         # Read-only public exchange/cross-market data; no credentials or orders.
@@ -344,6 +368,9 @@ class ExecutionEngine:
                 self.conn, market, int(now.timestamp()),
                 book.best_bid, book.best_ask,
             )
+            observe_shadow_quotes(
+                self.conn, ticker, book.best_bid, book.best_ask,
+            )
 
         # Keep the local rolling candle window small while retaining enough
         # history for a 15-minute cross-market signal and crash recovery.
@@ -409,6 +436,9 @@ class ExecutionEngine:
 
         n_signals = 0
         n_acted = 0
+        n_shadow_signals = 0
+        risk_blocks = Counter()
+        no_signal_counts = Counter()
 
         for market_state in states:
             if market_state.ticker in closed_tickers:
@@ -419,6 +449,8 @@ class ExecutionEngine:
                 signals = strategy.generate_signals(
                     market_state, ctx
                 )
+                if not signals:
+                    no_signal_counts[strategy.name] += 1
 
                 for sig in signals:
                     n_signals += 1
@@ -453,6 +485,8 @@ class ExecutionEngine:
                                 book,
                             )
                             acted = result is not None
+                            if not acted:
+                                reason = "paper executor did not fill"
 
                     state.record_signal(
                         self.conn,
@@ -468,17 +502,68 @@ class ExecutionEngine:
                         ),
                         acted,
                     )
+                    shadow_entry_price = None
+                    if exec_price is not None:
+                        shadow_entry_price = exec_price if sig.side == "yes" else 1.0 - exec_price
+                    if not acted:
+                        risk_blocks[reason] += 1
+                    n_shadow_signals += int(record_shadow_signal(
+                        self.conn, sig, shadow_entry_price, observed_at=now,
+                        acted=acted, skip_reason=reason,
+                    ))
 
                     n_acted += int(acted)
 
+            # Run every non-selected strategy as an independent paper-only
+            # shadow. It writes observations and never reaches the executor.
+            for strategy in self.shadow_strategies:
+                try:
+                    signals = strategy.generate_signals(market_state, ctx)
+                except Exception:
+                    log.exception("shadow strategy failed: %s", strategy.name)
+                    continue
+                if not signals:
+                    no_signal_counts[strategy.name] += 1
+                for sig in signals:
+                    entry_quote = book.best_ask if sig.side == "yes" else book.best_bid
+                    entry_price = (
+                        entry_quote if sig.side == "yes"
+                        else (1.0 - entry_quote if entry_quote is not None else None)
+                    )
+                    if record_shadow_signal(
+                        self.conn, sig, entry_price, observed_at=now,
+                        acted=False, skip_reason="parallel shadow only",
+                    ):
+                        n_shadow_signals += 1
+
+        diagnostics = {
+            "markets": len(markets),
+            "books": len(books),
+            "active_signals": n_signals,
+            "paper_actions": n_acted,
+            "new_shadow_signals": n_shadow_signals,
+            "parallel_shadow_strategies": len(self.shadow_strategies),
+            "risk_block_reasons": dict(risk_blocks),
+            "no_signal_by_strategy": dict(no_signal_counts),
+            "risk_limits": {
+                "protected_reserve_rate": 0.20,
+                "per_trade_rate_of_available": 0.03,
+                "total_exposure_rate_of_available": 0.10,
+                "daily_loss_rate_of_equity": 0.10,
+            },
+        }
+        state.set_status(self.conn, "paper_cycle_diagnostics", json.dumps(diagnostics, sort_keys=True))
+        state.set_status(self.conn, "shadow_strategy_performance", json.dumps(shadow_performance(self.conn), sort_keys=True))
+
         log.info(
             "paper cycle: %d markets, %d books, "
-            "%d signals, %d simulated actions, "
+            "%d signals, %d simulated actions, %d new shadow observations, "
             "equity=%.2f daily_pnl=%.2f%s",
             len(markets),
             len(books),
             n_signals,
             n_acted,
+            n_shadow_signals,
             equity,
             daily_pnl,
             (
@@ -487,6 +572,13 @@ class ExecutionEngine:
                 else ""
             ),
         )
+        if n_acted == 0:
+            if n_signals:
+                log.info("paper scan inactivity: signals were blocked or could not fill; reasons=%s", dict(risk_blocks))
+            elif not books:
+                log.info("paper scan inactivity: no usable order books; no trades forced")
+            else:
+                log.info("paper scan inactivity: strategies found no fee-aware entry; no trades forced")
 
     async def _refresh_listed_combo_markets(self) -> None:
         """Cache publicly listed Kalshi combo legs and quotes with read-only GETs."""

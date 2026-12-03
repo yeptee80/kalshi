@@ -277,6 +277,16 @@ def test_kill_switch_rejects_bad_body(client: TestClient) -> None:
     assert client.post("/api/kill_switch", json={}).status_code == 422
 
 
+def test_upcoming_and_shadow_endpoints_are_safe_before_engine_initializes(client: TestClient) -> None:
+    upcoming = client.get("/api/upcoming-markets").json()
+    shadow = client.get("/api/shadow-performance").json()
+    assert upcoming["watchlist"] == []
+    assert upcoming["paper_only"] is True
+    assert shadow["strategies"] == []
+    assert shadow["external_validation"] == []
+    assert shadow["paper_only"] is True
+
+
 # ---------------------------------------------------------------- static SPA
 
 

@@ -22,6 +22,7 @@ from collections import Counter
 
 from kalshi_bot.api.client import KalshiClient
 from kalshi_bot.data.store import connect, dollars
+from kalshi_bot.execution import state
 
 
 WEATHER_SERIES = [
@@ -387,6 +388,35 @@ async def discover_fifteen_minute_markets(
         close_cursor = next_cursor
     close_window_page_limit_hit = bool(close_cursor)
 
+    # Capture upcoming/opening-soon markets into a persistent watchlist. These
+    # rows are observations only and never reach the paper executor until open.
+    upcoming_pages = 0
+    upcoming_cursor = None
+    upcoming_seen_cursors = set()
+    for _ in range(min(max_pages, 3)):
+        response = await client.get_markets(
+            status="unopened", limit=1000, cursor=upcoming_cursor,
+        )
+        batch = response.get("markets", [])
+        upcoming_pages += 1
+        for market in batch:
+            ticker = market.get("ticker")
+            if ticker:
+                observed[ticker] = market
+            else:
+                rejection_reasons["missing_ticker"] += 1
+        next_cursor = response.get("cursor")
+        if not next_cursor or not batch:
+            upcoming_cursor = None
+            break
+        if next_cursor in upcoming_seen_cursors:
+            rejection_reasons["repeated_upcoming_cursor"] += 1
+            upcoming_cursor = None
+            break
+        upcoming_seen_cursors.add(next_cursor)
+        upcoming_cursor = next_cursor
+    upcoming_page_limit_hit = bool(upcoming_cursor)
+
     while pages < max_pages:
         response = await client.get_markets(
             status="open",
@@ -419,9 +449,10 @@ async def discover_fifteen_minute_markets(
 
     # Restore the original bot's series-first discovery lane. This targets
     # series identified by catalog metadata plus the known BTC/ETH 15m series.
-    targeted_series = set(REQUIRED_FIFTEEN_MINUTE_SERIES)
-    targeted_series.update(ticker for ticker, series in series_lookup.items()
-                           if is_fifteen_minute_series(series))
+    short_series = set(REQUIRED_FIFTEEN_MINUTE_SERIES)
+    short_series.update(ticker for ticker, series in series_lookup.items()
+                        if is_fifteen_minute_series(series))
+    targeted_series = set(short_series)
     if include_supported_sports:
         targeted_series.update(
             ticker for ticker, series in series_lookup.items()
@@ -457,7 +488,28 @@ async def discover_fifteen_minute_markets(
         else:
             rejection_reasons["targeted_series_page_limit"] += 1
 
+    # Targeted upcoming queries guarantee that a pre-open contract in a
+    # short-duration series is not lost behind unrelated unopened markets.
+    targeted_upcoming_pages = 0
+    targeted_upcoming_series_counts = {}
+    for series_ticker in sorted(short_series):
+        response = await client.get_markets(
+            series_ticker=series_ticker, status="unopened", limit=1000,
+        )
+        batch = response.get("markets", [])
+        targeted_upcoming_pages += 1
+        targeted_upcoming_series_counts[series_ticker] = len(batch)
+        for market in batch:
+            ticker = market.get("ticker")
+            if ticker:
+                observed[ticker] = market
+            else:
+                rejection_reasons["missing_ticker"] += 1
+
     total_discovered = len(observed)
+    classified = {}
+    upcoming = {}
+    now_ts = int(dt.datetime.now(dt.UTC).timestamp())
     for ticker, market in observed.items():
         series_ticker = str(market.get("series_ticker") or ticker.split("-")[0])
         series = series_lookup.get(series_ticker, {})
@@ -469,25 +521,39 @@ async def discover_fifteen_minute_markets(
         if not is_short and sports_kind is None:
             rejection_reasons["not_short_interval_or_supported_sports"] += 1
             continue
-        found[ticker] = market
+        classified[ticker] = market
         market["_paper_category"] = series.get("category") or market.get("category")
         if sports_kind:
             market["_paper_market_type"] = sports_kind
         else:
             market["_paper_market_type"] = "15_minute"
         status = str(market.get("status") or "open").lower()
+        open_ts = _iso_to_ts(market.get("open_time"))
+        preopen = status in ("unopened", "initialized", "pending") or (
+            status in ("open", "active") and open_ts is not None and open_ts > now_ts
+        )
+        close_ts = _iso_to_ts(market.get("close_time"))
+        if preopen and (close_ts is None or close_ts > now_ts):
+            upcoming[ticker] = market
+            if conn is not None:
+                state.record_upcoming_market(conn, market)
+            continue
         if status not in ("open", "active"):
             rejection_reasons["not_open"] += 1
             continue
-        close_ts = _iso_to_ts(market.get("close_time"))
-        if close_ts is not None and close_ts <= int(dt.datetime.now(dt.UTC).timestamp()):
+        if close_ts is not None and close_ts <= now_ts:
             rejection_reasons["expired_or_closing"] += 1
             continue
+        market["_paper_newly_opened"] = bool(
+            (conn is not None and state.mark_upcoming_market_open(conn, ticker))
+            or (open_ts is not None and 0 <= now_ts - open_ts <= 10 * 60)
+        )
+        found[ticker] = market
         if conn is not None:
             upsert_market(conn, market, series_ticker)
 
     # Apply identical filters to global and targeted results.
-    filtered_count = len(found)
+    filtered_count = len(classified)
     eligible = {}
     for ticker, market in found.items():
         status = str(market.get("status") or "open").lower()
@@ -503,6 +569,8 @@ async def discover_fifteen_minute_markets(
 
     results.sort(
         key=lambda m: (
+            not bool(m.get("_paper_newly_opened")),
+            m.get("_paper_market_type") != "15_minute",
             not is_crypto_market(m),
             -(float(
                 m.get("volume_fp")
@@ -513,9 +581,9 @@ async def discover_fifteen_minute_markets(
     )
 
     print(
-        f"Discovery: unique={total_discovered} open_market_pages={pages} targeted_series_pages={targeted_pages}"
+        f"Discovery: unique={total_discovered} open_market_pages={pages} targeted_series_pages={targeted_pages} upcoming_pages={upcoming_pages}"
     )
-    print(f"Filtered={filtered_count} eligible={len(results)} rejected={dict(rejection_reasons)}")
+    print(f"Filtered={filtered_count} eligible={len(results)} upcoming={len(upcoming)} rejected={dict(rejection_reasons)}")
 
     if global_page_limit_hit:
         print(
@@ -547,7 +615,13 @@ async def discover_fifteen_minute_markets(
               "close_window_page_limit_hit": close_window_page_limit_hit,
               "targeted_series_count": len(targeted_series),
               "targeted_series_counts": targeted_series_counts,
-              "page_limit_hit": global_page_limit_hit or close_window_page_limit_hit,
+              "upcoming_pages": upcoming_pages,
+              "targeted_upcoming_pages": targeted_upcoming_pages,
+              "targeted_upcoming_series_counts": targeted_upcoming_series_counts,
+              "upcoming_page_limit_hit": upcoming_page_limit_hit,
+              "upcoming_markets": len(upcoming),
+              "newly_opened_markets": sum(bool(m.get("_paper_newly_opened")) for m in results),
+              "page_limit_hit": global_page_limit_hit or close_window_page_limit_hit or upcoming_page_limit_hit,
               "series_lookup_error": series_error,
               "category_counts": dict(Counter(m.get("_paper_category") or "Uncategorized" for m in observed.values()))}
     try:

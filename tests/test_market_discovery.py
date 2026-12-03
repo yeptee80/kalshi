@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import datetime as dt
+
 import pytest
 
 from kalshi_bot.data.collector import discover_fifteen_minute_markets, is_fifteen_minute_series
+from kalshi_bot.execution import state
 
 
 class PagedMarketClient:
@@ -63,3 +66,58 @@ def test_series_detection_uses_original_series_ticker_and_frequency_metadata():
     assert is_fifteen_minute_series({"ticker": "KXBTC15M"})
     assert is_fifteen_minute_series({"ticker": "KXTEST", "frequency": "Every 15 minutes"})
     assert not is_fifteen_minute_series({"ticker": "KXTEST", "frequency": "Daily"})
+
+
+@pytest.mark.asyncio
+async def test_preopen_market_is_persisted_then_prioritized_when_it_opens(tmp_path):
+    class LifecycleClient:
+        def __init__(self):
+            self.phase = "preopen"
+
+        async def get_series_list(self):
+            return [{"ticker": "KXBTC15M", "title": "Bitcoin 15 minute", "category": "Crypto"}]
+
+        async def get_markets(self, *, series_ticker=None, status=None, min_close_ts=None,
+                              max_close_ts=None, limit=1000, cursor=None):
+            if min_close_ts is not None:
+                return {"markets": [], "cursor": None}
+            if status == "unopened":
+                if self.phase == "preopen":
+                    return {"markets": [upcoming_market()], "cursor": None}
+                return {"markets": [], "cursor": None}
+            if self.phase == "preopen":
+                return {"markets": [], "cursor": None}
+            return {"markets": [old_open_market(), newly_open_market()], "cursor": None}
+
+    conn = state.connect(tmp_path / "lifecycle.db")
+    client = LifecycleClient()
+    assert await discover_fifteen_minute_markets(client, conn, max_pages=2) == []
+    assert client.last_market_discovery_report["upcoming_markets"] == 1
+    assert conn.execute("SELECT opened_at FROM bot_upcoming_markets WHERE ticker='KXBTC15M-NEXT'").fetchone()["opened_at"] is None
+
+    client.phase = "live"
+    live = await discover_fifteen_minute_markets(client, conn, max_pages=2)
+    assert live[0]["ticker"] == "KXBTC15M-NEXT"
+    assert live[0]["_paper_newly_opened"] is True
+    assert client.last_market_discovery_report["newly_opened_markets"] == 1
+    assert conn.execute("SELECT opened_at FROM bot_upcoming_markets WHERE ticker='KXBTC15M-NEXT'").fetchone()["opened_at"]
+    conn.close()
+
+
+def upcoming_market():
+    return {"ticker": "KXBTC15M-NEXT", "series_ticker": "KXBTC15M", "title": "Bitcoin 15 minute", 
+            "status": "unopened", "open_time": "2099-01-01T00:00:00Z", "close_time": "2099-01-01T00:15:00Z"}
+
+
+def old_open_market():
+    now = dt.datetime.now(dt.UTC)
+    opened = now - dt.timedelta(minutes=20)
+    closes = now + dt.timedelta(minutes=10)
+    return {"ticker": "KXBTC15M-OLD", "series_ticker": "KXBTC15M", "title": "Bitcoin 15 minute",
+            "status": "open", "open_time": opened.isoformat(), "close_time": closes.isoformat()}
+
+
+def newly_open_market():
+    recent = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=1)
+    return {"ticker": "KXBTC15M-NEXT", "series_ticker": "KXBTC15M", "title": "Bitcoin 15 minute",
+            "status": "open", "open_time": recent.isoformat(), "close_time": (recent+dt.timedelta(minutes=15)).isoformat()}
