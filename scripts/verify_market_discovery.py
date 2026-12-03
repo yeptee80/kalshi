@@ -23,6 +23,10 @@ async def main() -> int:
         report["market_types"] = dict(Counter(m.get("_paper_market_type", "other") for m in markets))
         report["btc_15m_tickers"] = [m["ticker"] for m in markets if m.get("series_ticker", "").upper() == "KXBTC15M"]
         report["eth_15m_tickers"] = [m["ticker"] for m in markets if m.get("series_ticker", "").upper() == "KXETH15M"]
+        series_counts = report.get("targeted_series_counts", {})
+        report["btc_eth_series_market_counts"] = {
+            key: series_counts.get(key, 0) for key in ("KXBTC15M", "KXETH15M")
+        }
         sports = [m["ticker"] for m in markets if m.get("_paper_market_type") != "15_minute"]
         report["sports_market_count"] = len(sports)
         report["sports_ticker_sample"] = sports[:20]
