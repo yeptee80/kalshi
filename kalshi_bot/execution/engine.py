@@ -176,6 +176,7 @@ class ExecutionEngine:
 
     async def _cycle_impl(self) -> None:
         now = dt.datetime.now(dt.UTC)
+        book_budget_seconds = 20.0
 
         state.set_status(
             self.conn, "last_heartbeat", now_iso()
@@ -265,7 +266,9 @@ class ExecutionEngine:
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self._refresh_listed_combo_markets(), timeout=5.0)
         try:
-            combo_settlements = await settle_simulated_combos(self.conn, self.client)
+            combo_settlements = await asyncio.wait_for(
+                settle_simulated_combos(self.conn, self.client), timeout=5.0,
+            )
             if combo_settlements["resolved_legs"]:
                 log.info("paper sports combos resolved: %s", combo_settlements)
         except Exception:
@@ -326,11 +329,20 @@ class ExecutionEngine:
         marks: dict[str, float] = {}
 
         book_failures = Counter()
+        skipped_books_budget = 0
+        books_started = asyncio.get_running_loop().time()
         for market in markets:
             ticker = market["ticker"]
 
+            # Protect the cycle's completion time. Required position/resting
+            # tickers are ordered first; remaining catalog candidates yield when
+            # the bounded quote window is exhausted.
+            if asyncio.get_running_loop().time() - books_started >= book_budget_seconds:
+                skipped_books_budget += 1
+                continue
+
             try:
-                book = parse_orderbook(await asyncio.wait_for(self.client.get_orderbook(ticker), timeout=5.0))
+                book = parse_orderbook(await asyncio.wait_for(self.client.get_orderbook(ticker), timeout=1.5))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -551,6 +563,7 @@ class ExecutionEngine:
             "markets": len(markets),
             "books": len(books),
             "orderbook_failures": dict(book_failures),
+            "books_skipped_cycle_budget": skipped_books_budget,
             "discovery": dict(self.discovery.report),
             "active_signals": n_signals,
             "opportunities": n_signals + n_shadow_signals,
