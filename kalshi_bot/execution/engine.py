@@ -206,6 +206,23 @@ class ExecutionEngine:
             len(markets), dict(market_counts), len(crypto_markets), len(crypto_15m),
             [m.get("ticker") for m in crypto_markets[:20]],
         )
+        discovery_report = getattr(self.client, "last_market_discovery_report", None)
+        if discovery_report:
+            state.set_status(self.conn, "market_discovery_report",
+                             json.dumps(discovery_report, sort_keys=True))
+            log.info(
+                "market discovery report: discovered=%d filtered=%d eligible=%d categories=%s "
+                "rejections=%s global_pages=%d targeted_15m_pages=%d page_limit_hit=%s series_error=%s",
+                discovery_report.get("total_discovered", 0),
+                discovery_report.get("filtered", 0),
+                discovery_report.get("eligible", 0),
+                discovery_report.get("category_counts", {}),
+                discovery_report.get("rejection_reasons", {}),
+                discovery_report.get("global_pages", 0),
+                discovery_report.get("targeted_15m_pages", 0),
+                discovery_report.get("page_limit_hit", False),
+                discovery_report.get("series_lookup_error"),
+            )
 
         # Read-only public exchange/cross-market data; no credentials or orders.
         try:
