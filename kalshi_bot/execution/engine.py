@@ -182,7 +182,8 @@ class ExecutionEngine:
             try:
                 if series_ticker == "AUTO":
                     markets.extend(await discover_fifteen_minute_markets(
-                        self.client, self.conn, include_supported_sports=True,
+                        self.client, self.conn, max_pages=10,
+                        include_supported_sports=True,
                     ))
                 else:
                     markets.extend(await collect_markets(self.client, self.conn, series_ticker, status="open"))
