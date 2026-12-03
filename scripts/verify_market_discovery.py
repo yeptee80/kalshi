@@ -17,13 +17,15 @@ async def main() -> int:
     client = KalshiClient()
     try:
         markets = await discover_fifteen_minute_markets(
-            client, max_pages=100, include_supported_sports=True,
+            client, max_pages=1000, include_supported_sports=True,
         )
         report = dict(getattr(client, "last_market_discovery_report", {}))
         report["market_types"] = dict(Counter(m.get("_paper_market_type", "other") for m in markets))
         report["btc_15m_tickers"] = [m["ticker"] for m in markets if m.get("series_ticker", "").upper() == "KXBTC15M"]
         report["eth_15m_tickers"] = [m["ticker"] for m in markets if m.get("series_ticker", "").upper() == "KXETH15M"]
-        report["sports_tickers"] = [m["ticker"] for m in markets if m.get("_paper_market_type") != "15_minute"]
+        sports = [m["ticker"] for m in markets if m.get("_paper_market_type") != "15_minute"]
+        report["sports_market_count"] = len(sports)
+        report["sports_ticker_sample"] = sports[:20]
         print("LIVE_MARKET_DISCOVERY=" + json.dumps(report, sort_keys=True), flush=True)
         return 0
     finally:
