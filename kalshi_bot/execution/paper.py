@@ -535,7 +535,8 @@ class PaperExecutor:
                 self._log_hold(
                     ticker, position, quote,
                     "net profit is below the 20-cent trailing activation threshold; "
-                    "no per-position loss stop is configured; account daily-loss protection remains active",
+                    "no per-position loss stop is configured; daily-loss protection blocks new entries "
+                    "but does not auto-liquidate this existing position",
                     peak=peak,
                 )
                 continue
