@@ -38,6 +38,7 @@ class KalshiClient:
         requests_per_second: float = 3.0,
         retry_base_seconds: float = 0.5,
         retry_max_seconds: float = 20.0,
+        request_timeout_seconds: float = 10.0,
     ):
         if api_key_id or private_key_path:
             raise RuntimeError(
@@ -46,13 +47,20 @@ class KalshiClient:
         self.base_url = base_url.rstrip("/")
         # Ignore ambient proxy variables: this client only reads public market data,
         # and some runtimes inject SOCKS proxies without the optional socksio package.
-        self._client = httpx.AsyncClient(timeout=30.0, trust_env=False)
+        timeout = max(1.0, float(request_timeout_seconds))
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout, connect=min(5.0, timeout), pool=min(5.0, timeout)),
+            trust_env=False,
+        )
         self._min_interval = 1.0 / max(0.1, requests_per_second)
         self._retry_base_seconds = max(0.001, retry_base_seconds)
         self._retry_max_seconds = max(self._retry_base_seconds, retry_max_seconds)
         self._last_request = 0.0
         self._backoff_until = 0.0
-        self.request_stats = {"requests": 0, "rate_limited": 0, "retries": 0}
+        self.request_stats = {
+            "requests": 0, "successful_responses": 0, "rate_limited": 0,
+            "retries": 0, "timeouts": 0,
+        }
         self._throttle_lock = asyncio.Lock()
 
     async def aclose(self) -> None:
@@ -80,6 +88,13 @@ class KalshiClient:
                     method, url, params=params, json=json
                 )
                 self.request_stats["requests"] += 1
+            except httpx.TimeoutException:
+                self.request_stats["timeouts"] += 1
+                if attempt == 3:
+                    raise
+                self.request_stats["retries"] += 1
+                await self._set_backoff(attempt)
+                continue
             except httpx.TransportError:
                 if attempt == 3:
                     raise
@@ -98,6 +113,7 @@ class KalshiClient:
                 break
             if resp.status_code >= 400:
                 raise KalshiAPIError(resp.status_code, resp.text)
+            self.request_stats["successful_responses"] += 1
             return resp.json()
         if last_response is not None:
             raise KalshiAPIError(last_response.status_code, last_response.text)

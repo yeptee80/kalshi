@@ -45,7 +45,11 @@ log = logging.getLogger("kalshi_bot.settle")
 DECISIVE = {"yes", "no", "void"}
 TERMINAL_STATUSES = {"settled", "finalized"}
 SETTLEMENT_PROGRESS_KEY = "paper_settlement_progress"
-SETTLEMENT_MARKET_TIMEOUT_SECONDS = 4.0
+# Allow a public market-result lookup to clear the shared rate limiter and
+# complete its bounded HTTP retry window. Lookups are still concurrent and a
+# timed-out ticker receives durable retry state, so unresolved markets cannot
+# block scanning or paper execution.
+SETTLEMENT_MARKET_TIMEOUT_SECONDS = 12.0
 SETTLEMENT_MAX_CONCURRENT_LOOKUPS = 4
 SETTLEMENT_MAX_MARKETS_PER_PASS = 12
 SETTLEMENT_RETRY_BASE_SECONDS = 15.0

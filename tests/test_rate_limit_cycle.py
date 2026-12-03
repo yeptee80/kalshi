@@ -31,7 +31,34 @@ async def test_429_retries_honor_shared_backoff_and_recover():
     try:
         assert await client._request("GET", "/test") == {"ok": True}
         assert calls == 2
-        assert client.request_stats == {"requests": 2, "rate_limited": 1, "retries": 1}
+        assert client.request_stats == {
+            "requests": 2, "successful_responses": 1, "rate_limited": 1,
+            "retries": 1, "timeouts": 0,
+        }
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_transport_timeout_is_counted_and_retried():
+    calls = 0
+
+    async def handler(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadTimeout("transient read timeout", request=request)
+        return httpx.Response(200, json={"ok": True})
+
+    client = KalshiClient(requests_per_second=1000, retry_base_seconds=0.001)
+    await client._client.aclose()
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=1)
+    try:
+        assert await client._request("GET", "/test") == {"ok": True}
+        assert calls == 2
+        assert client.request_stats["timeouts"] == 1
+        assert client.request_stats["retries"] == 1
+        assert client.request_stats["successful_responses"] == 1
     finally:
         await client.aclose()
 
@@ -95,6 +122,55 @@ async def test_cycle_completes_while_background_discovery_is_slow(monkeypatch, t
     daily = json.loads(state.get_status(conn, "paper_daily_report_latest"))
     assert daily["current_equity"] == 1000.0
     assert daily["accounting"]["reconciliation_difference"] == 0.0
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_cycle_accepts_orderbook_response_slower_than_old_1_5_second_deadline(monkeypatch, tmp_path):
+    """Slow public quotes remain usable without waiting for catalog discovery."""
+    import json
+
+    conn = state.connect(tmp_path / "slow-orderbook.db")
+
+    class DelayedBookClient:
+        base_url = "paper"
+        request_stats = {"requests": 1, "successful_responses": 1, "rate_limited": 0, "retries": 0, "timeouts": 0}
+
+        async def get_orderbook(self, ticker, depth=20):
+            await asyncio.sleep(1.6)
+            return {"orderbook_fp": {
+                "yes_dollars": [["0.49", "20"]],
+                "no_dollars": [["0.49", "20"]],
+            }}
+
+    client = DelayedBookClient()
+    executor = PaperExecutor(client, conn, starting_cash=1000.0)
+    settings = Settings(_env_file=None, trading_mode="paper")
+    engine = ExecutionEngine(settings, "paper", [], ["AUTO"], client, executor, conn=conn)
+    engine.discovery.market_cache["KXBTC15M-SLOW"] = {
+        "ticker": "KXBTC15M-SLOW", "series_ticker": "KXBTC15M",
+        "status": "open", "close_time": "2099-01-01T00:15:00Z",
+        "_paper_market_type": "15_minute",
+    }
+
+    async def no_source(*args):
+        return {"updated": False, "sources": []}
+
+    async def no_combos(*args):
+        return {"resolved_legs": 0}
+
+    async def no_settlement(*args):
+        return []
+
+    monkeypatch.setattr("kalshi_bot.execution.engine.refresh_public_market_sources", no_source)
+    monkeypatch.setattr("kalshi_bot.execution.engine.settle_simulated_combos", no_combos)
+    monkeypatch.setattr("kalshi_bot.execution.engine.settle.settle_open_positions", no_settlement)
+    monkeypatch.setattr(engine, "_refresh_listed_combo_markets", no_combos)
+
+    await asyncio.wait_for(engine.cycle(), timeout=3.0)
+    report = json.loads(state.get_status(conn, "paper_cycle_diagnostics"))
+    assert report["books"] == 1
+    assert report["orderbook_failures"] == {}
     conn.close()
 
 

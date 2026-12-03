@@ -182,6 +182,56 @@ async def test_malformed_market_page_does_not_raise_attribute_error_or_stop_eth_
 
 
 @pytest.mark.asyncio
+async def test_failed_priority_cursor_resets_and_market_discovery_recovers(tmp_path):
+    """A stale BTC pagination cursor cannot strand the 15-minute lane."""
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "stale-cursor-recovery.db")
+
+    class CursorClient:
+        def __init__(self):
+            self.calls = []
+            self.failed_stale_cursor = False
+
+        async def get_markets(self, *, series_ticker=None, status=None, limit=1000, cursor=None):
+            self.calls.append((series_ticker, status, cursor))
+            if series_ticker == "KXBTC15M" and status == "open" and cursor == "stale" and not self.failed_stale_cursor:
+                self.failed_stale_cursor = True
+                raise TimeoutError("old cursor request timed out")
+            if series_ticker == "KXBTC15M" and status == "open" and cursor is None:
+                return {"markets": [market("KXBTC15M-RECOVERED")], "cursor": None}
+            return {"markets": [], "cursor": None}
+
+    client = CursorClient()
+    discovery = IncrementalMarketDiscovery(client, conn)
+    discovery._series_cursors[("KXBTC15M", "open")] = "stale"
+    await discovery._scan_priority()
+    assert ("KXBTC15M", "open") not in discovery._series_cursors
+    await discovery._scan_priority()
+    assert "KXBTC15M-RECOVERED" in discovery.market_cache
+    assert ("KXBTC15M", "open", None) in client.calls
+    conn.close()
+
+
+def test_expired_cache_entries_are_removed_and_fresh_markets_remain(tmp_path):
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "expired-cache-prune.db")
+
+    class Client:
+        pass
+
+    discovery = IncrementalMarketDiscovery(Client(), conn)
+    expired = market("KXZEC15M-EXPIRED") | {"close_time": "2000-01-01T00:00:00Z"}
+    fresh = market("KXZEC15M-FRESH")
+    discovery.market_cache = {expired["ticker"]: expired, fresh["ticker"]: fresh}
+    discovery._seen_at = {ticker: 1e20 for ticker in discovery.market_cache}
+    discovery._prune()
+    assert set(discovery.market_cache) == {fresh["ticker"]}
+    conn.close()
+
+
+@pytest.mark.asyncio
 async def test_preopen_market_is_persisted_then_prioritized_when_it_opens(tmp_path):
     class LifecycleClient:
         def __init__(self):

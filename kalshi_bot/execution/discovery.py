@@ -80,6 +80,10 @@ class IncrementalMarketDiscovery:
             self._short_offset = self._sports_offset = 0
         self._last_upcoming_scan = 0.0
         self._last_catalog_refresh = 0.0
+        self._catalog_retry_at = 0.0
+        self._catalog_failures = 0
+        self._last_successful_page_at: str | None = None
+        self._consecutive_page_failures = 0
         self._iteration = 0
         self._urgent_offset = 0
         self._slow_offset = 0
@@ -145,6 +149,8 @@ class IncrementalMarketDiscovery:
         return [dict(market) for market in self.market_cache.values()]
 
     async def _refresh_series_catalog(self, force: bool = False) -> None:
+        if time.monotonic() < self._catalog_retry_at:
+            return
         if (
             not force and self._last_catalog_refresh > 0
             and time.monotonic() - self._last_catalog_refresh < 6 * 60 * 60
@@ -171,10 +177,20 @@ class IncrementalMarketDiscovery:
         self._short_series = sorted(short)
         self._sports_series = sorted(sports)
         self._last_catalog_refresh = time.monotonic()
+        self._catalog_retry_at = 0.0
+        self._catalog_failures = 0
         self.report["short_series"] = len(self._short_series)
         self.report["sports_series"] = len(self._sports_series)
         self.report["malformed_series_rows"] = malformed
         self.report.pop("catalog_error", None)
+
+    def _page_succeeded(self) -> None:
+        self._last_successful_page_at = dt.datetime.now(dt.UTC).isoformat()
+        self._consecutive_page_failures = 0
+
+    def _page_failed(self, error: Exception) -> None:
+        self._consecutive_page_failures += 1
+        self.report["last_page_error"] = type(error).__name__
 
     def _prepare_market(self, market: dict) -> tuple[dict | None, str]:
         ticker = str(market.get("ticker") or "")
@@ -250,6 +266,7 @@ class IncrementalMarketDiscovery:
             cursor=self._series_cursors.get(key),
         )
         markets, cursor = _market_page(response, f"series:{ticker}:{status}")
+        self._page_succeeded()
         self._series_cursors[key] = cursor or None
         self._save_cursors()
         return self._ingest(markets)
@@ -265,6 +282,10 @@ class IncrementalMarketDiscovery:
                     raise
                 except Exception as exc:
                     counts[f"request_error:{type(exc).__name__}"] += 1
+                    self._page_failed(exc)
+                    # A cursor rejected by the API must not pin BTC/ETH or a
+                    # rotating series on the same failing page forever.
+                    self._series_cursors.pop((ticker, status), None)
                     log.warning("priority series scan failed for %s (%s)", ticker, type(exc).__name__)
 
         others = [ticker for ticker in self._short_series if ticker not in REQUIRED_FIFTEEN_MINUTE_SERIES]
@@ -280,7 +301,10 @@ class IncrementalMarketDiscovery:
                         raise
                     except Exception as exc:
                         counts[f"request_error:{type(exc).__name__}"] += 1
+                        self._page_failed(exc)
+                        self._series_cursors.pop((ticker, status), None)
                         log.warning("15-minute series scan failed for %s (%s)", ticker, type(exc).__name__)
+        self._save_cursors()
         return counts
 
     async def _scan_sports_rotation(self) -> Counter:
@@ -299,6 +323,7 @@ class IncrementalMarketDiscovery:
                     cursor=self._sports_cursors.get(ticker),
                 )
                 markets, next_cursor = _market_page(response, f"sports:{ticker}")
+                self._page_succeeded()
                 self._sports_cursors[ticker] = next_cursor
                 if not next_cursor:
                     self._sports_cursors[ticker] = None
@@ -308,7 +333,10 @@ class IncrementalMarketDiscovery:
                 raise
             except Exception as exc:
                 counts[f"request_error:{type(exc).__name__}"] += 1
+                self._page_failed(exc)
+                self._sports_cursors.pop(ticker, None)
                 log.warning("rotating sports scan failed for %s (%s)", ticker, type(exc).__name__)
+        self._save_cursors()
         return counts
 
     async def _scan_global_page(self) -> Counter:
@@ -319,6 +347,7 @@ class IncrementalMarketDiscovery:
                 status="open", limit=1000, cursor=self._global_cursor,
             )
             markets, cursor = _market_page(response, "global")
+            self._page_succeeded()
             self._global_cursor = cursor or None
             state.set_status(self.conn, "market_discovery_cursor", self._global_cursor or "")
             counts.update(self._ingest(markets))
@@ -327,6 +356,7 @@ class IncrementalMarketDiscovery:
         except Exception as exc:
             # A stale cursor is recoverable. Retry from the first page later.
             self._global_cursor = None
+            self._page_failed(exc)
             state.set_status(self.conn, "market_discovery_cursor", "")
             counts[f"request_error:{type(exc).__name__}"] += 1
             log.warning("rotating broad market scan failed (%s); cursor reset", type(exc).__name__)
@@ -344,12 +374,16 @@ class IncrementalMarketDiscovery:
                 status="unopened", limit=1000, cursor=self._upcoming_cursor,
             )
             markets, cursor = _market_page(response, "upcoming")
+            self._page_succeeded()
             counts.update(self._ingest(markets))
             self._upcoming_cursor = cursor or None
             state.set_status(self.conn, "market_discovery_upcoming_cursor", self._upcoming_cursor or "")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            self._upcoming_cursor = None
+            self._page_failed(exc)
+            state.set_status(self.conn, "market_discovery_upcoming_cursor", "")
             counts[f"request_error:{type(exc).__name__}"] += 1
             log.warning("upcoming market scan failed (%s)", type(exc).__name__)
         return counts
@@ -377,6 +411,10 @@ class IncrementalMarketDiscovery:
                     # A bad/inaccessible broad series catalog must not disable
                     # the hard-coded BTC/ETH priority lane or cached markets.
                     self.report["catalog_error"] = type(exc).__name__
+                    self._catalog_failures = min(10, self._catalog_failures + 1)
+                    self._catalog_retry_at = time.monotonic() + min(
+                        15 * 60, 15 * (2 ** (self._catalog_failures - 1)),
+                    )
                     log.exception("market series catalog refresh failed; continuing priority scans")
                 counts.update(await self._scan_priority())
                 counts.update(await self._scan_sports_rotation())
@@ -427,6 +465,13 @@ class IncrementalMarketDiscovery:
                 "last_scan_counts": dict(counts),
                 "last_scan_seconds": round(time.monotonic() - started, 3),
                 "last_scan_at": dt.datetime.now(dt.UTC).isoformat(),
+                "last_successful_page_at": self._last_successful_page_at,
+                "consecutive_page_failures": self._consecutive_page_failures,
+                "health": (
+                    "healthy" if self._last_successful_page_at and self._consecutive_page_failures == 0
+                    else "degraded" if self._last_successful_page_at
+                    else "stale"
+                ),
                 "api_requests": dict(getattr(self.client, "request_stats", {})),
             })
             state.set_status(self.conn, "incremental_market_discovery", json.dumps(self.report, sort_keys=True))

@@ -56,6 +56,12 @@ from kalshi_bot.strategies.sports_combo import settle_simulated_combos
 
 log = logging.getLogger("kalshi_bot.engine")
 
+# The previous 1.5-second wrapper routinely cancelled public GETs before the
+# shared 3-rps limiter or a transient Railway/network delay could complete.
+# Keep this bounded, but let the HTTP client's own connect/read deadlines do
+# the primary timeout work.
+ORDERBOOK_REQUEST_TIMEOUT_SECONDS = 8.0
+
 DEFAULT_SERIES = ["AUTO"]
 DEFAULT_STRATEGIES = [
     "cross_market_candles", "sports_devig", "inplay_favorite",
@@ -390,7 +396,10 @@ class ExecutionEngine:
             if position is None:
                 continue
             try:
-                raw = await asyncio.wait_for(self.client.get_orderbook(ticker), timeout=1.5)
+                raw = await asyncio.wait_for(
+                    self.client.get_orderbook(ticker),
+                    timeout=ORDERBOOK_REQUEST_TIMEOUT_SECONDS,
+                )
                 book = parse_orderbook(raw)
                 self.position_monitor_stats["quotes"] += 1
                 liquidation = book.best_bid if float(position["contracts"]) > 0 else book.best_ask
@@ -883,7 +892,14 @@ class ExecutionEngine:
                 continue
 
             try:
-                book = parse_orderbook(await asyncio.wait_for(self.client.get_orderbook(ticker), timeout=1.5))
+                remaining_budget = max(
+                    0.25,
+                    book_budget_seconds - (asyncio.get_running_loop().time() - books_started),
+                )
+                book = parse_orderbook(await asyncio.wait_for(
+                    self.client.get_orderbook(ticker),
+                    timeout=min(ORDERBOOK_REQUEST_TIMEOUT_SECONDS, remaining_budget),
+                ))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
