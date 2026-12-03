@@ -724,3 +724,43 @@ def test_state_schema_contract(conn):
             for r in conn.execute(f"PRAGMA table_info({table})")
         ]
         assert actual == expected, f"{table}: {actual}"
+
+
+def test_high_price_entries_require_validated_fee_aware_expected_value():
+    from kalshi_bot.execution.engine import review_high_price_entry
+
+    unavailable = review_high_price_entry("yes", 0.92, 0.98, None)
+    assert unavailable["allowed"] is False
+    assert unavailable["reason"] == "validated independent probability unavailable"
+
+    good = review_high_price_entry("yes", 0.92, 0.98, 0.98)
+    assert good["allowed"] is True
+    assert good["expected_net_per_contract"] > 0.01
+    assert good["maximum_upside_after_fee"] < 0.08
+    assert good["downside_risk_with_fee"] > 0.90
+
+    poor_value = review_high_price_entry("yes", 0.99, 0.995, 0.995)
+    assert poor_value["allowed"] is False
+    assert poor_value["expected_net_per_contract"] <= 0.01
+
+    conflict = review_high_price_entry("no", 0.90, 0.80, 0.98)
+    assert conflict["allowed"] is False
+    assert conflict["reason"] == "strategy estimate conflicts with validated independent model"
+
+
+def test_exit_thresholds_adapt_to_remaining_upside_volatility_and_expiration():
+    from kalshi_bot.execution.paper import adaptive_exit_thresholds
+
+    expensive = adaptive_exit_thresholds(0.93, None, [], learned_activation=0.20, learned_giveback=0.05)
+    ordinary = adaptive_exit_thresholds(0.50, None, [], learned_activation=0.20, learned_giveback=0.05)
+    assert expensive["activation_net_per_contract"] < 0.20
+    assert expensive["remaining_upside_after_fees"] < ordinary["remaining_upside_after_fees"]
+    assert ordinary["activation_net_per_contract"] == pytest.approx(0.20)
+
+    volatile = adaptive_exit_thresholds(0.50, None, [0.05, 0.12, 0.04, 0.13],
+                                       learned_activation=0.20, learned_giveback=0.05)
+    near_expiry = adaptive_exit_thresholds(0.50, 30, [0.05, 0.12, 0.04, 0.13],
+                                           learned_activation=0.20, learned_giveback=0.05)
+    assert volatile["giveback_net_per_contract"] > 0.05
+    assert near_expiry["activation_net_per_contract"] <= 0.02
+    assert near_expiry["giveback_net_per_contract"] <= 0.02

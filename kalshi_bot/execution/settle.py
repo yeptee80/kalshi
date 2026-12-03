@@ -17,9 +17,10 @@ Payout for a settled binary market (qty signed, avg in YES terms):
            = cost_basis            if result == "void"  (refund)
     realized_pnl = payout - cost_basis   (gross of entry fees)
 
-This function is cash-agnostic: cash lives in the PaperExecutor / equity
-ledger, and the CALLER applies sum(payout). See engine.cycle (step 0) and
-main() below.
+This function is cash-agnostic: cash lives in the durable paper cash ledger.
+The independent engine settlement worker refreshes runtime cash from that
+ledger after committed settlements; the standalone CLI applies returned
+payouts through the same paper equity ledger.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ import datetime as dt
 import json
 import logging
 import sqlite3
+import time
 from dataclasses import dataclass
 
 from kalshi_bot.api.client import PROD_BASE, KalshiClient
@@ -41,6 +43,88 @@ from kalshi_bot.execution.shadow import pending_shadow_tickers, settle_shadow_tr
 log = logging.getLogger("kalshi_bot.settle")
 
 DECISIVE = {"yes", "no", "void"}
+TERMINAL_STATUSES = {"settled", "finalized"}
+SETTLEMENT_PROGRESS_KEY = "paper_settlement_progress"
+SETTLEMENT_MARKET_TIMEOUT_SECONDS = 4.0
+SETTLEMENT_MAX_CONCURRENT_LOOKUPS = 4
+SETTLEMENT_MAX_MARKETS_PER_PASS = 12
+SETTLEMENT_RETRY_BASE_SECONDS = 15.0
+SETTLEMENT_RETRY_MAX_SECONDS = 900.0
+
+
+def _parse_market_time(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.UTC)
+        return parsed.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _load_settlement_progress(conn: sqlite3.Connection) -> dict[str, dict]:
+    try:
+        value = state.get_status(conn, SETTLEMENT_PROGRESS_KEY, "{}") or "{}"
+        payload = json.loads(value)
+        return {str(key): row for key, row in payload.items()
+                if isinstance(row, dict)} if isinstance(payload, dict) else {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def _save_settlement_progress(conn: sqlite3.Connection, progress: dict[str, dict]) -> None:
+    # This status stores only unresolved retry state. Settled history remains in
+    # bot_settlements and is never removed or rewritten here.
+    state.set_status(conn, SETTLEMENT_PROGRESS_KEY, json.dumps(progress, sort_keys=True))
+
+
+def _record_settlement_retry(
+    conn: sqlite3.Connection, progress: dict[str, dict], ticker: str,
+    *, reason: str, retry_after: float | None = None,
+) -> None:
+    previous = progress.get(ticker, {})
+    attempts = min(32, int(previous.get("attempts", 0)) + 1)
+    delay = retry_after if retry_after is not None else min(
+        SETTLEMENT_RETRY_MAX_SECONDS,
+        SETTLEMENT_RETRY_BASE_SECONDS * (2 ** min(6, attempts - 1)),
+    )
+    progress[ticker] = {
+        "status": "retry_wait", "attempts": attempts,
+        "last_attempt_at": dt.datetime.now(dt.UTC).isoformat(),
+        "next_retry_at": time.time() + max(1.0, delay),
+        "last_reason": str(reason)[:180],
+    }
+    _save_settlement_progress(conn, progress)
+
+
+def _market_priority(conn: sqlite3.Connection, ticker: str, now_ts: float) -> tuple[int, float, str]:
+    row = conn.execute("SELECT status,result,close_time,raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
+    status, result, close_time = "", "", None
+    if row:
+        status = str(row["status"] or "").lower()
+        result = str(row["result"] or "").lower()
+        close_time = row["close_time"]
+        if not close_time:
+            try:
+                payload = json.loads(row["raw"] or "{}")
+                if isinstance(payload, dict):
+                    close_time = payload.get("close_time")
+                    status = str(payload.get("status") or status).lower()
+                    result = str(payload.get("result") or result).lower()
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+    close_ts = _parse_market_time(close_time)
+    if status in TERMINAL_STATUSES and result in DECISIVE:
+        bucket = 0
+    elif close_ts is not None and close_ts <= now_ts:
+        bucket = 1
+    elif close_ts is None:
+        bucket = 2
+    else:
+        bucket = 3
+    return bucket, close_ts if close_ts is not None else float("inf"), ticker
 
 
 def _cached_decisive_market(conn: sqlite3.Connection, ticker: str) -> dict | None:
@@ -57,7 +141,8 @@ def _cached_decisive_market(conn: sqlite3.Connection, ticker: str) -> dict | Non
     if not isinstance(market, dict):
         market = {}
     result = str(row["result"] or market.get("result") or "").lower()
-    if result not in DECISIVE:
+    status = str(row["status"] or market.get("status") or "").lower()
+    if result not in DECISIVE or status not in TERMINAL_STATUSES:
         return None
     market.update({"ticker": ticker, "status": row["status"], "result": result})
     return market
@@ -117,25 +202,74 @@ def _log_settlement_hold(conn: sqlite3.Connection, position: dict, ticker: str, 
 
 
 async def settle_open_positions(
-    client, conn: sqlite3.Connection, mode: str,
+    client, conn: sqlite3.Connection, mode: str, *,
+    max_positions: int = SETTLEMENT_MAX_MARKETS_PER_PASS,
+    per_market_timeout: float = SETTLEMENT_MARKET_TIMEOUT_SECONDS,
+    max_concurrent: int = SETTLEMENT_MAX_CONCURRENT_LOOKUPS,
 ) -> list[SettlementRecord]:
-    """Settle every open position in `mode` whose market has resolved.
+    """Process one bounded settlement batch for expired or resolved positions.
 
-    Cash-agnostic. For each decisive market: writes a bot_settlements row and
-    deletes the position (one committed transaction per position), then returns
-    the records booked. Non-decisive or fetch-failed positions are left open.
+    The default batch prioritizes expired positions. Each missing result is
+    fetched with a per-market timeout, so timeouts are isolated from other
+    settlements. For each official terminal result, settlement and cash-ledger
+    writes commit atomically; non-decisive, timed-out, or failed markets remain
+    open with durable retry state.
     """
     if mode != "paper":
         raise RuntimeError("REFUSED: settlement is paper-only")
     records: list[SettlementRecord] = []
     positions = state.get_positions(conn, mode)
     shadow_tickers = set(pending_shadow_tickers(conn))
-    tickers = sorted(set(positions) | shadow_tickers)
+    progress = _load_settlement_progress(conn)
+    active_tickers = set(positions) | shadow_tickers
+    progress = {ticker: row for ticker, row in progress.items() if ticker in active_tickers}
+    now_ts = time.time()
+    tickers = sorted(set(positions) | shadow_tickers,
+                     key=lambda ticker: _market_priority(conn, ticker, now_ts))
+    due_tickers = []
+    deferred = 0
     for ticker in tickers:
+        retry_at = float(progress.get(ticker, {}).get("next_retry_at", 0.0) or 0.0)
+        if retry_at > now_ts:
+            deferred += 1
+            continue
+        priority, _, _ = _market_priority(conn, ticker, now_ts)
+        cached = _cached_decisive_market(conn, ticker)
+        if priority == 3 and cached is None:
+            deferred += 1
+            continue
+        due_tickers.append(ticker)
+    due_tickers = due_tickers[:max(1, int(max_positions))]
+
+    get_market = getattr(client, "get_market", None)
+    fetch_tickers = [ticker for ticker in due_tickers
+                     if _cached_decisive_market(conn, ticker) is None and callable(get_market)]
+    semaphore = asyncio.Semaphore(max(1, int(max_concurrent)))
+
+    async def fetch_one(ticker: str) -> tuple[str, dict | None, str | None]:
+        async with semaphore:
+            try:
+                market = await asyncio.wait_for(get_market(ticker), timeout=max(0.1, float(per_market_timeout)))
+                return ticker, market, None
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                return ticker, None, "TimeoutError"
+            except Exception as exc:
+                return ticker, None, type(exc).__name__
+
+    fetched = {}
+    if fetch_tickers:
+        fetched = {ticker: (market, error) for ticker, market, error in
+                   await asyncio.gather(*(fetch_one(ticker) for ticker in fetch_tickers))}
+    pass_stats = {"positions_seen": len(positions), "shadow_markets_seen": len(shadow_tickers),
+                  "attempted": len(due_tickers), "deferred_backoff": deferred,
+                  "lookups": len(fetch_tickers), "timeouts": 0, "settled": 0,
+                  "trapped_cost_basis": round(state.total_exposure(conn, mode), 4)}
+    for ticker in due_tickers:
         pos = positions.get(ticker)
         market = _cached_decisive_market(conn, ticker)
         if market is None:
-            get_market = getattr(client, "get_market", None)
             if not callable(get_market):
                 log.error(
                     "settle: public get_market unavailable for %s (client_type=%s); position remains open",
@@ -143,22 +277,20 @@ async def settle_open_positions(
                 )
                 if pos is not None:
                     _log_settlement_hold(conn, pos, ticker, "public market result endpoint unavailable; position remains open")
+                _record_settlement_retry(conn, progress, ticker, reason="public result endpoint unavailable")
                 continue
-            try:
-                market = await get_market(ticker)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                # A resolved/archived market may no longer be available from
-                # the live endpoint. Keep the position intact for a later
-                # retry, and make the provider failure distinguishable.
-                detail = str(exc)[:160] if isinstance(exc, AttributeError) else "redacted"
+            market, fetch_error = fetched.get(ticker, (None, "market lookup not attempted"))
+            if fetch_error:
+                if fetch_error == "TimeoutError":
+                    pass_stats["timeouts"] += 1
+                detail = "per-market deadline exceeded" if fetch_error == "TimeoutError" else "redacted"
                 log.warning(
                     "settle: market lookup failed for %s (error=%s http_status=%s detail=%s); position remains open",
-                    ticker, type(exc).__name__, getattr(exc, "status", None), detail,
+                    ticker, fetch_error, None, detail,
                 )
                 if pos is not None:
-                    _log_settlement_hold(conn, pos, ticker, f"market result lookup failed; keep position open; error={type(exc).__name__}")
+                    _log_settlement_hold(conn, pos, ticker, f"market result lookup failed; keep position open; error={fetch_error}")
+                _record_settlement_retry(conn, progress, ticker, reason=fetch_error)
                 continue
         if not isinstance(market, dict):
             log.warning(
@@ -167,13 +299,25 @@ async def settle_open_positions(
             )
             if pos is not None:
                 _log_settlement_hold(conn, pos, ticker, "market result response invalid; position remains open")
+            _record_settlement_retry(conn, progress, ticker, reason="invalid result response")
+            continue
+        response_ticker = str(market.get("ticker") or "")
+        if response_ticker and response_ticker != ticker:
+            log.error("settle: response ticker mismatch requested=%s received=%s; refusing payout", ticker, response_ticker)
+            _record_settlement_retry(conn, progress, ticker, reason="response ticker mismatch")
             continue
         result = str(market.get("result") or "").lower()
-        if result not in DECISIVE:
+        status = str(market.get("status") or "").lower()
+        if result not in DECISIVE or status not in TERMINAL_STATUSES:
             log.info("settle: %s not decisive (status=%s result=%r); skip",
                      ticker, market.get("status"), result)
             if pos is not None:
                 _log_settlement_hold(conn, pos, ticker, "market expiration observed but public result is not decisive; keep position open")
+            _record_settlement_retry(
+                conn, progress, ticker,
+                reason=f"official result pending status={status or 'unknown'}",
+                retry_after=60.0,
+            )
             continue
         try:
             resolve_feature_sample(conn, ticker, result)
@@ -219,6 +363,7 @@ async def settle_open_positions(
                 loss_reason = "settlement_loss; probability_calibration_review_required"
         decision_details = {
             "entry_yes_price_basis": float(avg),
+            "entry_contract_price": float(avg) if float(qty) > 0 else 1.0 - float(avg),
             "entry_side": entry_side,
             "settlement_result": result,
             "exit_binary_value": 1.0 if result == "yes" else 0.0 if result == "no" else None,
@@ -254,7 +399,9 @@ async def settle_open_positions(
                 continue
             current_qty = float(current["contracts"])
             current_avg = float(current["avg_price"])
-            if abs(current_qty - float(qty)) > 1e-9 or abs(current_avg - float(avg)) > 1e-9:
+            if (abs(current_qty - float(qty)) > 1e-9
+                    or abs(current_avg - float(avg)) > 1e-9
+                    or str(current["updated_at"] or "") != str(pos.get("updated_at") or "")):
                 # The position changed after the initial read. Recalculate on
                 # the next cycle rather than settling a stale quantity.
                 conn.rollback()
@@ -293,9 +440,15 @@ async def settle_open_positions(
                 "settle: atomic accounting write failed for %s (error=%s); position remains open for retry",
                 ticker, type(exc).__name__,
             )
+            _record_settlement_retry(
+                conn, progress, ticker, reason=f"atomic accounting write failed: {type(exc).__name__}",
+            )
             continue
         records.append(SettlementRecord(ticker, strategy, qty, result,
                                         payout, cost_basis, pnl))
+        progress.pop(ticker, None)
+        _save_settlement_progress(conn, progress)
+        pass_stats["settled"] += 1
         entry_price = float(avg) if qty > 0 else 1.0 - float(avg)
         if result == "void":
             current_contract_value = entry_price
@@ -328,6 +481,21 @@ async def settle_open_positions(
         )
         log.info("PAPER %s contract=%s category=%s net_pnl_after_fees=%+.4f reason=market settlement",
                  "PROFIT" if net_pnl > 0 else "LOSS" if net_pnl < 0 else "FLAT", ticker, category, net_pnl)
+    pass_stats["trapped_cost_basis"] = round(state.total_exposure(conn, mode), 4)
+    expired_pending = 0
+    expired_cost_basis = 0.0
+    for ticker, position in state.get_positions(conn, mode).items():
+        priority, close_ts, _ = _market_priority(conn, ticker, time.time())
+        if priority in (0, 1) and close_ts != float("inf"):
+            expired_pending += 1
+            qty, avg = float(position["contracts"]), float(position["avg_price"])
+            expired_cost_basis += qty * avg if qty > 0 else -qty * (1.0 - avg)
+    pass_stats["expired_positions_pending"] = expired_pending
+    pass_stats["expired_cost_basis_pending"] = round(expired_cost_basis, 4)
+    pass_stats["progress_pending"] = len(progress)
+    pass_stats["finished_at"] = dt.datetime.now(dt.UTC).isoformat()
+    state.set_status(conn, "settlement_worker_metrics", json.dumps(pass_stats, sort_keys=True))
+    _save_settlement_progress(conn, progress)
     return records
 
 

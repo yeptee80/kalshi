@@ -61,6 +61,49 @@ DEFAULT_STRATEGIES = [
     "cross_market_candles", "sports_devig", "inplay_favorite",
     "expiry_convergence",
 ]
+HIGH_PRICE_ENTRY_THRESHOLD = 0.85
+HIGH_PRICE_MIN_EXPECTED_NET = 0.01
+HIGH_PRICE_MIN_RETURN_ON_RISK = 0.02
+HIGH_PRICE_MAX_MODEL_DISAGREEMENT = 0.10
+
+
+def review_high_price_entry(
+    side: str, side_price: float, strategy_side_probability: float,
+    validated_side_probability: float | None,
+) -> dict:
+    """Require an independently validated edge before risking near-par contracts."""
+    price = float(side_price)
+    fee = taker_fee(price, 1.0)
+    upside = max(0.0, 1.0 - price - fee)
+    downside = price + fee
+    if validated_side_probability is None:
+        return {
+            "allowed": False, "reason": "validated independent probability unavailable",
+            "fee_per_contract": fee, "maximum_upside_after_fee": upside,
+            "downside_risk_with_fee": downside, "expected_net_per_contract": None,
+            "model_disagreement": None,
+        }
+    probability = min(1.0, max(0.0, float(validated_side_probability)))
+    strategy_probability = min(1.0, max(0.0, float(strategy_side_probability)))
+    expected_net = probability - price - fee
+    disagreement = abs(strategy_probability - probability)
+    if upside < HIGH_PRICE_MIN_EXPECTED_NET:
+        reason = "insufficient remaining upside after entry fee"
+    elif disagreement > HIGH_PRICE_MAX_MODEL_DISAGREEMENT:
+        reason = "strategy estimate conflicts with validated independent model"
+    elif expected_net < HIGH_PRICE_MIN_EXPECTED_NET:
+        reason = "expected net value after fees below minimum"
+    elif downside <= 0 or expected_net / downside < HIGH_PRICE_MIN_RETURN_ON_RISK:
+        reason = "expected return is too small relative to downside risk"
+    else:
+        reason = "validated probability supports positive fee-aware expected value"
+    return {
+        "allowed": reason == "validated probability supports positive fee-aware expected value",
+        "reason": reason, "fee_per_contract": fee,
+        "maximum_upside_after_fee": upside, "downside_risk_with_fee": downside,
+        "expected_net_per_contract": expected_net, "model_disagreement": disagreement,
+        "validated_side_probability": probability,
+    }
 
 
 def _refresh_accounting_gate(conn: sqlite3.Connection, cash: float) -> dict:
@@ -183,6 +226,7 @@ class ExecutionEngine:
             "last_position_count": 0, "max_position_quote_age_seconds": None,
         }
         self._position_monitor_cursor = 0
+        self._last_settlement_log_signature = None
 
     def request_stop(self) -> None:
         self._stop.set()
@@ -215,6 +259,7 @@ class ExecutionEngine:
         discovery_task = asyncio.create_task(self.discovery.run(self._stop), name="paper-market-discovery")
         monitor_task = asyncio.create_task(self._fast_position_monitor(), name="paper-position-monitor")
         learning_task = asyncio.create_task(self._background_model_training(), name="paper-model-training")
+        settlement_task = asyncio.create_task(self._settlement_monitor(), name="paper-settlement-monitor")
         try:
             while not self._stop.is_set():
                 try:
@@ -236,9 +281,9 @@ class ExecutionEngine:
                         timeout=self.interval,
                     )
         finally:
-            for task in (discovery_task, monitor_task, learning_task):
+            for task in (discovery_task, monitor_task, learning_task, settlement_task):
                 task.cancel()
-            for task in (discovery_task, monitor_task, learning_task):
+            for task in (discovery_task, monitor_task, learning_task, settlement_task):
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
             state.set_status(
@@ -260,6 +305,66 @@ class ExecutionEngine:
             elapsed = asyncio.get_running_loop().time() - started
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=max(0.1, self.position_monitor_interval - elapsed))
+
+    async def _settlement_monitor(self) -> None:
+        """Settle expired paper positions independently of catalog and trade cycles."""
+        while not self._stop.is_set():
+            started = asyncio.get_running_loop().time()
+            cash_before = float(self.executor.cash)
+            try:
+                records = await settle.settle_open_positions(
+                    self.client, self.conn, "paper",
+                )
+                cash_after = state.recover_paper_cash(self.conn, self.settings.starting_balance)
+                self.executor.cash = cash_after
+                audit = _refresh_accounting_gate(self.conn, cash_after)
+                metrics_raw = state.get_status(self.conn, "settlement_worker_metrics", "{}") or "{}"
+                try:
+                    metrics = json.loads(metrics_raw)
+                except (TypeError, ValueError):
+                    metrics = {}
+                pending = int(metrics.get("progress_pending", 0) or 0)
+                timeouts = int(metrics.get("timeouts", 0) or 0)
+                expired_pending = int(metrics.get("expired_positions_pending", 0) or 0)
+                status = "partial" if pending or timeouts or expired_pending else "ok"
+                state.set_status(self.conn, "settlement_step_status", status)
+                state.set_status(
+                    self.conn, "settlement_step_error",
+                    f"expired_positions={expired_pending}; pending_retries={pending}; timeouts={timeouts}"
+                    if status == "partial" else "",
+                )
+                signature = (
+                    status, pending, timeouts, expired_pending,
+                    int(metrics.get("deferred_backoff", 0)),
+                    round(float(metrics.get("expired_cost_basis_pending", 0.0)), 2),
+                    round(float(metrics.get("trapped_cost_basis", 0.0)), 2),
+                    round(cash_after - cash_before, 2),
+                    bool(audit.get("cash_flow_reconciliation", {}).get("ok")),
+                )
+                if records or signature != self._last_settlement_log_signature:
+                    log.info(
+                        "PAPER SETTLEMENT worker status=%s settled=%d attempted=%d lookups=%d "
+                        "timeouts=%d deferred=%d expired_positions_pending=%d "
+                        "expired_cost_basis_pending=%.2f retry_rows=%d trapped_cost_basis=%.2f "
+                        "cash_delta=%+.4f accounting_reconciled=%s duration_seconds=%.3f",
+                        status, len(records), int(metrics.get("attempted", 0)),
+                        int(metrics.get("lookups", 0)), timeouts,
+                        int(metrics.get("deferred_backoff", 0)), expired_pending,
+                        float(metrics.get("expired_cost_basis_pending", 0.0)), pending,
+                        float(metrics.get("trapped_cost_basis", 0.0)), cash_after - cash_before,
+                        bool(audit.get("cash_flow_reconciliation", {}).get("ok")),
+                        asyncio.get_running_loop().time() - started,
+                    )
+                    self._last_settlement_log_signature = signature
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                state.set_status(self.conn, "settlement_step_status", "error")
+                state.set_status(self.conn, "settlement_step_error", f"{type(exc).__name__}: {str(exc)[:180]}")
+                log.exception("independent paper settlement pass failed; positions remain retryable")
+            elapsed = asyncio.get_running_loop().time() - started
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=max(5.0, 15.0 - elapsed))
 
     async def monitor_positions_once(self) -> dict:
         """Refresh a bounded round-robin batch, exiting only through paper logic."""
@@ -364,18 +469,61 @@ class ExecutionEngine:
         daily_outcomes = [row for row in outcomes if str(row["ts"] or "").startswith(day)]
         by_strategy: dict[str, dict] = {}
         by_market: dict[str, dict] = {}
+        by_category: dict[str, dict] = {}
+        by_entry_price: dict[str, dict] = {}
         durations = []
+        market_categories = {}
+        for ticker in {str(row["ticker"]) for row in outcomes}:
+            market_row = self.conn.execute("SELECT raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
+            try:
+                market_payload = json.loads(market_row["raw"] or "{}") if market_row else {}
+            except (TypeError, ValueError, json.JSONDecodeError):
+                market_payload = {}
+            market_categories[ticker] = str(
+                market_payload.get("_paper_category") or market_payload.get("category") or "unknown"
+            )
+
+        def add_performance(bucket: dict, key: str, row) -> None:
+            item = bucket.setdefault(key, {"completed": 0, "wins": 0, "losses": 0,
+                                           "net_after_fees": 0.0, "fees": 0.0})
+            net = float(row["realized_pnl"])
+            item["completed"] += 1
+            item["wins"] += int(net > 0)
+            item["losses"] += int(net < 0)
+            item["net_after_fees"] += net
+            item["fees"] += float(row["fees"] or 0)
+
         for row in outcomes:
-            for key, bucket in ((row["strategy"], by_strategy), (row["ticker"], by_market)):
-                item = bucket.setdefault(key, {"completed": 0, "wins": 0, "losses": 0,
-                                               "net_after_fees": 0.0, "fees": 0.0})
-                item["completed"] += 1
-                item["wins"] += int(float(row["realized_pnl"]) > 0)
-                item["losses"] += int(float(row["realized_pnl"]) < 0)
-                item["net_after_fees"] += float(row["realized_pnl"])
-                item["fees"] += float(row["fees"] or 0)
+            add_performance(by_strategy, str(row["strategy"] or "unknown"), row)
+            add_performance(by_market, str(row["ticker"] or "unknown"), row)
+            category = market_categories.get(str(row["ticker"]), "unknown")
+            add_performance(by_category, category, row)
             try:
                 details = json.loads(row["details_json"] or "{}")
+                if not isinstance(details, dict):
+                    details = {}
+            except (TypeError, ValueError, json.JSONDecodeError):
+                details = {}
+            entry_price = details.get("entry_contract_price")
+            if entry_price is None:
+                entry_price = details.get("entry_price")
+            try:
+                if entry_price is not None:
+                    price = float(entry_price)
+                    if 0.0 <= price < 0.50:
+                        price_bucket = "under_50c"
+                    elif price < 0.70:
+                        price_bucket = "50_to_69c"
+                    elif price < 0.85:
+                        price_bucket = "70_to_84c"
+                    elif price < 0.95:
+                        price_bucket = "85_to_94c"
+                    else:
+                        price_bucket = "95c_plus"
+                    add_performance(by_entry_price, price_bucket, row)
+            except (TypeError, ValueError):
+                pass
+            try:
                 opened = details.get("position_opened_at")
                 exited = details.get("exit_timestamp") or row["ts"]
                 if opened:
@@ -383,8 +531,8 @@ class ExecutionEngine:
                                 dt.datetime.fromisoformat(opened.replace("Z", "+00:00"))).total_seconds()
                     if duration >= 0:
                         durations.append(duration)
-            except (TypeError, ValueError, json.JSONDecodeError, AttributeError):
-                continue
+            except (TypeError, ValueError, AttributeError):
+                pass
         equity_rows = [float(row[0]) for row in self.conn.execute(
             "SELECT equity FROM bot_equity WHERE mode='paper' ORDER BY ts,rowid")]
         peak = -float("inf")
@@ -418,6 +566,45 @@ class ExecutionEngine:
             metrics["risk_adjusted_net_return"] = (metrics["average_net_per_trade"] / spread
                                                    if spread > 0 else None)
         shadow = shadow_performance(self.conn)
+        shadow_entry_ranges: dict[str, dict] = {}
+        for row in self.conn.execute(
+            "SELECT entry_price,hold_pnl,quick_exit_pnl,trailing_exit_pnl "
+            "FROM bot_shadow_trades WHERE status='settled' AND entry_price IS NOT NULL"
+        ):
+            entry = float(row["entry_price"])
+            if entry < 0.50:
+                price_bucket = "under_50c"
+            elif entry < 0.70:
+                price_bucket = "50_to_69c"
+            elif entry < 0.85:
+                price_bucket = "70_to_84c"
+            elif entry < 0.95:
+                price_bucket = "85_to_94c"
+            else:
+                price_bucket = "95c_plus"
+            bucket = shadow_entry_ranges.setdefault(price_bucket, {})
+            for method, column in (
+                ("hold_to_settlement", "hold_pnl"),
+                ("quick_exit", "quick_exit_pnl"),
+                ("trailing_exit", "trailing_exit_pnl"),
+            ):
+                value = row[column]
+                if value is None:
+                    continue
+                item = bucket.setdefault(method, {"samples": 0, "net_per_contract": 0.0, "wins": 0})
+                item["samples"] += 1
+                item["net_per_contract"] += float(value)
+                item["wins"] += int(float(value) > 0)
+        for bucket in shadow_entry_ranges.values():
+            for item in bucket.values():
+                item["average_net_per_contract"] = item["net_per_contract"] / item["samples"]
+                item["win_rate"] = item["wins"] / item["samples"]
+        try:
+            settlement_progress = json.loads(
+                state.get_status(self.conn, "settlement_worker_metrics", "{}") or "{}"
+            )
+        except (TypeError, ValueError):
+            settlement_progress = {}
         health = [dict(row) for row in self.conn.execute(
             "SELECT source,checked_at,status,detail FROM bot_external_source_health ORDER BY source")]
         accounting = {}
@@ -445,9 +632,13 @@ class ExecutionEngine:
             "duration_sample_count": len(durations),
             "performance_by_strategy": by_strategy,
             "performance_by_market": by_market,
+            "performance_by_market_category": by_category,
+            "performance_by_entry_price_range": by_entry_price,
             "exit_method_counts": exit_method,
             "close_timing": self._close_timing_counts(day),
             "shadow_strategy_results": shadow,
+            "shadow_performance_by_entry_price_range": shadow_entry_ranges,
+            "settlement_status": settlement_progress,
             "learning": {
                 "market_model": diagnostics.get("adaptive_model", {}),
                 "strategy_learning": diagnostics.get("learning", {}),
@@ -522,52 +713,18 @@ class ExecutionEngine:
             self.conn, "mode", "paper"
         )
 
-        # Settle resolved simulated positions.
-        settled = []
-        settlement_credit_applied = 0.0
-        try:
-            settled = await asyncio.wait_for(settle.settle_open_positions(
-                self.client, self.conn, "paper",
-            ), timeout=8.0)
-            if settled:
-                settlement_credit_applied = sum(float(record.payout) for record in settled)
-                self.executor.cash += settlement_credit_applied
-                log.info(
-                    "PAPER SETTLEMENT cash_applied=true positions=%d payout=%+.4f runtime_cash=%.4f "
-                    "reason=public settlement records committed",
-                    len(settled), settlement_credit_applied, self.executor.cash,
-                )
-            state.set_status(self.conn, "settlement_step_status", "ok")
-            state.set_status(self.conn, "settlement_step_error", "")
-        except asyncio.TimeoutError as exc:
-            state.set_status(self.conn, "settlement_step_status", "timeout")
-            state.set_status(self.conn, "settlement_step_error", "TimeoutError after 8 seconds")
-            log.error("settlement step timed out after 8 seconds; open positions remain retryable")
-        except Exception as exc:
-            state.set_status(self.conn, "settlement_step_status", "error")
-            state.set_status(
-                self.conn, "settlement_step_error",
-                f"{type(exc).__name__}: {str(exc)[:240]}",
-            )
-            log.exception("settlement step failed (error_type=%s)", type(exc).__name__)
-
-        # Rebuild runtime cash from durable flows even if settlement timed out
-        # after committing one or more market rows. The independent audit below
-        # prevents new exposure if any ledger component still disagrees.
+        # Rebuild runtime cash from the durable ledger on each trade cycle.
+        # The settlement worker runs independently and only exposes committed
+        # payouts here; no in-memory or uncommitted payout is trusted.
         runtime_cash_before_recovery = float(self.executor.cash)
         recovered_cash = state.recover_paper_cash(self.conn, self.settings.starting_balance)
         if abs(runtime_cash_before_recovery - recovered_cash) >= 0.005:
-            recovery_reason = (
-                "settlement committed before settlement task timed out; runtime cash recovered from durable ledger"
-                if state.get_status(self.conn, "settlement_step_status", "") == "timeout"
-                else "runtime cash differed from durable ledger; entries remain gated by independent reconciliation"
-            )
+            recovery_reason = "runtime cash refreshed from committed ledger flows; reconciliation gate remains authoritative"
             recovery_event = {
                 "at": now_iso(),
                 "runtime_cash_before": runtime_cash_before_recovery,
                 "ledger_cash_after": recovered_cash,
                 "difference": recovered_cash - runtime_cash_before_recovery,
-                "settlement_credit_applied_before_recovery": settlement_credit_applied,
                 "reason": recovery_reason,
                 "source": "committed paper cash ledger; no correction ledger row is written",
             }
@@ -576,9 +733,9 @@ class ExecutionEngine:
             state.set_status(self.conn, "paper_cash_recovery_count", str(recovery_count))
             log.warning(
                 "PAPER CASH RECONCILIATION event=%d before=%.2f after=%.2f delta=%+.2f "
-                "settlement_credit_applied=%+.2f reason=%s",
+                "reason=%s",
                 recovery_count, runtime_cash_before_recovery, recovered_cash,
-                recovered_cash - runtime_cash_before_recovery, settlement_credit_applied, recovery_reason,
+                recovered_cash - runtime_cash_before_recovery, recovery_reason,
             )
         self.executor.cash = recovered_cash
         _refresh_accounting_gate(self.conn, self.executor.cash)
@@ -962,6 +1119,15 @@ class ExecutionEngine:
                     side_price = market_quote if sig.side == "yes" else (1.0 - market_quote if market_quote is not None else None)
                     probability = sig.fair_value if sig.side == "yes" else 1.0 - sig.fair_value
                     edge = probability - side_price - taker_fee(side_price, 1.0) if side_price is not None else -1.0
+                    high_price_review = None
+                    if side_price is not None and side_price >= HIGH_PRICE_ENTRY_THRESHOLD:
+                        model_side_probability = (
+                            model_probability if sig.side == "yes"
+                            else (1.0 - model_probability if model_probability is not None else None)
+                        )
+                        high_price_review = review_high_price_entry(
+                            sig.side, side_price, probability, model_side_probability,
+                        )
                     depth_levels = book.asks if sig.side == "yes" else book.bids
                     visible = sum(max(0.0, float(size)) for _, size in depth_levels[:5])
                     liquidity_factor = min(1.0, visible / max(1.0, float(sig.contracts)))
@@ -975,10 +1141,11 @@ class ExecutionEngine:
                     risk_factor = float(learning.get("risk_multiplier", 1.0))
                     priority = edge * liquidity_factor * data_factor * time_factor * risk_factor
                     ranked_signals.append((priority, edge, liquidity_factor, time_factor, risk_factor,
+                                           high_price_review,
                                            market_state, book, sig))
 
         ranked_signals.sort(key=lambda row: row[0], reverse=True)
-        for priority, rank_edge, liquidity_factor, time_factor, risk_factor, market_state, book, sig in ranked_signals:
+        for priority, rank_edge, liquidity_factor, time_factor, risk_factor, high_price_review, market_state, book, sig in ranked_signals:
             features = market_state.meta.get("_paper_intelligence") or {}
             exec_price = book.best_ask if sig.side == "yes" else book.best_bid
 
@@ -997,6 +1164,14 @@ class ExecutionEngine:
 
             elif exec_price is None:
                 reason = "no opposing liquidity"
+
+            elif high_price_review is not None and not high_price_review["allowed"]:
+                reason = (
+                    f"high-priced contract rejected: {high_price_review['reason']}; "
+                    f"expected_net={high_price_review['expected_net_per_contract']}; "
+                    f"upside={high_price_review['maximum_upside_after_fee']:.4f}; "
+                    f"downside={high_price_review['downside_risk_with_fee']:.4f}"
+                )
 
             elif not (features.get("entry_allowed") is True):
                 reason = "unreliable market data: " + ",".join(features.get("rejection_reasons") or ["unknown"])
@@ -1048,7 +1223,8 @@ class ExecutionEngine:
                 "PAPER BUY decision=%s contract=%s category=%s name=%r side=%s contracts=%.2f "
                 "entry_price=%s current_price=%s exit_price=n/a fees=%s "
                 "net_pnl_after_fees=%s ranked_net_edge_per_contract=%+.5f liquidity_factor=%.3f "
-                "time_factor=%.3f learned_risk_factor=%.3f reason=%s",
+                "time_factor=%.3f learned_risk_factor=%.3f high_price_expected_net=%s "
+                "high_price_upside=%s high_price_downside=%s reason=%s",
                 decision_name, sig.ticker,
                 market_state.meta.get("_paper_category") or market_state.meta.get("category") or "unknown",
                 str(market_state.meta.get("title") or market_state.meta.get("subtitle") or sig.ticker)[:120],
@@ -1058,6 +1234,10 @@ class ExecutionEngine:
                 f"{trade_fee:.4f}" if fill is not None and not fill.resting else f"estimated:{trade_fee:.4f}",
                 f"{net_for_log:+.4f}" if net_for_log is not None else "unavailable",
                 rank_edge, liquidity_factor, time_factor, risk_factor,
+                f"{high_price_review['expected_net_per_contract']:+.4f}"
+                if high_price_review and high_price_review["expected_net_per_contract"] is not None else "n/a",
+                f"{high_price_review['maximum_upside_after_fee']:.4f}" if high_price_review else "n/a",
+                f"{high_price_review['downside_risk_with_fee']:.4f}" if high_price_review else "n/a",
                 f"{sig.reason}; {reason}",
             )
 
@@ -1135,9 +1315,10 @@ class ExecutionEngine:
                 "method": "fee-adjusted strategy edge x visible liquidity x time-to-close x validated risk shrinkage",
                 "candidates": len(ranked_signals),
                 "top_candidates": [
-                    {"ticker": row[5].ticker, "strategy": row[7].strategy,
+                    {"ticker": row[6].ticker, "strategy": row[8].strategy,
                      "rank_score": round(float(row[0]), 6), "expected_net_edge_per_contract": round(float(row[1]), 6),
-                     "visible_liquidity_factor": round(float(row[2]), 4)}
+                     "visible_liquidity_factor": round(float(row[2]), 4),
+                     "high_price_review": row[5]}
                     for row in ranked_signals[:10]
                 ],
             },

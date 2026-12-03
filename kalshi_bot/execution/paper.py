@@ -20,6 +20,7 @@ import time
 import uuid
 import datetime as dt
 from dataclasses import dataclass
+from statistics import pstdev
 
 from kalshi_bot.api.client import KalshiClient
 from kalshi_bot.backtest.fees import maker_fee, taker_fee
@@ -34,6 +35,36 @@ PROFIT_ACTIVATION = 0.20
 PROFIT_TRAIL = 0.05
 LOSS_STOP_FRACTION = 0.25
 EARLY_PROFIT_NET_BUFFER = 0.01
+
+
+def adaptive_exit_thresholds(
+    entry_price: float, remaining_seconds: float | None,
+    recent_net_per_contract: list[float], learned_activation: float = PROFIT_ACTIVATION,
+    learned_giveback: float = PROFIT_TRAIL,
+) -> dict:
+    """Scale trailing activation/giveback to upside, recent variation, and expiry."""
+    entry_price = min(0.999, max(0.001, float(entry_price)))
+    entry_fee = taker_fee(entry_price, 1.0)
+    near_certain_exit_fee = taker_fee(0.99, 1.0)
+    upside = max(0.0, 1.0 - entry_price - entry_fee - near_certain_exit_fee)
+    activation = min(float(learned_activation), max(0.01, upside * 0.50))
+    changes = [abs(float(b) - float(a)) for a, b in zip(
+        recent_net_per_contract, recent_net_per_contract[1:]
+    )]
+    volatility = pstdev(changes) if len(changes) > 1 else (changes[0] if changes else 0.0)
+    giveback = min(0.12, max(0.02, float(learned_giveback) + min(0.04, volatility)))
+    if upside > 0:
+        giveback = min(giveback, max(0.01, upside * 0.35))
+    if remaining_seconds is not None and remaining_seconds <= 45:
+        activation = min(activation, 0.02)
+        giveback = min(giveback, 0.02)
+    return {
+        "activation_net_per_contract": activation,
+        "giveback_net_per_contract": giveback,
+        "remaining_upside_after_fees": upside,
+        "recent_net_volatility": volatility,
+        "remaining_seconds": remaining_seconds,
+    }
 
 log = logging.getLogger("kalshi_bot.paper")
 
@@ -105,6 +136,25 @@ class PaperExecutor:
             market = {}
         category = market.get("_paper_category") or market.get("category") or "unknown"
         return str(category), str(row["title"] or market.get("title") or ticker)[:120]
+
+    def _seconds_to_close(self, ticker: str) -> float | None:
+        row = self.conn.execute("SELECT close_time,raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
+        if not row:
+            return None
+        close_time = row["close_time"]
+        if not close_time:
+            try:
+                payload = json.loads(row["raw"] or "{}")
+                close_time = payload.get("close_time") if isinstance(payload, dict) else None
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return None
+        try:
+            close = dt.datetime.fromisoformat(str(close_time).replace("Z", "+00:00"))
+            if close.tzinfo is None:
+                close = close.replace(tzinfo=dt.UTC)
+            return (close - dt.datetime.now(dt.UTC)).total_seconds()
+        except (TypeError, ValueError):
+            return None
 
     def _position_opened_at(self, ticker: str, position: dict) -> str:
         return state.position_opened_at(self.conn, ticker, MODE) or str(position.get("updated_at") or "")
@@ -556,17 +606,26 @@ class PaperExecutor:
 
             peak = max(old_peak, current_profit)
 
-            if peak >= self.profit_target:
-                self.profit_peaks[ticker] = peak
-                state.save_profit_peak(self.conn, ticker, peak)
-
             exit_policy = state.exit_policy_learning(
                 self.conn, position.get("strategy") or "unknown",
             )
+            exit_thresholds = adaptive_exit_thresholds(
+                quote["entry_price"], self._seconds_to_close(ticker), history,
+                learned_activation=self.profit_target,
+                learned_giveback=float(exit_policy["giveback_net_per_contract"]),
+            )
+            activation = float(exit_thresholds["activation_net_per_contract"])
+            giveback_trigger = float(exit_thresholds["giveback_net_per_contract"])
+            quote["exit_thresholds"] = exit_thresholds
+            if peak >= activation:
+                self.profit_peaks[ticker] = peak
+                state.save_profit_peak(self.conn, ticker, peak)
 
             # A loss cap is derived from the actual entry cost basis and includes
             # both entry and estimated liquidation fees in current_profit.
             loss_limit = max(0.02, quote["entry_price"] * LOSS_STOP_FRACTION)
+            if quote["entry_price"] >= 0.85:
+                loss_limit = min(loss_limit, 0.08)
             if current_profit <= -loss_limit:
                 quote.update({
                     "exit_reason_code": "loss_protection_exit",
@@ -577,7 +636,7 @@ class PaperExecutor:
                 opportunities.append(quote)
                 continue
 
-            if peak < self.profit_target:
+            if peak < activation:
                 weakening = (
                     len(history) >= 4
                     and all(history[index] > history[index + 1] for index in range(len(history) - 1))
@@ -596,7 +655,10 @@ class PaperExecutor:
                     continue
                 self._log_hold(
                     ticker, position, quote,
-                    "net profit is below the 20-cent trailing activation threshold; "
+                    f"net profit is below adaptive trailing activation={activation:.4f}/contract "
+                    f"(base ceiling={self.profit_target:.4f}, remaining upside after fees="
+                    f"{exit_thresholds['remaining_upside_after_fees']:.4f}, "
+                    f"seconds_to_close={exit_thresholds['remaining_seconds']}); "
                     f"individual loss stop=-{loss_limit:.4f}/contract; "
                     f"weakening-profit exit requires {early_trigger:.4f} giveback and positive net",
                     peak=peak,
@@ -605,7 +667,7 @@ class PaperExecutor:
 
             decline = peak - current_profit
 
-            if decline >= float(exit_policy["giveback_net_per_contract"]):
+            if decline >= giveback_trigger:
                 quote["peak_profit_per_contract"] = peak
                 quote["trailing_decline"] = decline
                 quote["exit_learning_policy"] = exit_policy["policy"]
@@ -616,7 +678,9 @@ class PaperExecutor:
                 self._log_hold(
                     ticker, position, quote,
                     f"trailing protection active; giveback={decline:.4f} below "
-                    f"trigger={float(exit_policy['giveback_net_per_contract']):.4f}",
+                    f"adaptive trigger={giveback_trigger:.4f}; "
+                    f"recent_volatility={exit_thresholds['recent_net_volatility']:.4f}; "
+                    f"seconds_to_close={exit_thresholds['remaining_seconds']}",
                     peak=peak,
                 )
 
@@ -704,6 +768,7 @@ class PaperExecutor:
                 "WHERE ticker=? AND strategy=? ORDER BY id DESC LIMIT 1",
                 (ticker, item["strategy"]),
             ).fetchone()
+            category, _market_name = self._market_log_context(ticker)
 
             state.record_paper_fill_and_cash(
                 self.conn, ticker=ticker, strategy=strategy, side=closing_side,
@@ -717,7 +782,9 @@ class PaperExecutor:
                         "position_opened_at": self._position_opened_at(ticker, position),
                         "exit_timestamp": now_iso(),
                         "entry_price": item["entry_price"],
+                        "entry_contract_price": item["entry_price"],
                         "exit_price": exit_price,
+                        "market_category": category,
                         "predicted_yes_probability": float(signal["fair_value"]) if signal and signal["fair_value"] is not None else None,
                         "entry_market_price": float(signal["market_price"]) if signal and signal["market_price"] is not None else None,
                         "decision_reason": str(signal["reason"] or "") if signal else "unavailable: no linked signal snapshot",

@@ -232,6 +232,8 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             "market_discovery_report", "paper_daily_report_latest",
             "adaptive_market_model", "adaptive_market_model_training",
             "paper_accounting_diagnostics", "paper_position_monitor",
+            "settlement_worker_metrics", "paper_settlement_progress",
+            "settlement_step_status", "settlement_step_error",
         )
         rows = _query(db, "SELECT key,value FROM bot_status WHERE key IN (%s)" % ",".join("?" for _ in keys), keys)
         result = {}

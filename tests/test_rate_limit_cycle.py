@@ -99,8 +99,8 @@ async def test_cycle_completes_while_background_discovery_is_slow(monkeypatch, t
 
 
 @pytest.mark.asyncio
-async def test_engine_applies_settlement_credit_without_runtime_cash_recovery(monkeypatch, tmp_path):
-    """A successful settlement updates runtime cash and durable cash once."""
+async def test_independent_settlement_worker_applies_committed_cash_before_trade_cycle(monkeypatch, tmp_path):
+    """Settlement runs outside the observation cycle and releases only committed cash."""
     conn = state.connect(tmp_path / "settlement-cash-cycle.db")
 
     class Client:
@@ -108,6 +108,8 @@ async def test_engine_applies_settlement_credit_without_runtime_cash_recovery(mo
         request_stats = {"requests": 0, "rate_limited": 0, "retries": 0}
 
         async def get_market(self, ticker):
+            if hasattr(self, "engine"):
+                self.engine.request_stop()
             return {"ticker": ticker, "status": "settled", "result": "yes"}
 
     client = Client()
@@ -115,6 +117,7 @@ async def test_engine_applies_settlement_credit_without_runtime_cash_recovery(mo
     executor._fill("KX-SETTLE-CREDIT", "yes", 10, 0.50, "settle_test", taker=True)
     settings = Settings(_env_file=None, trading_mode="paper", live_trading_ack="no")
     engine = ExecutionEngine(settings, "paper", [], ["AUTO"], client, executor, conn=conn)
+    client.engine = engine
 
     async def no_source(*args):
         return {"updated": False, "sources": []}
@@ -126,6 +129,7 @@ async def test_engine_applies_settlement_credit_without_runtime_cash_recovery(mo
     monkeypatch.setattr("kalshi_bot.execution.engine.settle_simulated_combos", no_combos)
     monkeypatch.setattr(engine, "_refresh_listed_combo_markets", no_combos)
 
+    await asyncio.wait_for(engine._settlement_monitor(), timeout=2.0)
     await asyncio.wait_for(engine.cycle(), timeout=2.0)
 
     assert state.get_positions(conn, "paper") == {}

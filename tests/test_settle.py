@@ -181,6 +181,8 @@ def test_settlement_writes_are_atomic_when_learning_write_fails(tmp_path):
     assert conn.execute("SELECT COUNT(*) AS n FROM bot_settlements").fetchone()["n"] == 0
     assert conn.execute("SELECT COUNT(*) AS n FROM bot_cash_ledger WHERE kind='settlement'").fetchone()["n"] == 0
     assert conn.execute("SELECT COUNT(*) AS n FROM bot_trade_outcomes").fetchone()["n"] == 0
+    progress = json.loads(state.get_status(conn, "paper_settlement_progress", "{}"))
+    assert progress[ticker]["status"] == "retry_wait"
     conn.close()
 
 
@@ -259,4 +261,78 @@ def test_later_settlement_failure_does_not_drop_prior_cash_payouts(tmp_path):
     assert "KX-B-FAIL" in state.get_positions(conn, "paper")
     assert conn.execute("SELECT SUM(amount) AS n FROM bot_cash_ledger WHERE kind='settlement'").fetchone()["n"] == 10.0
     assert conn.execute("SELECT COUNT(*) AS n FROM bot_settlements").fetchone()["n"] == 1
+    conn.close()
+
+
+def test_expired_settlement_timeout_isolated_and_retry_progress_persists(tmp_path):
+    import time
+
+    conn = _conn(tmp_path)
+    slow, fast = "KXZECASH15M-OLD-SLOW", "KXBTC15M-OLD-FAST"
+    for ticker in (slow, fast):
+        state.apply_fill_to_position(conn, "paper", ticker, 10.0, 0.40, "test")
+        upsert_market(conn, {
+            "ticker": ticker, "status": "open", "result": "",
+            "title": ticker, "close_time": "2026-12-01T00:00:00Z",
+        }, ticker.split("-")[0])
+
+    class OneSlowMarket:
+        async def get_market(self, ticker):
+            if ticker == slow:
+                await asyncio.sleep(0.2)
+                return {"ticker": ticker, "status": "settled", "result": "yes"}
+            return {"ticker": ticker, "status": "finalized", "result": "yes"}
+
+    records = asyncio.run(settle.settle_open_positions(
+        OneSlowMarket(), conn, "paper", per_market_timeout=0.02,
+        max_concurrent=2, max_positions=5,
+    ))
+    assert [row.ticker for row in records] == [fast]
+    assert slow in state.get_positions(conn, "paper")
+    progress = json.loads(state.get_status(conn, "paper_settlement_progress", "{}"))
+    assert progress[slow]["status"] == "retry_wait"
+    assert progress[slow]["attempts"] == 1
+    metrics = json.loads(state.get_status(conn, "settlement_worker_metrics", "{}"))
+    assert metrics["timeouts"] == 1
+    assert metrics["settled"] == 1
+
+    conn.close()
+    conn = state.connect(tmp_path / "t.db")
+    # Persisted backoff prevents a tight retry loop after a process restart.
+    skipped = asyncio.run(settle.settle_open_positions(OneSlowMarket(), conn, "paper",
+                                                        per_market_timeout=0.02))
+    assert skipped == []
+    assert slow in state.get_positions(conn, "paper")
+    assert conn.execute("SELECT COUNT(*) FROM bot_settlements").fetchone()[0] == 1
+
+    progress = json.loads(state.get_status(conn, "paper_settlement_progress", "{}"))
+    progress[slow]["next_retry_at"] = time.time() - 1
+    state.set_status(conn, "paper_settlement_progress", json.dumps(progress))
+
+    class Recovered:
+        async def get_market(self, ticker):
+            return {"ticker": ticker, "status": "settled", "result": "no"}
+
+    final = asyncio.run(settle.settle_open_positions(Recovered(), conn, "paper"))
+    assert [row.ticker for row in final] == [slow]
+    assert state.get_positions(conn, "paper") == {}
+    assert conn.execute("SELECT COUNT(*) FROM bot_settlements").fetchone()[0] == 2
+    assert state.paper_accounting_diagnostics(
+        conn, state.recover_paper_cash(conn, 1000), {},
+    )["cash_flow_reconciliation"]["ok"] is True
+    conn.close()
+
+
+def test_settlement_refuses_nonterminal_or_mismatched_market_response(tmp_path):
+    conn = _conn(tmp_path)
+    ticker = "KX-UNCONFIRMED"
+    state.apply_fill_to_position(conn, "paper", ticker, 10, 0.4, "s")
+
+    class Unconfirmed:
+        async def get_market(self, requested):
+            return {"ticker": requested, "status": "active", "result": "yes"}
+
+    assert asyncio.run(settle.settle_open_positions(Unconfirmed(), conn, "paper")) == []
+    assert ticker in state.get_positions(conn, "paper")
+    assert conn.execute("SELECT COUNT(*) FROM bot_cash_ledger WHERE kind='settlement'").fetchone()[0] == 0
     conn.close()
