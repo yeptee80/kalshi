@@ -136,6 +136,8 @@ class KalshiClient:
         event_ticker: str | None = None,
         status: str | None = None,
         tickers: list[str] | None = None,
+        min_close_ts: int | None = None,
+        max_close_ts: int | None = None,
         limit: int = 100,
         cursor: str | None = None,
     ) -> dict:
@@ -148,6 +150,10 @@ class KalshiClient:
             params["status"] = status
         if tickers:
             params["tickers"] = ",".join(tickers)
+        if min_close_ts is not None:
+            params["min_close_ts"] = min_close_ts
+        if max_close_ts is not None:
+            params["max_close_ts"] = max_close_ts
         if cursor:
             params["cursor"] = cursor
         return await self._request("GET", "/markets", params=params)
@@ -271,4 +277,3 @@ class KalshiClient:
 
     async def cancel_order(self, order_id: str) -> dict:
         raise RuntimeError("REFUSED: exchange orders are disabled in this paper-only bot")
-
