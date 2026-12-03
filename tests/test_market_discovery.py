@@ -122,6 +122,31 @@ async def test_malformed_catalog_rows_are_ignored_not_raised(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_malformed_market_page_does_not_raise_attribute_error_or_stop_eth_scan(tmp_path):
+    conn = state.connect(tmp_path / "malformed-page.db")
+
+    class ShapeChangingClient:
+        def __init__(self):
+            self.calls = []
+
+        async def get_markets(self, *, series_ticker=None, status=None, limit=1000, cursor=None):
+            self.calls.append((series_ticker, status))
+            if series_ticker == "KXBTC15M":
+                return None
+            return {"markets": [], "cursor": None}
+
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    client = ShapeChangingClient()
+    discovery = IncrementalMarketDiscovery(client, conn)
+    counts = await discovery._scan_priority()
+    assert counts["request_error:TypeError"] >= 2
+    assert ("KXETH15M", "open") in client.calls
+    assert not any("AttributeError" in key for key in counts)
+    conn.close()
+
+
+@pytest.mark.asyncio
 async def test_preopen_market_is_persisted_then_prioritized_when_it_opens(tmp_path):
     class LifecycleClient:
         def __init__(self):

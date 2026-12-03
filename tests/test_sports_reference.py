@@ -109,6 +109,34 @@ async def test_sports_odds_refresh_makes_request_for_discovered_supported_league
     conn.close()
 
 
+@pytest.mark.asyncio
+async def test_successful_sportsbook_credits_persist_before_later_request_fails(tmp_path):
+    requested = []
+
+    def handler(request):
+        requested.append(request.url.path)
+        if len(requested) == 2:
+            return httpx.Response(503, json={"error": "temporary outage"})
+        return httpx.Response(200, json=[], headers={"x-requests-last": "3"})
+
+    conn = state.connect(tmp_path / "partial-odds.db")
+    markets = [
+        {"ticker": "KXNFLGAME-A", "series_ticker": "KXNFLGAME", "_paper_market_type": "moneyline"},
+        {"ticker": "KXNBAGAME-B", "series_ticker": "KXNBAGAME", "_paper_market_type": "moneyline"},
+    ]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            await update_market_references(conn, "test-only-key", markets, client=client)
+
+    used = conn.execute(
+        "SELECT credits_used FROM bot_sports_api_usage WHERE usage_day=date('now')"
+    ).fetchone()
+    assert used is not None and used["credits_used"] == 3
+    successful_sport = requested[0].split("/sports/")[1].split("/")[0]
+    assert state.get_status(conn, f"sports_odds_last_sport:{successful_sport}")
+    conn.close()
+
+
 def test_railway_odds_environment_name_maps_to_settings(monkeypatch):
     monkeypatch.setenv("ODDS_API_KEY", "test-secret-value")
     settings = Settings(_env_file=None)

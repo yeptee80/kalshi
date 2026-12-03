@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import sqlite3
 import json
+import datetime as dt
 from pathlib import Path
 
 from kalshi_bot.data.store import connect as _connect
@@ -603,6 +604,7 @@ def paper_accounting_diagnostics(
 
 def accounting_false_daily_loss_evidence(
     conn: sqlite3.Connection, halt_day: str, loss_fraction: float = 0.10,
+    trigger_at: str | None = None,
 ) -> dict:
     """Check whether a legacy daily halt was caused by a ledger-mismatch mark.
 
@@ -672,12 +674,41 @@ def accounting_false_daily_loss_evidence(
         first_reported_breach["reconstructed_daily_pnl"]
         if first_reported_breach else 0.0
     )
-    accounting_changed_trigger = bool(first_reported_breach) and (
-        abs(first_reported_breach["cash_correction"]) >= 0.005 or
-        abs(corrected_day_start_diff) >= 0.005
-    ) and abs(breach_measurement_diff) >= 0.005
+    trigger_snapshot = first_reported_breach
+    if trigger_at:
+        try:
+            trigger_dt = dt.datetime.fromisoformat(str(trigger_at).replace("Z", "+00:00"))
+            if trigger_dt.tzinfo is None:
+                trigger_dt = trigger_dt.replace(tzinfo=dt.UTC)
+            prior = []
+            for item in rebuilt:
+                ts = dt.datetime.fromisoformat(item["ts"].replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=dt.UTC)
+                if ts <= trigger_dt:
+                    prior.append((ts, item))
+            trigger_snapshot = max(prior, key=lambda pair: pair[0])[1] if prior else None
+            trigger_snapshot_age = (
+                (trigger_dt - max(prior, key=lambda pair: pair[0])[0]).total_seconds()
+                if prior else None
+            )
+            if trigger_dt.date().isoformat() != halt_day or trigger_snapshot_age is None or trigger_snapshot_age > 180:
+                trigger_snapshot = None
+        except (TypeError, ValueError, OverflowError):
+            trigger_snapshot = None
+            trigger_snapshot_age = None
+    else:
+        trigger_snapshot_age = None
+
+    accounting_changed_trigger = bool(trigger_snapshot) and (
+        abs(trigger_snapshot["cash_correction"]) >= 0.005 or
+        (not trigger_at and abs(corrected_day_start_diff) >= 0.005)
+    ) and (
+        trigger_snapshot["reported_daily_pnl"] <= trigger_snapshot["reported_daily_limit"]
+        and trigger_snapshot["reconstructed_daily_pnl"] > trigger_snapshot["reconstructed_daily_limit"]
+    )
     proven = bool(
-        first_reported_breach and not reconstructed_breaches and accounting_changed_trigger
+        trigger_snapshot and not reconstructed_breaches and accounting_changed_trigger
     )
     return {
         "proven": proven,
@@ -690,6 +721,8 @@ def accounting_false_daily_loss_evidence(
         "reported_breach_count": len(reported_breaches),
         "reconstructed_breach_count": len(reconstructed_breaches),
         "first_reported_breach": first_reported_breach,
+        "trigger_snapshot": trigger_snapshot,
+        "trigger_snapshot_age_seconds": trigger_snapshot_age,
         "first_reconstructed_breach": reconstructed_breaches[0] if reconstructed_breaches else None,
         "same_day_snapshot_count": len(rebuilt),
     }
@@ -934,10 +967,51 @@ def strategy_learning(conn: sqlite3.Connection, strategy: str, lookback: int = 1
         "shadow_market_samples": int(shadow["n"] or 0),
         "shadow_net_pnl": float(shadow["pnl"] or 0.0),
         "validation_passed": bool(validated_bad),
+        "entry_minimum_fee_multiple": 1.0 if validated_bad and validation_wr is not None and validation_wr < 0.42 else 0.0,
         "net_pnl": sum(train_values + validation_values),
         "risk_multiplier": multiplier,
         "minimum_samples": min_training + min_validation,
         "overfit_guard": "70/30 chronological holdout; minimum 20 train and 10 validation markets; shrink-only; fees included",
+    }
+
+
+def exit_policy_learning(conn: sqlite3.Connection, strategy: str, lookback: int = 100) -> dict:
+    """Select a more patient trailing exit only when shadow holdout data earns it.
+
+    The trailing activation remains 20 cents. We compare fee-aware simulated
+    trailing exits against holding to settlement on distinct markets using a
+    chronological holdout. Insufficient or ambiguous results retain the
+    existing five-cent giveback.
+    """
+    rows = conn.execute(
+        "SELECT s.* FROM bot_shadow_trades s JOIN ("
+        "SELECT ticker,MAX(id) AS latest_id FROM bot_shadow_trades "
+        "WHERE strategy=? AND status='settled' AND trailing_exit_pnl IS NOT NULL "
+        "AND hold_pnl IS NOT NULL GROUP BY ticker) latest ON latest.latest_id=s.id "
+        "ORDER BY s.id DESC LIMIT ?",
+        (strategy, int(lookback)),
+    ).fetchall()
+    ordered = list(reversed(rows))
+    split = int(len(ordered) * 0.70)
+    train, validation = ordered[:split], ordered[split:]
+    train_delta = [float(r["hold_pnl"]) - float(r["trailing_exit_pnl"]) for r in train]
+    validation_delta = [float(r["hold_pnl"]) - float(r["trailing_exit_pnl"]) for r in validation]
+    extend = (
+        len(train) >= 20 and len(validation) >= 10
+        and sum(train_delta) / len(train_delta) >= 0.02
+        and sum(validation_delta) / len(validation_delta) >= 0.02
+    )
+    return {
+        "samples": len(ordered),
+        "training_samples": len(train),
+        "validation_samples": len(validation),
+        "training_hold_minus_trailing_per_trade": sum(train_delta) / len(train_delta) if train_delta else None,
+        "validation_hold_minus_trailing_per_trade": sum(validation_delta) / len(validation_delta) if validation_delta else None,
+        "validation_passed": bool(extend),
+        "policy": "patient_trailing" if extend else "standard_trailing",
+        "activation_net_per_contract": 0.20,
+        "giveback_net_per_contract": 0.10 if extend else 0.05,
+        "overfit_guard": "distinct market; chronological 70/30 split; min 20 train and 10 validation; both periods must favor hold by 2 cents net",
     }
 
 

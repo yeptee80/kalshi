@@ -93,6 +93,70 @@ async def test_cycle_completes_while_background_discovery_is_slow(monkeypatch, t
     conn.close()
 
 
+@pytest.mark.asyncio
+async def test_cached_btc_15m_position_is_monitored_and_trails_while_discovery_waits(monkeypatch, tmp_path):
+    conn = state.connect(tmp_path / "fast-15m-exit.db")
+
+    class QuoteClient:
+        base_url = "paper"
+        request_stats = {"requests": 0, "rate_limited": 0, "retries": 0}
+        price = 0.75
+        calls = 0
+
+        async def get_orderbook(self, ticker, depth=20):
+            self.calls += 1
+            return {"orderbook_fp": {
+                "yes_dollars": [[str(self.price), "10"]],
+                "no_dollars": [[str(round(0.98 - self.price, 2)), "10"]],
+            }}
+
+    client = QuoteClient()
+    executor = PaperExecutor(client, conn, starting_cash=1000.0)
+    executor._fill("KXBTC15M-FAST", "yes", 10, 0.50, "fast_test", taker=True)
+    settings = Settings(_env_file=None, trading_mode="paper")
+    engine = ExecutionEngine(settings, "paper", [], ["AUTO"], client, executor, conn=conn)
+    engine.discovery.market_cache["KXBTC15M-FAST"] = {
+        "ticker": "KXBTC15M-FAST", "series_ticker": "KXBTC15M",
+        "status": "open", "close_time": "2099-01-01T00:15:00Z",
+        "_paper_market_type": "15_minute",
+    }
+
+    async def no_settle(*args):
+        return []
+
+    async def no_source(*args):
+        return {"updated": False, "sources": []}
+
+    async def no_combos(*args):
+        return {"resolved_legs": 0}
+
+    async def blocked_discovery(stop):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr("kalshi_bot.execution.engine.settle.settle_open_positions", no_settle)
+    monkeypatch.setattr("kalshi_bot.execution.engine.refresh_public_market_sources", no_source)
+    monkeypatch.setattr("kalshi_bot.execution.engine.settle_simulated_combos", no_combos)
+    monkeypatch.setattr(engine, "_refresh_listed_combo_markets", no_combos)
+    monkeypatch.setattr(engine.discovery, "run", blocked_discovery)
+
+    discovery_task = asyncio.create_task(engine.discovery.run(asyncio.Event()))
+    await asyncio.wait_for(engine.cycle(), timeout=2.0)
+    assert "KXBTC15M-FAST" in state.get_positions(conn, "paper")
+    # Passing 20 cents net activates the peak; it does not immediately sell.
+    assert state.load_profit_peaks(conn)["KXBTC15M-FAST"] >= 0.20
+    client.price = 0.86
+    await asyncio.wait_for(engine.cycle(), timeout=2.0)
+    assert "KXBTC15M-FAST" in state.get_positions(conn, "paper")
+    client.price = 0.78
+    await asyncio.wait_for(engine.cycle(), timeout=2.0)
+    assert state.get_positions(conn, "paper") == {}
+    assert client.calls == 3
+    discovery_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await discovery_task
+    conn.close()
+
+
 def test_discovery_prioritizes_btc_eth_then_rotates_other_markets(tmp_path):
     # In-memory DB keeps this test independent of any existing Railway state.
     from kalshi_bot.execution import state as execution_state

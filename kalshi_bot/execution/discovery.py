@@ -28,6 +28,27 @@ from kalshi_bot.execution import state
 log = logging.getLogger("kalshi_bot.discovery")
 
 
+def _market_page(response, lane: str) -> tuple[list, str | None]:
+    """Validate the public API page envelope before reading it.
+
+    Railway occasionally reports AttributeError when a transient/changed
+    response shape (including null or list payloads) reaches ``.get`` calls.
+    Convert that into a lane-specific schema error so the caller can continue
+    BTC/ETH scans and retain cached markets.
+    """
+    if not isinstance(response, dict):
+        raise TypeError(f"{lane} page must be an object, got {type(response).__name__}")
+    markets = response.get("markets")
+    if markets is None:
+        markets = []
+    if not isinstance(markets, list):
+        raise TypeError(f"{lane} markets must be a list, got {type(markets).__name__}")
+    cursor = response.get("cursor")
+    if cursor is not None and not isinstance(cursor, str):
+        raise TypeError(f"{lane} cursor must be text, got {type(cursor).__name__}")
+    return markets, cursor
+
+
 class IncrementalMarketDiscovery:
     def __init__(
         self, client, conn, *, short_batch: int = 8, sports_batch: int = 8,
@@ -186,8 +207,9 @@ class IncrementalMarketDiscovery:
             series_ticker=ticker, status=status, limit=1000,
             cursor=self._series_cursors.get(key),
         )
-        self._series_cursors[key] = response.get("cursor") or None
-        return self._ingest(response.get("markets") or [])
+        markets, cursor = _market_page(response, f"series:{ticker}:{status}")
+        self._series_cursors[key] = cursor or None
+        return self._ingest(markets)
 
     async def _scan_priority(self) -> Counter:
         counts = Counter()
@@ -233,11 +255,11 @@ class IncrementalMarketDiscovery:
                     series_ticker=ticker, status="open", limit=1000,
                     cursor=self._sports_cursors.get(ticker),
                 )
-                next_cursor = response.get("cursor")
+                markets, next_cursor = _market_page(response, f"sports:{ticker}")
                 self._sports_cursors[ticker] = next_cursor
                 if not next_cursor:
                     self._sports_cursors[ticker] = None
-                counts.update(self._ingest(response.get("markets") or []))
+                counts.update(self._ingest(markets))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -252,8 +274,8 @@ class IncrementalMarketDiscovery:
             response = await self.client.get_markets(
                 status="open", limit=1000, cursor=self._global_cursor,
             )
-            markets = response.get("markets") or []
-            self._global_cursor = response.get("cursor") or None
+            markets, cursor = _market_page(response, "global")
+            self._global_cursor = cursor or None
             state.set_status(self.conn, "market_discovery_cursor", self._global_cursor or "")
             counts.update(self._ingest(markets))
         except asyncio.CancelledError:
@@ -277,8 +299,9 @@ class IncrementalMarketDiscovery:
             response = await self.client.get_markets(
                 status="unopened", limit=1000, cursor=self._upcoming_cursor,
             )
-            counts.update(self._ingest(response.get("markets") or []))
-            self._upcoming_cursor = response.get("cursor") or None
+            markets, cursor = _market_page(response, "upcoming")
+            counts.update(self._ingest(markets))
+            self._upcoming_cursor = cursor or None
         except asyncio.CancelledError:
             raise
         except Exception as exc:

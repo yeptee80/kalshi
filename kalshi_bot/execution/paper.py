@@ -504,14 +504,18 @@ class PaperExecutor:
             if peak < self.profit_target:
                 continue
 
+            exit_policy = state.exit_policy_learning(
+                self.conn, position.get("strategy") or "unknown",
+            )
             decline = peak - current_profit
 
             if (
-                decline >= PROFIT_TRAIL
+                decline >= float(exit_policy["giveback_net_per_contract"])
                 and current_profit >= MIN_EXIT_PROFIT
             ):
                 quote["peak_profit_per_contract"] = peak
                 quote["trailing_decline"] = decline
+                quote["exit_learning_policy"] = exit_policy["policy"]
                 opportunities.append(quote)
 
         return opportunities

@@ -356,6 +356,30 @@ async def update_market_references(
         "SELECT credits_used FROM bot_sports_api_usage WHERE usage_day=?", (today,)
     ).fetchone()
     credits_used = int(row["credits_used"]) if row else 0
+    new_spend = 0
+
+    def record_credit_spend(spent: int) -> None:
+        nonlocal credits_used, new_spend
+        spent = max(0, int(spent))
+        credits_used += spent
+        new_spend += spent
+        conn.execute(
+            "INSERT INTO bot_sports_api_usage(usage_day,credits_used,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(usage_day) DO UPDATE SET credits_used=excluded.credits_used,updated_at=excluded.updated_at",
+            (today, credits_used, now.isoformat()),
+        )
+        state.set_status(conn, "sports_odds_credits_used", str(credits_used))
+        conn.commit()
+
+    def recently_requested(status_key: str, interval_seconds: int = 900) -> bool:
+        last_value = state.get_status(conn, status_key, "") or ""
+        if not last_value:
+            return False
+        try:
+            last_time = dt.datetime.fromisoformat(last_value.replace("Z", "+00:00"))
+            return (now - last_time).total_seconds() < interval_seconds
+        except (TypeError, ValueError):
+            return False
     previous = state.get_status(conn, "sports_odds_last_refresh", "") or ""
     if previous:
         try:
@@ -394,11 +418,13 @@ async def update_market_references(
     event_rows: dict[str, dict[str, Any]] = {}
     odds_rows: list[dict[str, Any]] = []
     requests_made = []
-    new_spend = 0
     try:
         for sport in sports:
+            sport_cache_key = f"sports_odds_last_sport:{sport}"
+            if recently_requested(sport_cache_key):
+                continue
             estimate = len(STANDARD_MARKETS)
-            if credits_used + new_spend + estimate > daily_credit_limit:
+            if credits_used + estimate > daily_credit_limit:
                 continue
             response = await client.get(
                 f"{ODDS_API_BASE}/sports/{sport}/odds",
@@ -411,16 +437,24 @@ async def update_market_references(
                 spent = int(response.headers.get("x-requests-last", estimate))
             except (TypeError, ValueError):
                 spent = estimate
-            new_spend += max(0, spent)
+            record_credit_spend(spent)
+            # Persist the successful fetch before JSON processing so a later
+            # malformed event or timeout cannot cause duplicate paid credits.
+            state.set_status(conn, sport_cache_key, now.isoformat())
+            conn.commit()
             events = response.json()
+            if not isinstance(events, list):
+                raise TypeError(f"sportsbook event payload for {sport} is not a list")
             for event in events:
+                if not isinstance(event, dict):
+                    continue
                 event_rows[str(event.get("id"))] = event
                 odds_rows.extend(flatten_event_odds(event))
             requests_made.append({"sport": sport, "credits": spent, "events": len(events)})
 
         # Pull alternate and player-prop lines only for exact currently-scanned
         # sports contracts. Non-featured markets cost quota per returned key.
-        remaining_alt_budget = daily_credit_limit - credits_used - new_spend
+        remaining_alt_budget = daily_credit_limit - credits_used
         extra_needed: dict[str, dict[str, Any]] = {}
         for market in markets:
             kind = market.get("_paper_market_type") or sports_market_kind(market)
@@ -446,6 +480,9 @@ async def update_market_references(
             sport, extra_keys = item["sport"], sorted(item["markets"])
             if len(extra_keys) > remaining_alt_budget:
                 continue
+            event_cache_key = f"sports_odds_last_event:{sport}:{event_id}:{','.join(extra_keys)}"
+            if recently_requested(event_cache_key):
+                continue
             response = await client.get(
                 f"{ODDS_API_BASE}/sports/{sport}/events/{event_id}/odds",
                 params={"apiKey": api_key, "regions": "us",
@@ -457,9 +494,13 @@ async def update_market_references(
                 spent = int(response.headers.get("x-requests-last", len(ALTERNATE_MARKETS)))
             except (TypeError, ValueError):
                 spent = len(extra_keys)
-            new_spend += max(0, spent)
-            remaining_alt_budget -= max(0, spent)
+            record_credit_spend(spent)
+            remaining_alt_budget = daily_credit_limit - credits_used
+            state.set_status(conn, event_cache_key, now.isoformat())
+            conn.commit()
             event = response.json()
+            if not isinstance(event, dict):
+                raise TypeError(f"sportsbook event payload for {event_id} is not an object")
             event_rows[event_id] = event
             odds_rows.extend(flatten_event_odds(event))
             requests_made.append({"sport": sport, "event_id": event_id,
@@ -499,12 +540,6 @@ async def update_market_references(
                  None, ref["bookmaker_count"], json.dumps(ref["bookmakers"]),
                  "The Odds API", json.dumps(ref, separators=(",", ":"))),
             )
-        credits_used += new_spend
-        conn.execute(
-            "INSERT INTO bot_sports_api_usage(usage_day,credits_used,updated_at) VALUES(?,?,?) "
-            "ON CONFLICT(usage_day) DO UPDATE SET credits_used=excluded.credits_used,updated_at=excluded.updated_at",
-            (today, credits_used, observed_at),
-        )
         state.set_status(conn, "sports_odds_last_refresh", observed_at)
         state.set_status(conn, "sports_odds_credits_used", str(credits_used))
         state.set_status(conn, "sports_odds_matches", str(len(references)))

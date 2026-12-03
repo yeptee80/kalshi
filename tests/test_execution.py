@@ -244,7 +244,7 @@ def test_daily_loss_halt_resets_only_after_its_utc_day(conn):
     assert state.get_status(conn, "halt_reason") == ""
 
 
-def test_legacy_false_daily_halt_clears_only_after_ledger_proves_error(conn):
+def test_attributed_daily_halt_with_114_error_clears_only_after_trigger_snapshot_proves_false(conn):
     from kalshi_bot.execution.util import today_utc
 
     day = today_utc()
@@ -253,32 +253,53 @@ def test_legacy_false_daily_halt_clears_only_after_ledger_proves_error(conn):
         "INSERT INTO bot_equity(ts,mode,cash,exposure,equity) VALUES(?,?,?,?,?)",
         [
             (f"{day}T00:00:00+00:00", "paper", 1000.0, 0.0, 1000.0),
-            # Legacy runtime recorded an unexplained $111 cash dip. The
-            # same-time cash ledger still reconstructs $1,000.
-            (f"{day}T00:01:00+00:00", "paper", 889.0, 0.0, 889.0),
+            # The runtime snapshot is $114 too low. Verified fill/settlement
+            # history shows the actual day loss was only $5.94.
+            (f"{day}T03:47:30+00:00", "paper", 880.06, 0.0, 880.06),
+            (f"{day}T04:00:00+00:00", "paper", 994.06, 0.0, 994.06),
         ],
     )
     conn.execute(
-        "INSERT INTO bot_cash_ledger(ts,mode,ticker,kind,amount) VALUES(?,?,?,?,?)",
-        (f"{day}T00:02:00+00:00", "paper", "KX-LOSS", "paper_fill", -14.84),
+        "INSERT INTO bot_fills(ts,mode,strategy,ticker,side,contracts,price,fee,order_id) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (f"{day}T03:40:00+00:00", "paper", "verified", "KX-LOSS", "yes", 10, 0.594, 0.0, "loss-fill"),
     )
     conn.execute(
-        "INSERT INTO bot_equity(ts,mode,cash,exposure,equity) VALUES(?,?,?,?,?)",
-        (f"{day}T00:03:00+00:00", "paper", 985.16, 0.0, 985.16),
+        "INSERT INTO bot_cash_ledger(ts,mode,ticker,kind,amount) VALUES(?,?,?,?,?)",
+        (f"{day}T03:40:00+00:00", "paper", "KX-LOSS", "paper_fill", -5.94),
+    )
+    conn.execute(
+        "INSERT INTO bot_settlements(ts,mode,strategy,ticker,contracts,result,payout,cost_basis,realized_pnl) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (f"{day}T03:45:00+00:00", "paper", "verified", "KX-LOSS", 10, "no", 0.0, 5.94, -5.94),
+    )
+    conn.execute(
+        "INSERT INTO bot_trade_outcomes(ts,mode,strategy,ticker,outcome,realized_pnl,fees) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (f"{day}T03:45:00+00:00", "paper", "verified", "KX-LOSS", "no", -5.94, 0.0),
     )
     conn.commit()
     state.set_status(conn, "kill_switch", "on")
     state.set_status(conn, "halt_reason", "daily loss limit breached")
     state.set_status(conn, "daily_loss_halt_day", day)
+    state.set_status(conn, "kill_switch_triggered_at", f"{day}T03:47:44+00:00")
+    state.set_status(conn, "kill_switch_trigger_type", "daily_loss")
+    state.set_status(conn, "kill_switch_trigger_equity", "880.06")
+    state.set_status(conn, "kill_switch_trigger_daily_pnl", "-119.94")
+    state.set_status(conn, "kill_switch_trigger_threshold", "-88.006")
     rm = RiskManager(make_settings(), conn, "paper", bankroll=1000.0)
-    accounting = state.paper_accounting_diagnostics(conn, 985.16, {})
+    accounting = state.paper_accounting_diagnostics(conn, 994.06, {})
 
-    assert rm.clear_proven_stale_accounting_halt(985.16, -14.84, accounting)
+    assert accounting["cash_flow_reconciliation"]["ok"] is True
+    assert rm.clear_proven_stale_accounting_halt(994.06, -5.94, accounting)
     assert state.get_status(conn, "kill_switch") == "off"
     assert state.get_status(conn, "halt_reason") == ""
     assert state.get_status(conn, "kill_switch_original_halt_reason") == "daily loss limit breached"
     assert '"proven": true' in state.get_status(conn, "kill_switch_recovery_check")
-    state.set_status(conn, "daily_pnl", "-14.84")
+    evidence = __import__("json").loads(state.get_status(conn, "kill_switch_recovery_check"))
+    assert evidence["trigger_snapshot"]["cash_correction"] == pytest.approx(114.0)
+    assert evidence["trigger_snapshot_age_seconds"] == 14.0
+    state.set_status(conn, "daily_pnl", "-5.94")
     assert rm.check(sig_yes(), price=0.94).allowed
     state.set_status(conn, "daily_pnl", "-100.00")
     assert not rm.check(sig_yes(), price=0.94).allowed
@@ -304,6 +325,16 @@ def test_genuine_historical_daily_breach_stays_latched_after_recovery(conn):
             (f"{day}T00:01:00+00:00", "paper", "KX-LOSS", "paper_fill", -110.0),
             (f"{day}T00:02:00+00:00", "paper", "KX-RECOVERY", "settlement", 110.0),
         ],
+    )
+    conn.execute(
+        "INSERT INTO bot_fills(ts,mode,strategy,ticker,side,contracts,price,fee,order_id) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (f"{day}T00:01:00+00:00", "paper", "verified", "KX-LOSS", "yes", 200, 0.55, 0.0, "genuine-fill"),
+    )
+    conn.execute(
+        "INSERT INTO bot_settlements(ts,mode,strategy,ticker,contracts,result,payout,cost_basis,realized_pnl) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (f"{day}T00:02:00+00:00", "paper", "verified", "KX-LOSS", 200, "yes", 110.0, 110.0, 0.0),
     )
     conn.execute(
         "INSERT INTO bot_equity(ts,mode,cash,exposure,equity) VALUES(?,?,?,?,?)",
@@ -395,6 +426,53 @@ def test_resting_fill_and_remaining_quantity_commit_together(conn):
     assert executor.cash == cash_after_fill
     assert conn.execute("SELECT COUNT(*) FROM bot_fills WHERE order_id=?", (order_id,)).fetchone()[0] == 1
     assert conn.execute("SELECT COUNT(*) FROM bot_cash_ledger WHERE ticker='MKT-REST'").fetchone()[0] == 1
+
+
+def test_adaptive_validation_changes_entry_acceptance_not_only_size(conn):
+    risk = RiskManager(make_settings(), conn, "paper", bankroll=1000.0)
+    signal = sig_yes("LEARNED-ENTRY", contracts=20, fair=0.53)
+    normal = risk.check(signal, price=0.50)
+    assert normal.allowed  # positive but small EV after the taker fee
+    for i in range(34):
+        state.record_trade_outcome(conn, "test", f"ENTRY-LOSS-{i}", "no", -1.0)
+    learned = state.strategy_learning(conn, "test")
+    assert learned["risk_multiplier"] < 1.0
+    assert learned["entry_minimum_fee_multiple"] == 1.0
+    filtered = risk.check(signal, price=0.50)
+    assert not filtered.allowed
+    assert "adaptive entry filter" in filtered.reason
+
+
+def test_twenty_cent_profit_activates_trailing_without_immediate_sale(conn):
+    executor = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
+    executor._fill("MKT-TRAIL", "yes", 10, 0.50, "patient", taker=True)
+    quotes = {"MKT-TRAIL": Book(bids=[(0.75, 10)], asks=[(0.77, 10)])}
+
+    assert executor.take_quick_profits(quotes) == []
+    assert "MKT-TRAIL" in state.get_positions(conn, "paper")
+    assert state.load_profit_peaks(conn)["MKT-TRAIL"] >= 0.20
+
+    # Keep holding at a new high and through a 8-cent pullback under a
+    # validated patient-trailing policy; close only after a larger giveback.
+    for i in range(34):
+        conn.execute(
+            "INSERT INTO bot_shadow_trades(strategy,ticker,side,fair_value,entry_price,entry_fee,"
+            "signal_bucket,created_at,acted,skip_reason,quick_exit_pnl,trailing_exit_pnl,hold_pnl,status,settled_at) "
+            "VALUES('patient',?, 'yes',0.8,0.5,0,?, '2026-12-01T00:00:00Z',0,'shadow',0.05,0.10,0.20,'settled','2026-12-02T00:00:00Z')",
+            (f"PATIENT-{i}", i),
+        )
+    conn.commit()
+    assert state.exit_policy_learning(conn, "patient")["policy"] == "patient_trailing"
+    quotes["MKT-TRAIL"] = Book(bids=[(0.86, 10)], asks=[(0.88, 10)])
+    assert executor.take_quick_profits(quotes) == []
+    quotes["MKT-TRAIL"] = Book(bids=[(0.78, 10)], asks=[(0.80, 10)])
+    assert executor.take_quick_profits(quotes) == []
+    assert "MKT-TRAIL" in state.get_positions(conn, "paper")
+    quotes["MKT-TRAIL"] = Book(bids=[(0.72, 10)], asks=[(0.74, 10)])
+    closed = executor.take_quick_profits(quotes)
+    assert len(closed) == 1
+    assert closed[0]["exit_learning_policy"] == "patient_trailing"
+    assert state.get_positions(conn, "paper") == {}
 
 
 async def test_resting_orders_and_reserved_exposure_recover(conn):

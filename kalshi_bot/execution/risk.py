@@ -8,6 +8,7 @@ import json
 import sqlite3
 from dataclasses import dataclass
 
+from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.config import Settings
 from kalshi_bot.execution import state
 from kalshi_bot.execution.util import today_utc
@@ -67,6 +68,20 @@ class RiskManager:
                              "invalid" if daily_pnl is None else f"{daily_pnl:.8f}")
             state.set_status(self.conn, "kill_switch_trigger_threshold",
                              f"{-equity * DAILY_LOSS_FRACTION:.8f}")
+            # Freeze the accounting evidence at the moment of the trigger so
+            # later repairs can prove or disprove whether it was a false halt.
+            raw_audit = state.get_status(self.conn, "paper_accounting_diagnostics", "{}") or "{}"
+            try:
+                audit = json.loads(raw_audit)
+            except (TypeError, ValueError):
+                audit = {}
+            state.set_status(self.conn, "kill_switch_trigger_accounting_snapshot",
+                             json.dumps({
+                                 "cash_reconciliation_difference": audit.get("cash_reconciliation_difference"),
+                                 "cash_flow_reconciliation": audit.get("cash_flow_reconciliation"),
+                                 "settlement_cash_reconciliation_by_ticker": audit.get("settlement_cash_reconciliation_by_ticker"),
+                                 "captured_at": state.now_iso(),
+                             }, sort_keys=True))
 
     def _reset_expired_daily_halt(self) -> None:
         if not self.kill_switch_on():
@@ -84,27 +99,37 @@ class RiskManager:
     def clear_proven_stale_accounting_halt(
         self, equity: float, daily_pnl: float, accounting: dict,
     ) -> bool:
-        """Clear only a legacy daily halt proven false by same-day ledger data.
+        """Clear a daily-loss halt only when its trigger snapshot is proven false.
 
-        Manual halts, newer halts with attribution metadata, unbalanced ledgers,
-        open positions, current breaches, or insufficient history all remain
-        latched. The original halt text and clear evidence are retained.
+        Manual halts, unbalanced cash/fill/settlement records, open positions,
+        current breaches, unrelated trigger dates, and insufficient history
+        remain latched. The trigger metadata and evidence are retained.
         """
         if not self.kill_switch_on():
             return False
         reason = state.get_status(self.conn, "halt_reason", "") or ""
         if not reason.lower().startswith("daily loss"):
             return False
-        # Legacy records lack trigger attribution. New daily halts always have
-        # a timestamp and must follow the normal daily reset/manual procedure.
         trigger_at = state.get_status(self.conn, "kill_switch_triggered_at", "") or ""
         trigger_type = state.get_status(self.conn, "kill_switch_trigger_type", "") or ""
-        if trigger_at or trigger_type not in ("", "unknown"):
+        if trigger_type not in ("", "unknown", "daily_loss"):
             return False
         halt_day = state.get_status(self.conn, "daily_loss_halt_day", "") or ""
         if not halt_day or halt_day != today_utc():
             return False
+        if trigger_at:
+            try:
+                trigger_day = trigger_at[:10]
+            except (TypeError, ValueError):
+                return False
+            if trigger_day != halt_day:
+                return False
         if abs(float(accounting.get("cash_reconciliation_difference", float("inf")))) > 0.005:
+            return False
+        flow_audit = accounting.get("cash_flow_reconciliation") or {}
+        if not flow_audit.get("ok", False):
+            return False
+        if any(abs(float(row.get("difference", 0.0))) > 0.005 for row in accounting.get("settlement_cash_reconciliation_by_ticker", [])):
             return False
         if int(accounting.get("open_position_count", -1)) != 0:
             return False
@@ -112,7 +137,7 @@ class RiskManager:
             return False
 
         evidence = state.accounting_false_daily_loss_evidence(
-            self.conn, halt_day, DAILY_LOSS_FRACTION,
+            self.conn, halt_day, DAILY_LOSS_FRACTION, trigger_at or None,
         )
         if not evidence.get("proven"):
             state.set_status(
@@ -120,6 +145,27 @@ class RiskManager:
                 json.dumps({"cleared": False, **evidence}, sort_keys=True),
             )
             return False
+        if trigger_at:
+            trigger_snapshot = evidence.get("trigger_snapshot") or {}
+            try:
+                reported_equity = float(state.get_status(self.conn, "kill_switch_trigger_equity", "nan"))
+                reported_pnl = float(state.get_status(self.conn, "kill_switch_trigger_daily_pnl", "nan"))
+                reported_limit = float(state.get_status(self.conn, "kill_switch_trigger_threshold", "nan"))
+                metadata_matches = (
+                    abs(reported_equity - float(trigger_snapshot.get("reported_equity", float("inf")))) < 0.02
+                    and abs(reported_pnl - float(trigger_snapshot.get("reported_daily_pnl", float("inf")))) < 0.02
+                    and abs(reported_limit - float(trigger_snapshot.get("reported_daily_limit", float("inf")))) < 0.02
+                )
+            except (TypeError, ValueError):
+                metadata_matches = False
+            if not metadata_matches:
+                state.set_status(
+                    self.conn, "kill_switch_recovery_check",
+                    json.dumps({"cleared": False, "proven": False,
+                                "reason": "trigger metadata does not match the reconstructed trigger snapshot",
+                                **evidence}, sort_keys=True),
+                )
+                return False
 
         state.set_status(self.conn, "kill_switch_original_halt_reason", reason)
         state.set_status(self.conn, "kill_switch_cleared_at", state.now_iso())
@@ -261,6 +307,16 @@ class RiskManager:
             return RiskDecision(
                 False, 0.0, f"bad price {price}"
             )
+
+        probability = sig.fair_value if sig.side == "yes" else 1.0 - sig.fair_value
+        one_contract_fee = taker_fee(unit_cost, 1.0)
+        net_edge_after_fee = float(probability) - unit_cost - one_contract_fee
+        learning = state.strategy_learning(self.conn, sig.strategy)
+        learned_floor = one_contract_fee * float(learning.get("entry_minimum_fee_multiple", 0.0))
+        if net_edge_after_fee <= 0:
+            return RiskDecision(False, 0.0, "non-positive expected value after taker fee")
+        if net_edge_after_fee < learned_floor:
+            return RiskDecision(False, 0.0, "adaptive entry filter: validation losses require a stronger fee-adjusted edge")
 
         contracts = self.size(sig, price)
         if contracts < 1:

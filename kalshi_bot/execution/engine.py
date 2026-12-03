@@ -708,6 +708,10 @@ class ExecutionEngine:
                 strategy.name: state.strategy_learning(self.conn, strategy.name)
                 for strategy in self.strategies + self.shadow_strategies
             },
+            "exit_learning": {
+                strategy.name: state.exit_policy_learning(self.conn, strategy.name)
+                for strategy in self.strategies + self.shadow_strategies
+            },
             "api_request_stats": dict(getattr(self.client, "request_stats", {})),
             "risk_limits": {
                 "protected_reserve_rate": 0.20,
