@@ -135,8 +135,18 @@ async def settle_open_positions(
             log.info("settle: %s not decisive (status=%s result=%r); skip",
                      ticker, market.get("status"), result)
             continue
-        settled_shadow = settle_shadow_trades(conn, ticker, result)
-        validations = validate_resolved_market(conn, market, result)
+        # Observation/learning sidecars must never prevent a real paper
+        # position from being settled if their own persistence has a problem.
+        try:
+            settled_shadow = settle_shadow_trades(conn, ticker, result)
+        except Exception:
+            settled_shadow = 0
+            log.exception("settle: shadow observation update failed for %s", ticker)
+        try:
+            validations = validate_resolved_market(conn, market, result)
+        except Exception:
+            validations = 0
+            log.exception("settle: external signal validation failed for %s", ticker)
         if settled_shadow or validations:
             log.info("paper observation resolution: %s shadow=%d external_validations=%d",
                      ticker, settled_shadow, validations)

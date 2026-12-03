@@ -182,3 +182,26 @@ def test_settlement_writes_are_atomic_when_learning_write_fails(tmp_path):
     assert conn.execute("SELECT COUNT(*) AS n FROM bot_cash_ledger WHERE kind='settlement'").fetchone()["n"] == 0
     assert conn.execute("SELECT COUNT(*) AS n FROM bot_trade_outcomes").fetchone()["n"] == 0
     conn.close()
+
+
+def test_observation_sidecar_errors_do_not_block_position_settlement(tmp_path, monkeypatch):
+    conn = _conn(tmp_path)
+    ticker = "KXFOO-SIDECAR"
+    state.apply_fill_to_position(conn, "paper", ticker, 10.0, 0.4, "s")
+    monkeypatch.setattr(
+        settle, "settle_shadow_trades",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("shadow storage unavailable")),
+    )
+    monkeypatch.setattr(
+        settle, "validate_resolved_market",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("validation unavailable")),
+    )
+
+    records = asyncio.run(settle.settle_open_positions(
+        FakeClient({ticker: {"status": "settled", "result": "yes"}}), conn, "paper",
+    ))
+
+    assert len(records) == 1
+    assert ticker not in state.get_positions(conn, "paper")
+    assert conn.execute("SELECT COUNT(*) AS n FROM bot_cash_ledger WHERE kind='settlement'").fetchone()["n"] == 1
+    conn.close()
