@@ -360,7 +360,14 @@ class ExecutionEngine:
 
             books[ticker] = book
 
-            if book.best_bid is not None:
+            position = positions.get(ticker)
+            if position:
+                # A long YES is liquidated at the YES bid; a long NO is
+                # liquidated at the NO bid, represented by 1 - YES ask.
+                liquidation_mark = book.best_bid if position["contracts"] > 0 else book.best_ask
+                if liquidation_mark is not None:
+                    marks[ticker] = liquidation_mark
+            elif book.best_bid is not None:
                 marks[ticker] = book.best_bid
 
             if market.get("_paper_position_only"):
@@ -426,6 +433,28 @@ class ExecutionEngine:
 
         # Update equity and daily P/L.
         equity = self.executor.snapshot_equity(marks)
+        accounting_raw = state.get_status(self.conn, "paper_accounting_diagnostics", "{}") or "{}"
+        try:
+            accounting = json.loads(accounting_raw)
+            log.info(
+                "paper accounting audit: equity=%.2f cycle_delta=%+.2f cash=%.2f cash_delta=%+.2f "
+                "open_mark_delta=%+.2f open_positions=%d basis=%.2f marked=%.2f "
+                "unrealized_gross=%+.2f realized_net=%+.2f fees=%.2f shadow_hold_pnl=%+.2f "
+                "cash_reconciliation=%+.4f",
+                accounting.get("equity", equity),
+                accounting.get("equity_change_since_previous_snapshot") or 0.0,
+                accounting.get("cash", 0.0),
+                accounting.get("cash_change_since_previous_snapshot") or 0.0,
+                accounting.get("open_mark_change_since_previous_snapshot") or 0.0,
+                accounting.get("open_position_count", 0),
+                accounting.get("open_cost_basis", 0.0), accounting.get("open_marked_value", 0.0),
+                accounting.get("unrealized_gross_pnl", 0.0), accounting.get("realized_trade_net_pnl", 0.0),
+                accounting.get("fees_recorded_in_fills", 0.0),
+                accounting.get("shadow", {}).get("hold_pnl", 0.0),
+                accounting.get("cash_reconciliation_difference", 0.0),
+            )
+        except (TypeError, ValueError):
+            log.warning("paper accounting diagnostic unavailable; status row was malformed")
 
         day_start = state.equity_at_day_start(
             self.conn,

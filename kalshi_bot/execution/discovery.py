@@ -41,6 +41,7 @@ class IncrementalMarketDiscovery:
         self._seen_at: dict[str, float] = {}
         self._series: dict[str, dict] = {}
         self._series_cursors: dict[tuple[str, str], str | None] = {}
+        self._sports_cursors: dict[str, str | None] = {}
         self._additional_series = {str(ticker).upper() for ticker in (additional_series or []) if ticker and ticker != "AUTO"}
         self._short_series: list[str] = sorted(REQUIRED_FIFTEEN_MINUTE_SERIES)
         self._sports_series: list[str] = []
@@ -89,11 +90,20 @@ class IncrementalMarketDiscovery:
         return [dict(market) for market in self.market_cache.values()]
 
     async def _refresh_series_catalog(self, force: bool = False) -> None:
-        if not force and time.monotonic() - self._last_catalog_refresh < 6 * 60 * 60:
+        if (
+            not force and self._last_catalog_refresh > 0
+            and time.monotonic() - self._last_catalog_refresh < 6 * 60 * 60
+        ):
             return
         await self._wait_for_execution_window()
         series = await self.client.get_series_list()
-        self._series = {str(row.get("ticker")): row for row in series if row.get("ticker")}
+        if not isinstance(series, list):
+            raise TypeError("series catalog response must be a list")
+        malformed = sum(not isinstance(row, dict) for row in series)
+        self._series = {
+            str(row.get("ticker")): row for row in series
+            if isinstance(row, dict) and row.get("ticker")
+        }
         short = set(REQUIRED_FIFTEEN_MINUTE_SERIES)
         sports = set()
         for ticker, row in self._series.items():
@@ -108,6 +118,8 @@ class IncrementalMarketDiscovery:
         self._last_catalog_refresh = time.monotonic()
         self.report["short_series"] = len(self._short_series)
         self.report["sports_series"] = len(self._sports_series)
+        self.report["malformed_series_rows"] = malformed
+        self.report.pop("catalog_error", None)
 
     def _prepare_market(self, market: dict) -> tuple[dict | None, str]:
         ticker = str(market.get("ticker") or "")
@@ -150,6 +162,9 @@ class IncrementalMarketDiscovery:
     def _ingest(self, markets: list[dict]) -> Counter:
         counts = Counter()
         for raw in markets:
+            if not isinstance(raw, dict):
+                counts["malformed_market_row"] += 1
+                continue
             market, reason = self._prepare_market(dict(raw))
             counts[reason] += 1
             ticker = str(raw.get("ticker") or "")
@@ -284,33 +299,42 @@ class IncrementalMarketDiscovery:
     async def run(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             started = time.monotonic()
+            counts = Counter()
             try:
-                await self._refresh_series_catalog()
-                counts = await self._scan_priority()
+                try:
+                    await self._refresh_series_catalog()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # A bad/inaccessible broad series catalog must not disable
+                    # the hard-coded BTC/ETH priority lane or cached markets.
+                    self.report["catalog_error"] = type(exc).__name__
+                    log.exception("market series catalog refresh failed; continuing priority scans")
+                counts.update(await self._scan_priority())
                 counts.update(await self._scan_sports_rotation())
                 counts.update(await self._scan_global_page())
                 counts.update(await self._scan_global_upcoming())
-                self._prune()
-                self._iteration += 1
-                self.report.update({
-                    "iteration": self._iteration,
-                    "cache_markets": len(self.market_cache),
-                    "short_series": len(self._short_series),
-                    "sports_series": len(self._sports_series),
-                    "priority_offset": self._short_offset,
-                    "sports_offset": self._sports_offset,
-                    "last_scan_counts": dict(counts),
-                    "last_scan_seconds": round(time.monotonic() - started, 3),
-                    "last_scan_at": dt.datetime.now(dt.UTC).isoformat(),
-                    "api_requests": dict(getattr(self.client, "request_stats", {})),
-                })
-                state.set_status(self.conn, "incremental_market_discovery", json.dumps(self.report, sort_keys=True))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 log.exception("incremental market discovery iteration failed")
                 self.report["last_error"] = type(exc).__name__
-                state.set_status(self.conn, "incremental_market_discovery", json.dumps(self.report, sort_keys=True))
+                counts[f"iteration_error:{type(exc).__name__}"] += 1
+            self._prune()
+            self._iteration += 1
+            self.report.update({
+                "iteration": self._iteration,
+                "cache_markets": len(self.market_cache),
+                "short_series": len(self._short_series),
+                "sports_series": len(self._sports_series),
+                "priority_offset": self._short_offset,
+                "sports_offset": self._sports_offset,
+                "last_scan_counts": dict(counts),
+                "last_scan_seconds": round(time.monotonic() - started, 3),
+                "last_scan_at": dt.datetime.now(dt.UTC).isoformat(),
+                "api_requests": dict(getattr(self.client, "request_stats", {})),
+            })
+            state.set_status(self.conn, "incremental_market_discovery", json.dumps(self.report, sort_keys=True))
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=5.0)
             except asyncio.TimeoutError:
@@ -359,8 +383,3 @@ class IncrementalMarketDiscovery:
         setattr(self, cursor_name, (offset + n) % len(rows))
         return out
 
-    @property
-    def _sports_cursors(self) -> dict[str, str | None]:
-        if not hasattr(self, "sports_cursors"):
-            self.sports_cursors = {}
-        return self.sports_cursors

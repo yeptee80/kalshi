@@ -1,5 +1,9 @@
 import asyncio
+import json
 
+import pytest
+
+from kalshi_bot.data.collector import upsert_market
 from kalshi_bot.execution import settle, state
 
 
@@ -109,3 +113,52 @@ def test_apply_to_equity_reconciles_cash(tmp_path):
     assert round(equity, 4) == round(925.0 + 9.5, 4)
     last = state.latest_equity(conn, "paper")
     assert round(last["cash"], 4) == 925.0
+
+
+def test_cached_decisive_result_settles_without_live_lookup(tmp_path):
+    conn = _conn(tmp_path)
+    ticker = "KXFOO-CACHED"
+    state.apply_fill_to_position(conn, "paper", ticker, -10.0, 0.2, "s")
+    upsert_market(conn, {
+        "ticker": ticker, "status": "settled", "result": "no",
+        "title": "Cached result", "close_time": "2026-12-01T00:00:00Z",
+    }, "KXFOO")
+
+    class UnavailableClient:
+        async def get_market(self, _ticker):
+            raise AssertionError("persisted decisive result should be used")
+
+    records = asyncio.run(settle.settle_open_positions(UnavailableClient(), conn, "paper"))
+    assert len(records) == 1
+    assert records[0].result == "no"
+    assert records[0].payout == 10.0
+    assert state.get_positions(conn, "paper") == {}
+    assert conn.execute("SELECT COUNT(*) AS n FROM bot_settlements").fetchone()["n"] == 1
+
+
+def test_lookup_exception_preserves_open_position_for_retry(tmp_path):
+    conn = _conn(tmp_path)
+    ticker = "KXFOO-RETRY"
+    state.apply_fill_to_position(conn, "paper", ticker, 10.0, 0.4, "s")
+
+    class MissingGetter:
+        pass
+
+    records = asyncio.run(settle.settle_open_positions(MissingGetter(), conn, "paper"))
+    assert records == []
+    assert ticker in state.get_positions(conn, "paper")
+    assert conn.execute("SELECT COUNT(*) AS n FROM bot_settlements").fetchone()["n"] == 0
+
+
+def test_malformed_settlement_response_does_not_delete_position(tmp_path):
+    conn = _conn(tmp_path)
+    ticker = "KXFOO-MALFORMED"
+    state.apply_fill_to_position(conn, "paper", ticker, 10.0, 0.4, "s")
+
+    class MalformedClient:
+        async def get_market(self, _ticker):
+            return ["not", "a", "market"]
+
+    records = asyncio.run(settle.settle_open_positions(MalformedClient(), conn, "paper"))
+    assert records == []
+    assert ticker in state.get_positions(conn, "paper")

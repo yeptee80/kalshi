@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from collections import Counter
 
 import pytest
 
@@ -66,6 +67,58 @@ def test_series_detection_uses_original_series_ticker_and_frequency_metadata():
     assert is_fifteen_minute_series({"ticker": "KXBTC15M"})
     assert is_fifteen_minute_series({"ticker": "KXTEST", "frequency": "Every 15 minutes"})
     assert not is_fifteen_minute_series({"ticker": "KXTEST", "frequency": "Daily"})
+
+
+@pytest.mark.asyncio
+async def test_catalog_attribute_error_does_not_block_btc_eth_priority_scans(tmp_path):
+    conn = state.connect(tmp_path / "catalog-error.db")
+
+    class BrokenCatalogClient:
+        def __init__(self):
+            self.market_requests = []
+
+        async def get_series_list(self):
+            raise AttributeError("catalog shape changed")
+
+        async def get_markets(self, *, series_ticker=None, status=None, limit=1000, cursor=None):
+            self.market_requests.append((series_ticker, status))
+            return {"markets": [], "cursor": None}
+
+    client = BrokenCatalogClient()
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    discovery = IncrementalMarketDiscovery(client, conn)
+    assert discovery._sports_cursors == {}
+    stop = __import__("asyncio").Event()
+
+    async def stop_after_one_iteration():
+        stop.set()
+        return Counter()
+
+    discovery._scan_global_upcoming = stop_after_one_iteration
+    await discovery.run(stop)
+
+    assert ("KXBTC15M", "open") in client.market_requests
+    assert ("KXETH15M", "open") in client.market_requests
+    assert discovery.report["catalog_error"] == "AttributeError"
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_malformed_catalog_rows_are_ignored_not_raised(tmp_path):
+    conn = state.connect(tmp_path / "malformed-catalog.db")
+
+    class MalformedCatalogClient:
+        async def get_series_list(self):
+            return [None, "not-a-series", {"ticker": "KXBTC15M", "category": "Crypto"}]
+
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    discovery = IncrementalMarketDiscovery(MalformedCatalogClient(), conn)
+    await discovery._refresh_series_catalog()
+    assert discovery.report["malformed_series_rows"] == 2
+    assert "KXBTC15M" in discovery._short_series
+    conn.close()
 
 
 @pytest.mark.asyncio

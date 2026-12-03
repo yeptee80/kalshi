@@ -14,6 +14,7 @@ No real orders are submitted.
 from __future__ import annotations
 
 import itertools
+import json
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -610,34 +611,22 @@ class PaperExecutor:
         self,
         marks: dict[str, float],
     ) -> float:
-        """Record simulated cash plus open positions."""
-
-        value = 0.0
-
-        for ticker, position in state.get_positions(
-            self.conn, MODE
-        ).items():
-            qty = float(position["contracts"])
-            avg = float(position["avg_price"])
-            mark = marks.get(ticker, avg)
-
-            if qty >= 0:
-                value += qty * mark
-            else:
-                value += -qty * (1.0 - mark)
-
+        """Record cash plus correctly sided open-position marks and audit data."""
+        diagnostics = state.paper_accounting_diagnostics(self.conn, self.cash, marks)
         exposure = state.total_exposure(
             self.conn, MODE
         )
-
-        equity = self.cash + value
-
+        equity = float(diagnostics["equity"])
         state.record_equity(
             self.conn,
             MODE,
             self.cash,
             exposure,
             equity,
+        )
+        state.set_status(
+            self.conn, "paper_accounting_diagnostics",
+            json.dumps(diagnostics, sort_keys=True),
         )
 
         return equity

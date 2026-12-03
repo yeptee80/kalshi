@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import sqlite3
 from dataclasses import dataclass
@@ -38,6 +39,26 @@ from kalshi_bot.execution.shadow import pending_shadow_tickers, settle_shadow_tr
 log = logging.getLogger("kalshi_bot.settle")
 
 DECISIVE = {"yes", "no", "void"}
+
+
+def _cached_decisive_market(conn: sqlite3.Connection, ticker: str) -> dict | None:
+    """Use a settlement already persisted by a previous public market scan."""
+    row = conn.execute(
+        "SELECT status,result,raw FROM markets WHERE ticker=?", (ticker,),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        market = json.loads(row["raw"] or "{}")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        market = {}
+    if not isinstance(market, dict):
+        market = {}
+    result = str(row["result"] or market.get("result") or "").lower()
+    if result not in DECISIVE:
+        return None
+    market.update({"ticker": ticker, "status": row["status"], "result": result})
+    return market
 
 
 @dataclass
@@ -80,12 +101,36 @@ async def settle_open_positions(
     tickers = sorted(set(positions) | shadow_tickers)
     for ticker in tickers:
         pos = positions.get(ticker)
-        try:
-            market = await client.get_market(ticker)
-        except Exception:
-            log.warning("settle: get_market failed for %s; leaving open", ticker)
+        market = _cached_decisive_market(conn, ticker)
+        if market is None:
+            get_market = getattr(client, "get_market", None)
+            if not callable(get_market):
+                log.error(
+                    "settle: public get_market unavailable for %s (client_type=%s); position remains open",
+                    ticker, type(client).__name__,
+                )
+                continue
+            try:
+                market = await get_market(ticker)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # A resolved/archived market may no longer be available from
+                # the live endpoint. Keep the position intact for a later
+                # retry, and make the provider failure distinguishable.
+                detail = str(exc)[:160] if isinstance(exc, AttributeError) else "redacted"
+                log.warning(
+                    "settle: market lookup failed for %s (error=%s http_status=%s detail=%s); position remains open",
+                    ticker, type(exc).__name__, getattr(exc, "status", None), detail,
+                )
+                continue
+        if not isinstance(market, dict):
+            log.warning(
+                "settle: invalid market response for %s (type=%s); position remains open",
+                ticker, type(market).__name__,
+            )
             continue
-        result = (market.get("result") or "").lower()
+        result = str(market.get("result") or "").lower()
         if result not in DECISIVE:
             log.info("settle: %s not decisive (status=%s result=%r); skip",
                      ticker, market.get("status"), result)

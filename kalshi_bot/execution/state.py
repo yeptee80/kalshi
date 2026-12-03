@@ -344,6 +344,129 @@ def recover_paper_cash(conn: sqlite3.Connection, starting_cash: float) -> float:
     return float(baseline + delta)
 
 
+def paper_accounting_diagnostics(
+    conn: sqlite3.Connection, cash: float, marks: dict[str, float],
+) -> dict:
+    """Reconcile paper cash, live positions, outcomes, fees, and shadow P/L.
+
+    Shadow strategies are deliberately reported in a separate, zero-cash-impact
+    section. This is read-only except for the caller's normal status snapshot.
+    Marks are YES-equivalent liquidation marks; NO holdings use 1 - mark.
+    """
+    baseline_row = conn.execute(
+        "SELECT value FROM bot_status WHERE key='paper_cash_baseline'",
+    ).fetchone()
+    baseline = float(baseline_row["value"]) if baseline_row else 1000.0
+    flow_rows = conn.execute(
+        "SELECT kind,COALESCE(SUM(amount),0) AS amount,COUNT(*) AS rows "
+        "FROM bot_cash_ledger WHERE mode='paper' GROUP BY kind ORDER BY kind",
+    ).fetchall()
+    flow_by_kind = {str(row["kind"]): float(row["amount"] or 0) for row in flow_rows}
+    flow_count_by_kind = {str(row["kind"]): int(row["rows"] or 0) for row in flow_rows}
+    flow_total = sum(flow_by_kind.values())
+    expected_cash = baseline + flow_total
+
+    open_basis = 0.0
+    marked_value = 0.0
+    unrealized = 0.0
+    position_rows = []
+    unmarked_positions = 0
+    for ticker, position in get_positions(conn, "paper").items():
+        qty = float(position["contracts"])
+        avg = float(position["avg_price"])
+        basis = qty * avg if qty >= 0 else -qty * (1.0 - avg)
+        if ticker in marks and marks[ticker] is not None:
+            yes_mark = float(marks[ticker])
+        else:
+            yes_mark = avg
+            unmarked_positions += 1
+        value = qty * yes_mark if qty >= 0 else -qty * (1.0 - yes_mark)
+        open_basis += basis
+        marked_value += value
+        unrealized += value - basis
+        position_rows.append({
+            "ticker": ticker,
+            "signed_contracts": qty,
+            "avg_yes_price": avg,
+            "yes_liquidation_mark": yes_mark,
+            "cost_basis": basis,
+            "marked_value": value,
+            "unrealized_gross_pnl": value - basis,
+            "mark_source": "orderbook" if ticker in marks else "cost_basis_fallback",
+        })
+
+    fees = float(conn.execute(
+        "SELECT COALESCE(SUM(fee),0) AS fees FROM bot_fills WHERE mode='paper'",
+    ).fetchone()["fees"] or 0)
+    outcomes = conn.execute(
+        "SELECT COUNT(*) AS n,COALESCE(SUM(realized_pnl),0) AS pnl,"
+        "COALESCE(SUM(CASE WHEN realized_pnl>0 THEN realized_pnl ELSE 0 END),0) AS gains,"
+        "COALESCE(SUM(CASE WHEN realized_pnl<0 THEN realized_pnl ELSE 0 END),0) AS losses,"
+        "SUM(CASE WHEN realized_pnl>0 THEN 1 ELSE 0 END) AS wins_n,"
+        "SUM(CASE WHEN realized_pnl<0 THEN 1 ELSE 0 END) AS losses_n "
+        "FROM bot_trade_outcomes WHERE mode='paper'",
+    ).fetchone()
+    settlements = conn.execute(
+        "SELECT COUNT(*) AS n,COALESCE(SUM(realized_pnl),0) AS pnl "
+        "FROM bot_settlements WHERE mode='paper'",
+    ).fetchone()
+    shadows = conn.execute(
+        "SELECT COUNT(*) AS n,"
+        "SUM(CASE WHEN status='settled' THEN 1 ELSE 0 END) AS settled,"
+        "SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending,"
+        "COALESCE(SUM(CASE WHEN status='settled' THEN hold_pnl ELSE 0 END),0) AS hold_pnl,"
+        "COALESCE(SUM(CASE WHEN status='settled' THEN quick_exit_pnl ELSE 0 END),0) AS quick_pnl,"
+        "COALESCE(SUM(CASE WHEN status='settled' THEN trailing_exit_pnl ELSE 0 END),0) AS trailing_pnl "
+        "FROM bot_shadow_trades",
+    ).fetchone()
+    equity = float(cash) + marked_value
+    previous = latest_equity(conn, "paper")
+    previous_equity = float(previous["equity"]) if previous else None
+    previous_cash = float(previous["cash"]) if previous else None
+    previous_open_mark = previous_equity - previous_cash if previous_equity is not None and previous_cash is not None else None
+    return {
+        "mode": "paper",
+        "starting_cash_baseline": baseline,
+        "cash": float(cash),
+        "cash_ledger_net_flow": flow_total,
+        "cash_ledger_by_kind": flow_by_kind,
+        "cash_ledger_rows_by_kind": flow_count_by_kind,
+        "cash_reconstructed_from_ledger": expected_cash,
+        "cash_reconciliation_difference": float(cash) - expected_cash,
+        "open_position_count": len(position_rows),
+        "open_cost_basis": open_basis,
+        "open_marked_value": marked_value,
+        "unrealized_gross_pnl": unrealized,
+        "unmarked_position_count": unmarked_positions,
+        "open_positions": position_rows,
+        "equity": equity,
+        "equity_change_from_baseline": equity - baseline,
+        "previous_equity": previous_equity,
+        "equity_change_since_previous_snapshot": equity - previous_equity if previous_equity is not None else None,
+        "cash_change_since_previous_snapshot": float(cash) - previous_cash if previous_cash is not None else None,
+        "open_mark_change_since_previous_snapshot": marked_value - previous_open_mark if previous_open_mark is not None else None,
+        "realized_trade_outcome_count": int(outcomes["n"] or 0),
+        "realized_trade_net_pnl": float(outcomes["pnl"] or 0),
+        "realized_trade_gains": float(outcomes["gains"] or 0),
+        "realized_trade_losses": float(outcomes["losses"] or 0),
+        "realized_trade_wins_count": int(outcomes["wins_n"] or 0),
+        "realized_trade_losses_count": int(outcomes["losses_n"] or 0),
+        "settlement_count": int(settlements["n"] or 0),
+        "settlement_gross_pnl": float(settlements["pnl"] or 0),
+        "fees_recorded_in_fills": fees,
+        "shadow": {
+            "observations": int(shadows["n"] or 0),
+            "settled": int(shadows["settled"] or 0),
+            "pending": int(shadows["pending"] or 0),
+            "hold_pnl": float(shadows["hold_pnl"] or 0),
+            "quick_exit_pnl": float(shadows["quick_pnl"] or 0),
+            "trailing_exit_pnl": float(shadows["trailing_pnl"] or 0),
+            "cash_impact": 0.0,
+        },
+        "reconciliation_note": "Equity = cash + open position liquidation marks; shadow P/L is observational only.",
+    }
+
+
 def record_cash_flow(
     conn: sqlite3.Connection, ticker: str, kind: str, amount: float,
     mode: str = "paper", ts: str | None = None,
