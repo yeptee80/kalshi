@@ -378,6 +378,7 @@ async def discover_fifteen_minute_markets(
                 rejection_reasons["missing_ticker"] += 1
         next_cursor = response.get("cursor")
         if not next_cursor or not batch:
+            close_cursor = None
             break
         if next_cursor in close_seen_cursors:
             rejection_reasons["repeated_close_window_cursor"] += 1
@@ -421,6 +422,12 @@ async def discover_fifteen_minute_markets(
     targeted_series = set(REQUIRED_FIFTEEN_MINUTE_SERIES)
     targeted_series.update(ticker for ticker, series in series_lookup.items()
                            if is_fifteen_minute_series(series))
+    if include_supported_sports:
+        targeted_series.update(
+            ticker for ticker, series in series_lookup.items()
+            if str(series.get("category") or "").lower() == "sports"
+            or ticker.upper().startswith(SPORTS_SERIES_PREFIXES)
+        )
     targeted_pages = 0
     targeted_series_counts = {}
     for series_ticker in sorted(targeted_series):
@@ -440,6 +447,7 @@ async def discover_fifteen_minute_markets(
                     rejection_reasons["missing_ticker"] += 1
             next_cursor = response.get("cursor")
             if not next_cursor or not batch:
+                cursor = None
                 break
             if next_cursor in seen_series_cursors:
                 rejection_reasons["repeated_series_cursor"] += 1
@@ -505,7 +513,7 @@ async def discover_fifteen_minute_markets(
     )
 
     print(
-        f"Discovery: unique={total_discovered} open_market_pages={pages} targeted_15m_pages={targeted_pages}"
+        f"Discovery: unique={total_discovered} open_market_pages={pages} targeted_series_pages={targeted_pages}"
     )
     print(f"Filtered={filtered_count} eligible={len(results)} rejected={dict(rejection_reasons)}")
 
@@ -533,10 +541,11 @@ async def discover_fifteen_minute_markets(
 
     report = {"total_discovered": total_discovered, "filtered": filtered_count,
               "eligible": len(results), "rejection_reasons": dict(rejection_reasons),
-              "global_pages": pages, "targeted_15m_pages": targeted_pages,
+              "global_pages": pages, "targeted_series_pages": targeted_pages,
               "close_window_pages": close_window_pages,
               "close_window_markets": close_window_markets,
               "close_window_page_limit_hit": close_window_page_limit_hit,
+              "targeted_series_count": len(targeted_series),
               "targeted_series_counts": targeted_series_counts,
               "page_limit_hit": global_page_limit_hit or close_window_page_limit_hit,
               "series_lookup_error": series_error,
