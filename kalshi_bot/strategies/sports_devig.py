@@ -197,4 +197,3 @@ class SportsDevig(Strategy):
                     strategy=self.name,
                 )
         return [best] if best else []
-

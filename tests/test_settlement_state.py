@@ -38,3 +38,22 @@ def test_learning_outcomes_survive_database_restart(tmp_path):
     assert after["samples"] == 34
     assert after["risk_multiplier"] == 0.5
     reopened.close()
+
+
+def test_position_open_time_survives_adds_and_partial_closes(tmp_path):
+    conn = _conn(tmp_path)
+    conn.execute(
+        "INSERT INTO bot_positions(ticker,mode,contracts,avg_price,strategy,updated_at) VALUES(?,?,?,?,?,?)",
+        ("T-OPEN", "paper", 7, 0.42, "test", "2026-12-02T12:03:00Z"),
+    )
+    conn.executemany(
+        "INSERT INTO bot_fills(ts,mode,strategy,ticker,side,contracts,price,fee,order_id) VALUES(?,?,?,?,?,?,?,?,?)",
+        [
+            ("2026-12-02T12:00:00Z", "paper", "test", "T-OPEN", "yes", 10, .40, .01, "a"),
+            ("2026-12-02T12:01:00Z", "paper", "test", "T-OPEN", "yes", 2, .50, .01, "b"),
+            ("2026-12-02T12:03:00Z", "paper", "test", "T-OPEN", "no", 5, .45, .01, "c"),
+        ],
+    )
+    conn.commit()
+    assert state.position_opened_at(conn, "T-OPEN") == "2026-12-02T12:00:00Z"
+    conn.close()

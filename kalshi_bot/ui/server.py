@@ -224,6 +224,24 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             "sports_combo_history": combo_history,
         }
 
+    @app.get("/api/diagnostics")
+    def api_diagnostics() -> dict:
+        """Expose compact scanner, learning, daily, and accounting reports."""
+        keys = (
+            "paper_cycle_diagnostics", "incremental_market_discovery",
+            "market_discovery_report", "paper_daily_report_latest",
+            "adaptive_market_model", "adaptive_market_model_training",
+            "paper_accounting_diagnostics", "paper_position_monitor",
+        )
+        rows = _query(db, "SELECT key,value FROM bot_status WHERE key IN (%s)" % ",".join("?" for _ in keys), keys)
+        result = {}
+        for row in rows:
+            try:
+                result[row["key"]] = json.loads(row["value"] or "null")
+            except (TypeError, ValueError):
+                result[row["key"]] = row["value"]
+        return {"paper_only": True, "diagnostics": result}
+
     @app.get("/api/sports/references")
     def api_sports_references(limit: int = 100) -> dict:
         rows = _query(

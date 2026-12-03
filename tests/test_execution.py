@@ -102,6 +102,17 @@ def test_initial_risk_limits(conn):
     assert total_cap == pytest.approx(80.0)
 
 
+def test_correlated_underlying_exposure_is_capped_inside_global_limit(conn):
+    risk = RiskManager(make_settings(), conn, "paper", bankroll=1000.0)
+    state.apply_fill_to_position(conn, "paper", "KXBTC15M-EXISTING", 70.0, 0.50, "seed")
+
+    decision = risk.check(sig_yes(ticker="KXBTC15M-NEXT", contracts=100.0, fair=0.99), price=0.50)
+
+    assert decision.allowed
+    # Existing exposure is $35; half of the $80 aggregate cap leaves $5 for BTC.
+    assert decision.contracts == 10.0
+
+
 def test_per_market_cap_blocks(conn):
     rm = RiskManager(make_settings(), conn, "paper")
     state.apply_fill_to_position(conn, "paper", "MKT-A", 30, 0.80, "test")
@@ -490,6 +501,35 @@ def test_armed_trailing_exit_closes_after_gap_below_break_even(conn, caplog):
     assert state.get_positions(conn, "paper") == {}
     assert any("PAPER SELL contract=MKT-GAP" in record.message and "fees=" in record.message
                and "net_pnl_after_fees=-" in record.message for record in caplog.records)
+
+
+def test_individual_loss_protection_closes_without_waiting_for_account_halt(conn):
+    executor = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
+    executor._fill("MKT-STOP", "yes", 10, 0.50, "stop_test", taker=True)
+
+    closed = executor.take_quick_profits({"MKT-STOP": Book(bids=[(0.30, 10)], asks=[(0.32, 10)])})
+
+    assert len(closed) == 1
+    assert closed[0]["exit_reason_code"] == "loss_protection_exit"
+    assert state.get_positions(conn, "paper") == {}
+    outcome = conn.execute("SELECT outcome,realized_pnl FROM bot_trade_outcomes WHERE ticker='MKT-STOP'").fetchone()
+    assert outcome["outcome"] == "loss_protection_exit"
+    assert outcome["realized_pnl"] < 0
+
+
+def test_weakening_momentum_can_take_small_fee_aware_profit_before_trail_activation(conn):
+    executor = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
+    executor._fill("MKT-SMALL-PROFIT", "yes", 10, 0.50, "momentum_test", taker=True)
+
+    closed = []
+    for bid in (0.65, 0.64, 0.63, 0.62):
+        closed = executor.take_quick_profits({
+            "MKT-SMALL-PROFIT": Book(bids=[(bid, 10)], asks=[(bid + 0.02, 10)])
+        })
+    assert len(closed) == 1
+    assert closed[0]["exit_reason_code"] == "adaptive_profit_exit"
+    assert closed[0]["estimated_net_profit"] > 0
+    assert state.get_positions(conn, "paper") == {}
 
 
 async def test_resting_orders_and_reserved_exposure_recover(conn):

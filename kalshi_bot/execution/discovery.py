@@ -22,6 +22,7 @@ from kalshi_bot.data.collector import (
     is_fifteen_minute_market,
     is_fifteen_minute_series,
     sports_market_kind,
+    upsert_market,
 )
 from kalshi_bot.execution import state
 
@@ -69,14 +70,47 @@ class IncrementalMarketDiscovery:
         self._short_offset = 0
         self._sports_offset = 0
         self._global_cursor = state.get_status(conn, "market_discovery_cursor", "") or None
-        self._upcoming_cursor = None
+        self._upcoming_cursor = state.get_status(conn, "market_discovery_upcoming_cursor", "") or None
+        self._series_cursors = self._load_cursor_map("market_discovery_series_cursors", tuple_key=True)
+        self._sports_cursors = self._load_cursor_map("market_discovery_sports_cursors")
+        try:
+            self._short_offset = max(0, int(state.get_status(conn, "market_discovery_short_offset", "0") or 0))
+            self._sports_offset = max(0, int(state.get_status(conn, "market_discovery_sports_offset", "0") or 0))
+        except (TypeError, ValueError):
+            self._short_offset = self._sports_offset = 0
         self._last_upcoming_scan = 0.0
         self._last_catalog_refresh = 0.0
         self._iteration = 0
         self._urgent_offset = 0
         self._slow_offset = 0
+        self._announced_upcoming: set[str] = set()
         self.report: dict = {"cache_markets": 0, "short_series": 0, "sports_series": 0}
         self.seed_from_storage()
+
+    def _load_cursor_map(self, key: str, *, tuple_key: bool = False) -> dict:
+        try:
+            payload = json.loads(state.get_status(self.conn, key, "{}") or "{}")
+            if not isinstance(payload, dict):
+                return {}
+            if tuple_key:
+                return {
+                    tuple(name.split("\u001f", 1)): cursor
+                    for name, cursor in payload.items()
+                    if isinstance(name, str) and "\u001f" in name
+                    and (cursor is None or isinstance(cursor, str))
+                }
+            return {name: cursor for name, cursor in payload.items()
+                    if isinstance(name, str) and (cursor is None or isinstance(cursor, str))}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return {}
+
+    def _save_cursors(self) -> None:
+        series = {"\u001f".join(key): value for key, value in self._series_cursors.items()}
+        state.set_status(self.conn, "market_discovery_series_cursors", json.dumps(series, sort_keys=True))
+        state.set_status(self.conn, "market_discovery_sports_cursors", json.dumps(self._sports_cursors, sort_keys=True))
+        state.set_status(self.conn, "market_discovery_short_offset", str(self._short_offset))
+        state.set_status(self.conn, "market_discovery_sports_offset", str(self._sports_offset))
+        state.set_status(self.conn, "market_discovery_upcoming_cursor", self._upcoming_cursor or "")
 
     def seed_from_storage(self, limit: int = 5000) -> int:
         """Warm the cache after a restart from already persisted open markets."""
@@ -156,10 +190,9 @@ class IncrementalMarketDiscovery:
         )
         configured = series_ticker.upper() in self._additional_series
         sports_kind = sports_market_kind(market, series)
-        if not short and sports_kind is None and not configured:
-            return None, "unsupported_market_type"
-        market["_paper_category"] = series.get("category") or market.get("category")
-        market["_paper_market_type"] = sports_kind or ("15_minute" if short else "configured")
+        category = series.get("category") or market.get("category") or "Other"
+        market["_paper_category"] = str(category)
+        market["_paper_market_type"] = sports_kind or ("15_minute" if short else "general")
         now_ts = int(time.time())
         status = str(market.get("status") or "open").lower()
         open_ts = _iso_to_ts(market.get("open_time"))
@@ -168,7 +201,16 @@ class IncrementalMarketDiscovery:
             status in ("open", "active") and open_ts is not None and open_ts > now_ts
         )
         if preopen and (close_ts is None or close_ts > now_ts):
-            state.record_upcoming_market(self.conn, market)
+            first_seen = state.record_upcoming_market(self.conn, market)
+            if first_seen and ticker not in self._announced_upcoming:
+                log.info(
+                    "PREMARKET candidate ticker=%s category=%s name=%s open_time=%s close_time=%s "
+                    "source=Kalshi public catalog external_futures_news_context=unavailable reason=upcoming market watch only",
+                    ticker, market["_paper_category"],
+                    str(market.get("title") or market.get("subtitle") or ticker)[:120],
+                    market.get("open_time") or "unknown", market.get("close_time") or "unknown",
+                )
+                self._announced_upcoming.add(ticker)
             return None, "upcoming"
         if status not in ("open", "active"):
             return None, "not_open"
@@ -196,7 +238,7 @@ class IncrementalMarketDiscovery:
                 continue
             self.market_cache[ticker] = market
             self._seen_at[ticker] = time.time()
-            state.upsert_market(self.conn, market, market["series_ticker"])
+            upsert_market(self.conn, market, market["series_ticker"])
         self.conn.commit()
         return counts
 
@@ -209,6 +251,7 @@ class IncrementalMarketDiscovery:
         )
         markets, cursor = _market_page(response, f"series:{ticker}:{status}")
         self._series_cursors[key] = cursor or None
+        self._save_cursors()
         return self._ingest(markets)
 
     async def _scan_priority(self) -> Counter:
@@ -259,6 +302,7 @@ class IncrementalMarketDiscovery:
                 self._sports_cursors[ticker] = next_cursor
                 if not next_cursor:
                     self._sports_cursors[ticker] = None
+                self._save_cursors()
                 counts.update(self._ingest(markets))
             except asyncio.CancelledError:
                 raise
@@ -302,6 +346,7 @@ class IncrementalMarketDiscovery:
             markets, cursor = _market_page(response, "upcoming")
             counts.update(self._ingest(markets))
             self._upcoming_cursor = cursor or None
+            state.set_status(self.conn, "market_discovery_upcoming_cursor", self._upcoming_cursor or "")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -345,9 +390,36 @@ class IncrementalMarketDiscovery:
                 counts[f"iteration_error:{type(exc).__name__}"] += 1
             self._prune()
             self._iteration += 1
+            self._save_cursors()
+            try:
+                upcoming_count = int(self.conn.execute(
+                    "SELECT COUNT(*) FROM bot_upcoming_markets WHERE opened_at IS NULL AND status IN ('unopened','initialized','pending')"
+                ).fetchone()[0])
+            except Exception:
+                upcoming_count = None
             self.report.update({
                 "iteration": self._iteration,
                 "cache_markets": len(self.market_cache),
+                "eligible_cached_markets": len(self.market_cache),
+                "category_counts": dict(Counter(
+                    str(market.get("_paper_category") or "Other")
+                    for market in self.market_cache.values()
+                )),
+                "market_type_counts": dict(Counter(
+                    str(market.get("_paper_market_type") or "general")
+                    for market in self.market_cache.values()
+                )),
+                "total_discovered_last_iteration": sum(counts[key] for key in (
+                    "eligible", "upcoming", "unsupported_market_type", "not_open", "expired",
+                    "missing_ticker", "malformed_market_row",
+                )),
+                "filtered_last_iteration": sum(counts[key] for key in (
+                    "upcoming", "unsupported_market_type", "not_open", "expired",
+                    "missing_ticker", "malformed_market_row",
+                )),
+                "eligible_last_iteration": int(counts.get("eligible", 0)),
+                "upcoming_last_iteration": int(counts.get("upcoming", 0)),
+                "upcoming_watchlist_count": upcoming_count,
                 "short_series": len(self._short_series),
                 "sports_series": len(self._sports_series),
                 "priority_offset": self._short_offset,

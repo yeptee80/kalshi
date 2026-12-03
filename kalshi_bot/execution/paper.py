@@ -16,7 +16,9 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import time
 import uuid
+import datetime as dt
 from dataclasses import dataclass
 
 from kalshi_bot.api.client import KalshiClient
@@ -30,6 +32,8 @@ MODE = "paper"
 
 PROFIT_ACTIVATION = 0.20
 PROFIT_TRAIL = 0.05
+LOSS_STOP_FRACTION = 0.25
+EARLY_PROFIT_NET_BUFFER = 0.01
 
 log = logging.getLogger("kalshi_bot.paper")
 
@@ -86,6 +90,33 @@ class PaperExecutor:
         # Tracks the highest estimated net profit
         # per contract for each open position.
         self.profit_peaks: dict[str, float] = state.load_profit_peaks(conn)
+        self._exit_quote_history: dict[str, list[float]] = {}
+        self._last_hold_log: dict[str, tuple[float, str]] = {}
+
+    def _market_log_context(self, ticker: str) -> tuple[str, str]:
+        row = self.conn.execute(
+            "SELECT title,raw FROM markets WHERE ticker=?", (ticker,),
+        ).fetchone()
+        if not row:
+            return "unknown", ticker
+        try:
+            market = json.loads(row["raw"] or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            market = {}
+        category = market.get("_paper_category") or market.get("category") or "unknown"
+        return str(category), str(row["title"] or market.get("title") or ticker)[:120]
+
+    def _position_opened_at(self, ticker: str, position: dict) -> str:
+        return state.position_opened_at(self.conn, ticker, MODE) or str(position.get("updated_at") or "")
+
+    def _held_seconds(self, ticker: str, position: dict) -> float | None:
+        try:
+            opened = dt.datetime.fromisoformat(self._position_opened_at(ticker, position).replace("Z", "+00:00"))
+            if opened.tzinfo is None:
+                opened = opened.replace(tzinfo=dt.UTC)
+            return max(0.0, (dt.datetime.now(dt.UTC) - opened).total_seconds())
+        except (TypeError, ValueError):
+            return None
 
     def _new_id(self) -> str:
         # A process-local counter repeats after Railway restarts; UUIDs keep
@@ -237,11 +268,12 @@ class PaperExecutor:
         current_yes_price = book.best_ask if sig.side == "yes" else book.best_bid
         current_price = (current_yes_price if sig.side == "yes" else
                          1.0 - current_yes_price if current_yes_price is not None else None)
+        category, name = self._market_log_context(sig.ticker)
         log.info(
-            "PAPER BUY decision=queued contract=%s side=%s contracts=%.2f "
+            "PAPER BUY decision=queued contract=%s category=%s name=%r side=%s contracts=%.2f "
             "entry_price=%.4f current_price=%s exit_price=n/a fees=estimated-at-fill "
             "net_pnl_after_fees=unrealized reason=limit order waiting for a crossing quote",
-            sig.ticker, sig.side, contracts, price,
+            sig.ticker, category, name, sig.side, contracts, price,
             f"{current_price:.4f}" if current_price is not None else "unavailable",
         )
 
@@ -392,11 +424,12 @@ class PaperExecutor:
         self.profit_peaks.pop(ticker, None)
         # The fill transaction removed the persisted peak atomically.
 
+        category, name = self._market_log_context(ticker)
         log.info(
-            "PAPER BUY fill contract=%s side=%s contracts=%.2f entry_price=%.4f "
+            "PAPER BUY fill contract=%s category=%s name=%r side=%s contracts=%.2f entry_price=%.4f "
             "current_price=%.4f exit_price=n/a entry_fee=%.4f exit_fee=0.0000 "
             "net_pnl_after_fees=%+.4f reason=%s",
-            ticker, side, qty, price, price, fee, -fee,
+            ticker, category, name, side, qty, price, price, fee, -fee,
             "marketable order filled" if taker else "resting limit order filled",
         )
 
@@ -484,14 +517,7 @@ class PaperExecutor:
         self,
         books: dict[str, Book],
     ) -> list[dict]:
-        """Find trailing-profit exits.
-
-        Start trailing at 20 cents net per contract.
-        Hold while profit makes new highs.
-        Exit after the learned giveback from the peak, even if a fast gap
-        crosses break-even; the trail protects the prior peak, not a fixed
-        positive-P/L floor.
-        """
+        """Find fee-aware protective and profit-taking exits."""
 
         opportunities = []
         positions = state.get_positions(
@@ -520,6 +546,9 @@ class PaperExecutor:
             current_profit = quote[
                 "profit_per_contract"
             ]
+            history = self._exit_quote_history.setdefault(ticker, [])
+            history.append(current_profit)
+            del history[:-4]
 
             old_peak = self.profit_peaks.get(
                 ticker, float("-inf")
@@ -531,25 +560,57 @@ class PaperExecutor:
                 self.profit_peaks[ticker] = peak
                 state.save_profit_peak(self.conn, ticker, peak)
 
+            exit_policy = state.exit_policy_learning(
+                self.conn, position.get("strategy") or "unknown",
+            )
+
+            # A loss cap is derived from the actual entry cost basis and includes
+            # both entry and estimated liquidation fees in current_profit.
+            loss_limit = max(0.02, quote["entry_price"] * LOSS_STOP_FRACTION)
+            if current_profit <= -loss_limit:
+                quote.update({
+                    "exit_reason_code": "loss_protection_exit",
+                    "exit_reason": f"fee-aware loss reached {current_profit:.4f}/contract; limit=-{loss_limit:.4f}",
+                    "loss_limit_per_contract": loss_limit,
+                    "exit_learning_policy": exit_policy["policy"],
+                })
+                opportunities.append(quote)
+                continue
+
             if peak < self.profit_target:
+                weakening = (
+                    len(history) >= 4
+                    and all(history[index] > history[index + 1] for index in range(len(history) - 1))
+                )
+                recent_decline = max(history[-4:-1]) - current_profit if len(history) >= 4 else 0.0
+                early_trigger = max(0.02, min(0.05, float(exit_policy["giveback_net_per_contract"]) / 2.0))
+                if (weakening and current_profit >= EARLY_PROFIT_NET_BUFFER
+                        and recent_decline >= early_trigger):
+                    quote.update({
+                        "exit_reason_code": "adaptive_profit_exit",
+                        "exit_reason": f"net profit remains positive and quote weakened by {recent_decline:.4f}/contract",
+                        "trailing_decline": recent_decline,
+                        "exit_learning_policy": exit_policy["policy"],
+                    })
+                    opportunities.append(quote)
+                    continue
                 self._log_hold(
                     ticker, position, quote,
                     "net profit is below the 20-cent trailing activation threshold; "
-                    "no per-position loss stop is configured; daily-loss protection blocks new entries "
-                    "but does not auto-liquidate this existing position",
+                    f"individual loss stop=-{loss_limit:.4f}/contract; "
+                    f"weakening-profit exit requires {early_trigger:.4f} giveback and positive net",
                     peak=peak,
                 )
                 continue
 
-            exit_policy = state.exit_policy_learning(
-                self.conn, position.get("strategy") or "unknown",
-            )
             decline = peak - current_profit
 
             if decline >= float(exit_policy["giveback_net_per_contract"]):
                 quote["peak_profit_per_contract"] = peak
                 quote["trailing_decline"] = decline
                 quote["exit_learning_policy"] = exit_policy["policy"]
+                quote["exit_reason_code"] = "trailing_exit"
+                quote["exit_reason"] = f"fee-aware trailing giveback {decline:.4f} reached trigger"
                 opportunities.append(quote)
             else:
                 self._log_hold(
@@ -561,8 +622,7 @@ class PaperExecutor:
 
         return opportunities
 
-    @staticmethod
-    def _log_hold(ticker: str, position: dict, quote: dict | None, reason: str,
+    def _log_hold(self, ticker: str, position: dict, quote: dict | None, reason: str,
                   *, peak: float | None = None) -> None:
         signed_qty = float(position.get("contracts") or 0.0)
         side = "yes" if signed_qty > 0 else "no"
@@ -579,11 +639,19 @@ class PaperExecutor:
             current_price = "unavailable"
             exit_price = "unavailable"
         peak_text = f"{peak:.4f}" if peak is not None and peak != float("-inf") else "not_activated"
+        now = time.monotonic()
+        previous = self._last_hold_log.get(ticker)
+        if previous and previous[1] == reason and now - previous[0] < 30.0:
+            return
+        self._last_hold_log[ticker] = (now, reason)
+        category, name = self._market_log_context(ticker)
+        held = self._held_seconds(ticker, position)
         log.info(
-            "PAPER HOLD contract=%s side=%s contracts=%.2f entry_price=%.4f current_price=%s "
-            "exit_price=%s fees=%.4f net_pnl_after_fees=%s peak_net_per_contract=%s reason=%s",
-            ticker, side, abs(signed_qty), entry_price, current_price, exit_price, fees,
-            f"{net:+.4f}" if net is not None else "unavailable", peak_text, reason,
+            "PAPER HOLD contract=%s category=%s name=%r side=%s contracts=%.2f entry_price=%.4f current_price=%s "
+            "exit_price=%s fees=%.4f net_pnl_after_fees=%s held_seconds=%s peak_net_per_contract=%s reason=%s",
+            ticker, category, name, side, abs(signed_qty), entry_price, current_price, exit_price, fees,
+            f"{net:+.4f}" if net is not None else "unavailable",
+            f"{held:.1f}" if held is not None else "unavailable", peak_text, reason,
         )
 
     def take_quick_profits(
@@ -628,9 +696,8 @@ class PaperExecutor:
                 -qty if signed_qty > 0 else qty
             )
 
-            strategy = (
-                item["strategy"] + "_trailing_exit"
-            )
+            outcome = item.get("exit_reason_code", "trailing_exit")
+            strategy = item["strategy"] + f"_{outcome}"
 
             signal = self.conn.execute(
                 "SELECT fair_value,market_price,reason,ts FROM bot_signals "
@@ -645,9 +712,9 @@ class PaperExecutor:
                 signed_yes_contracts=signed_change, yes_price=yes_price,
                 trade_outcome={
                     "strategy": item["strategy"],
-                    "outcome": "trailing_exit",
+                    "outcome": outcome,
                     "details": {
-                        "position_opened_at": str(position.get("updated_at") or ""),
+                        "position_opened_at": self._position_opened_at(ticker, position),
                         "exit_timestamp": now_iso(),
                         "entry_price": item["entry_price"],
                         "exit_price": exit_price,
@@ -655,7 +722,7 @@ class PaperExecutor:
                         "entry_market_price": float(signal["market_price"]) if signal and signal["market_price"] is not None else None,
                         "decision_reason": str(signal["reason"] or "") if signal else "unavailable: no linked signal snapshot",
                         "signal_timestamp": str(signal["ts"] or "") if signal else None,
-                        "market_conditions": {"exit": "fee-aware trailing-profit close"},
+                        "market_conditions": {"exit": item.get("exit_reason", "fee-aware close")},
                     },
                 },
             )
@@ -663,16 +730,24 @@ class PaperExecutor:
 
             self.profit_peaks.pop(ticker, None)
             state.delete_profit_peak(self.conn, ticker)
+            self._exit_quote_history.pop(ticker, None)
+            self._last_hold_log.pop(ticker, None)
 
+            net_pnl = (exit_price - item["entry_price"]) * qty - item["entry_fee"] - fee
+            category, name = self._market_log_context(ticker)
+            held = self._held_seconds(ticker, position)
             log.info(
-                "PAPER SELL contract=%s side=%s contracts=%.2f entry_price=%.4f "
+                "PAPER SELL contract=%s category=%s name=%r side=%s contracts=%.2f entry_price=%.4f "
                 "current_price=%.4f exit_price=%.4f entry_fee=%.4f exit_fee=%.4f "
-                "net_pnl_after_fees=%+.4f peak_net_per_contract=%.4f trailing_decline=%.4f reason=%s",
-                ticker, item["side"], qty, item["entry_price"], exit_price, exit_price,
-                item["entry_fee"], fee,
-                (exit_price - item["entry_price"]) * qty - item["entry_fee"] - fee,
-                item.get("peak_profit_per_contract", 0.0), item.get("trailing_decline", 0.0),
-                f"fee-aware {item.get('exit_learning_policy', 'standard_trailing')} giveback reached",
+                "net_pnl_after_fees=%+.4f held_seconds=%s reason=%s",
+                ticker, category, name, item["side"], qty, item["entry_price"], exit_price, exit_price,
+                item["entry_fee"], fee, net_pnl,
+                f"{held:.1f}" if held is not None else "unavailable", item.get("exit_reason", outcome),
+            )
+            log.info(
+                "PAPER %s contract=%s category=%s net_pnl_after_fees=%+.4f reason=%s",
+                "PROFIT" if net_pnl > 0 else "LOSS" if net_pnl < 0 else "FLAT",
+                ticker, category, net_pnl, outcome,
             )
 
             closed.append({

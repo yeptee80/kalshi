@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 import json
 import sqlite3
+import re
 from dataclasses import dataclass
 
 from kalshi_bot.backtest.fees import taker_fee
@@ -19,6 +20,7 @@ RESERVE_FRACTION = 0.20
 TRADE_FRACTION = 0.03
 TOTAL_FRACTION = 0.10
 DAILY_LOSS_FRACTION = 0.10
+CORRELATED_EXPOSURE_FRACTION = 0.50
 
 
 @dataclass
@@ -204,6 +206,40 @@ class RiskManager:
             available * TOTAL_FRACTION,
         )
 
+    def _correlation_group(self, ticker: str) -> str:
+        row = self.conn.execute(
+            "SELECT event_ticker,series_ticker,raw,title FROM markets WHERE ticker=?",
+            (ticker,),
+        ).fetchone()
+        try:
+            market = json.loads(row["raw"] or "{}") if row else {}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            market = {}
+        if row is None and not ticker.upper().startswith(("KXBTC", "KXETH")):
+            return f"market:{ticker}"
+        series = str((row["series_ticker"] if row else None) or market.get("series_ticker") or ticker.split("-", 1)[0]).upper()
+        event = str((row["event_ticker"] if row else None) or market.get("event_ticker") or "").upper()
+        category = str(market.get("_paper_category") or market.get("category") or "").lower()
+        text = " ".join((ticker, str((row["title"] if row else None) or ""), str(market.get("title") or ""))).lower()
+        if series.startswith("KXBTC") or re.search(r"\b(bitcoin|btc)\b", text):
+            return "underlying:BTC"
+        if series.startswith("KXETH") or re.search(r"\b(ethereum|ether|eth)\b", text):
+            return "underlying:ETH"
+        if event:
+            return f"event:{event}"
+        if category == "sports":
+            return f"sports-series:{series}"
+        return f"series:{series}"
+
+    def _correlated_exposure(self, ticker: str) -> float:
+        group = self._correlation_group(ticker)
+        positions = state.get_positions(self.conn, self.mode)
+        return sum(
+            state.market_exposure(self.conn, self.mode, position_ticker)
+            for position_ticker in positions
+            if self._correlation_group(position_ticker) == group
+        )
+
     def daily_loss_breached(self) -> bool:
         raw = state.get_status(
             self.conn, "daily_pnl", "0"
@@ -246,6 +282,8 @@ class RiskManager:
                 self.conn, self.mode
             ),
         )
+        correlation_cap = total_cap * CORRELATED_EXPOSURE_FRACTION
+        correlated_remaining = max(0.0, correlation_cap - self._correlated_exposure(sig.ticker))
 
         learning = state.strategy_learning(self.conn, sig.strategy)
         budget = min(
@@ -253,6 +291,7 @@ class RiskManager:
             trade_cap,
             market_remaining,
             total_remaining,
+            correlated_remaining,
         )
 
         if budget <= 0:
@@ -333,6 +372,8 @@ class RiskManager:
         total_exp = state.total_exposure(
             self.conn, self.mode
         )
+        correlated_exp = self._correlated_exposure(sig.ticker)
+        correlated_cap = total_cap * CORRELATED_EXPOSURE_FRACTION
 
         if market_exp + cost > trade_cap + 1e-9:
             return RiskDecision(
@@ -343,5 +384,8 @@ class RiskManager:
             return RiskDecision(
                 False, 0.0, "10% total exposure cap"
             )
+
+        if correlated_exp + cost > correlated_cap + 1e-9:
+            return RiskDecision(False, 0.0, "50% correlated-event exposure cap")
 
         return RiskDecision(True, contracts, "ok")

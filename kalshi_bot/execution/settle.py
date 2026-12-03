@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime as dt
 import json
 import logging
 import sqlite3
@@ -85,17 +86,33 @@ def _payout(qty: float, avg: float, result: str) -> tuple[float, float, float]:
     return cost_basis, payout, payout - cost_basis
 
 
-def _log_settlement_hold(position: dict, ticker: str, reason: str) -> None:
+def _log_settlement_hold(conn: sqlite3.Connection, position: dict, ticker: str, reason: str) -> None:
     qty = float(position.get("contracts") or 0.0)
     side = "yes" if qty > 0 else "no"
     yes_basis = float(position.get("avg_price") or 0.0)
     entry = yes_basis if side == "yes" else 1.0 - yes_basis
     fees = float(position.get("entry_fee_remaining") or 0.0)
+    market = conn.execute("SELECT title,raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
+    try:
+        market_payload = json.loads(market["raw"] or "{}") if market else {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        market_payload = {}
+    category = str(market_payload.get("_paper_category") or market_payload.get("category") or "unknown")
+    name = str((market["title"] if market else None) or market_payload.get("title") or ticker)[:120]
+    try:
+        opened_at = state.position_opened_at(conn, ticker) or str(position.get("updated_at") or "")
+        opened = dt.datetime.fromisoformat(opened_at.replace("Z", "+00:00"))
+        if opened.tzinfo is None:
+            opened = opened.replace(tzinfo=dt.UTC)
+        held = max(0.0, (dt.datetime.now(dt.UTC) - opened).total_seconds())
+        held_text = f"{held:.1f}"
+    except (TypeError, ValueError):
+        held_text = "unavailable"
     log.info(
-        "PAPER HOLD contract=%s side=%s contracts=%.2f entry_price=%.4f "
-        "current_price=unavailable exit_price=n/a fees=%.4f "
+        "PAPER HOLD contract=%s category=%s name=%r side=%s contracts=%.2f entry_price=%.4f "
+        "current_price=unavailable exit_price=n/a fees=%.4f held_seconds=%s "
         "net_pnl_after_fees=unavailable reason=%s",
-        ticker, side, abs(qty), entry, fees, reason,
+        ticker, category, name, side, abs(qty), entry, fees, held_text, reason,
     )
 
 
@@ -125,7 +142,7 @@ async def settle_open_positions(
                     ticker, type(client).__name__,
                 )
                 if pos is not None:
-                    _log_settlement_hold(pos, ticker, "public market result endpoint unavailable; position remains open")
+                    _log_settlement_hold(conn, pos, ticker, "public market result endpoint unavailable; position remains open")
                 continue
             try:
                 market = await get_market(ticker)
@@ -141,7 +158,7 @@ async def settle_open_positions(
                     ticker, type(exc).__name__, getattr(exc, "status", None), detail,
                 )
                 if pos is not None:
-                    _log_settlement_hold(pos, ticker, f"market result lookup failed; keep position open; error={type(exc).__name__}")
+                    _log_settlement_hold(conn, pos, ticker, f"market result lookup failed; keep position open; error={type(exc).__name__}")
                 continue
         if not isinstance(market, dict):
             log.warning(
@@ -149,14 +166,14 @@ async def settle_open_positions(
                 ticker, type(market).__name__,
             )
             if pos is not None:
-                _log_settlement_hold(pos, ticker, "market result response invalid; position remains open")
+                _log_settlement_hold(conn, pos, ticker, "market result response invalid; position remains open")
             continue
         result = str(market.get("result") or "").lower()
         if result not in DECISIVE:
             log.info("settle: %s not decisive (status=%s result=%r); skip",
                      ticker, market.get("status"), result)
             if pos is not None:
-                _log_settlement_hold(pos, ticker, "market expiration observed but public result is not decisive; keep position open")
+                _log_settlement_hold(conn, pos, ticker, "market expiration observed but public result is not decisive; keep position open")
             continue
         try:
             resolve_feature_sample(conn, ticker, result)
@@ -243,7 +260,9 @@ async def settle_open_positions(
                 conn.rollback()
                 continue
             timestamp = state.now_iso()
-            decision_details["position_opened_at"] = str(current["updated_at"] or "")
+            decision_details["position_opened_at"] = (
+                state.position_opened_at(conn, ticker, mode) or str(current["updated_at"] or "")
+            )
             decision_details["exit_timestamp"] = timestamp
             conn.execute(
                 "INSERT INTO bot_settlements(ts,mode,strategy,ticker,contracts,result,payout,cost_basis,realized_pnl) "
@@ -284,13 +303,31 @@ async def settle_open_positions(
             current_contract_value = 1.0 if qty > 0 else 0.0
         else:
             current_contract_value = 0.0 if qty > 0 else 1.0
+        market_row = conn.execute("SELECT title,raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
+        try:
+            market_payload = json.loads(market_row["raw"] or "{}") if market_row else {}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            market_payload = {}
+        category = str(market_payload.get("_paper_category") or market_payload.get("category") or "unknown")
+        name = str((market_row["title"] if market_row else None) or market_payload.get("title") or ticker)[:120]
+        try:
+            opened_at = state.position_opened_at(conn, ticker, mode) or str(pos.get("updated_at") or "")
+            opened = dt.datetime.fromisoformat(opened_at.replace("Z", "+00:00"))
+            if opened.tzinfo is None:
+                opened = opened.replace(tzinfo=dt.UTC)
+            held_text = f"{max(0.0, (dt.datetime.now(dt.UTC) - opened).total_seconds()):.1f}"
+        except (TypeError, ValueError):
+            held_text = "unavailable"
+        net_pnl = pnl - fees
         log.info(
-            "PAPER SETTLEMENT decision=closed_at_expiration contract=%s side=%s contracts=%.2f "
-            "entry_price=%.4f current_price=%.4f exit_price=%.4f fees=%.4f "
+            "PAPER SETTLEMENT decision=closed_at_expiration contract=%s category=%s name=%r side=%s contracts=%.2f "
+            "entry_price=%.4f current_price=%.4f exit_price=%.4f fees=%.4f held_seconds=%s "
             "net_pnl_after_fees=%+.4f result=%s reason=public market resolution committed",
-            ticker, entry_side, abs(float(qty)), entry_price, current_contract_value,
-            current_contract_value, fees, pnl - fees, result,
+            ticker, category, name, entry_side, abs(float(qty)), entry_price, current_contract_value,
+            current_contract_value, fees, held_text, net_pnl, result,
         )
+        log.info("PAPER %s contract=%s category=%s net_pnl_after_fees=%+.4f reason=market settlement",
+                 "PROFIT" if net_pnl > 0 else "LOSS" if net_pnl < 0 else "FLAT", ticker, category, net_pnl)
     return records
 
 

@@ -299,7 +299,7 @@ class ExecutionEngine:
             except Exception as exc:
                 failures[type(exc).__name__] += 1
                 self.position_monitor_stats["errors"] += 1
-                PaperExecutor._log_hold(
+                self.executor._log_hold(
                     ticker, position, None,
                     f"independent monitor quote failed; position remains open; error={type(exc).__name__}",
                 )
@@ -602,7 +602,7 @@ class ExecutionEngine:
         )]
         crypto_15m = [m for m in crypto_markets if m.get("_paper_market_type") == "15_minute"]
         log.info(
-            "paper scan discovery: total=%d types=%s crypto_total=%d crypto_15m=%d btc_eth_tickers=%s",
+            "paper scan batch: analyzed=%d types=%s crypto_analyzed=%d crypto_15m_analyzed=%d btc_eth_tickers=%s",
             len(markets), dict(market_counts), len(crypto_markets), len(crypto_15m),
             [m.get("ticker") for m in crypto_markets[:20]],
         )
@@ -611,19 +611,18 @@ class ExecutionEngine:
             state.set_status(self.conn, "market_discovery_report",
                              json.dumps(discovery_report, sort_keys=True))
             log.info(
-                "market discovery report: discovered=%d filtered=%d eligible=%d categories=%s "
-                "rejections=%s global_pages=%d targeted_series_pages=%d upcoming=%d newly_opened=%d page_limit_hit=%s series_error=%s",
-                discovery_report.get("total_discovered", 0),
-                discovery_report.get("filtered", 0),
-                discovery_report.get("eligible", 0),
+                "MARKET DISCOVERY discovered_last_iteration=%d filtered_last_iteration=%d "
+                "eligible_last_iteration=%d eligible_cached=%d analyzed_batch=%d categories_cached=%s "
+                "types_cached=%s reasons=%s upcoming=%d newly_opened=%d",
+                discovery_report.get("total_discovered_last_iteration", 0),
+                discovery_report.get("filtered_last_iteration", 0),
+                discovery_report.get("eligible_last_iteration", 0),
+                discovery_report.get("eligible_cached_markets", 0), len(markets),
                 discovery_report.get("category_counts", {}),
-                discovery_report.get("rejection_reasons", {}),
-                discovery_report.get("global_pages", 0),
-                discovery_report.get("targeted_series_pages", 0),
-                discovery_report.get("upcoming_markets", 0),
+                discovery_report.get("market_type_counts", {}),
+                discovery_report.get("last_scan_counts", {}),
+                discovery_report.get("upcoming_last_iteration", 0),
                 discovery_report.get("newly_opened_markets", 0),
-                discovery_report.get("page_limit_hit", False),
-                discovery_report.get("series_lookup_error"),
             )
             state.set_status(
                 self.conn, "upcoming_market_count",
@@ -839,7 +838,6 @@ class ExecutionEngine:
         closed = self.executor.take_quick_profits(books)
         for item in closed:
             log.info("paper profit exit: %s estimated net=%.2f", item["ticker"], item["estimated_net_profit"])
-        closed_tickers = {item["ticker"] for item in closed}
 
         # Update equity and daily P/L.
         equity = self.executor.snapshot_equity(marks)
@@ -939,136 +937,159 @@ class ExecutionEngine:
         risk_blocks = Counter()
         no_signal_counts = Counter()
 
+        # Gather and rank paper opportunities before spending any remaining
+        # exposure. Score uses sourced strategy probabilities, current ask/bid,
+        # fee model, visible top-five liquidity, time-to-close, data quality,
+        # and validated strategy shrinkage. No probability is synthesized here.
+        ranked_signals = []
         for market_state in states:
-            if market_state.ticker in closed_tickers:
+            book = books.get(market_state.ticker)
+            if book is None:
                 continue
-            book = books[market_state.ticker]
-
+            features = market_state.meta.get("_paper_intelligence") or {}
             for strategy in self.strategies:
-                signals = strategy.generate_signals(
-                    market_state, ctx
-                )
+                signals = strategy.generate_signals(market_state, ctx)
                 if not signals:
                     no_signal_counts[strategy.name] += 1
-
                 for sig in signals:
                     n_signals += 1
-
-                    features = market_state.meta.get("_paper_intelligence") or {}
                     model_probability = features.get("active_model_yes_probability")
                     if model_probability is not None:
-                        # Model influence is deliberately capped at 20%; it is
-                        # used only after a chronological validation beat the
-                        # naive baseline. This changes entry valuation, never size limits.
                         sig.fair_value = min(0.99, max(0.01,
                             0.80 * float(sig.fair_value) + 0.20 * float(model_probability)))
                         sig.reason = (sig.reason + f" | validated_model_yes={float(model_probability):.4f}")[:500]
+                    market_quote = book.best_ask if sig.side == "yes" else book.best_bid
+                    side_price = market_quote if sig.side == "yes" else (1.0 - market_quote if market_quote is not None else None)
+                    probability = sig.fair_value if sig.side == "yes" else 1.0 - sig.fair_value
+                    edge = probability - side_price - taker_fee(side_price, 1.0) if side_price is not None else -1.0
+                    depth_levels = book.asks if sig.side == "yes" else book.bids
+                    visible = sum(max(0.0, float(size)) for _, size in depth_levels[:5])
+                    liquidity_factor = min(1.0, visible / max(1.0, float(sig.contracts)))
+                    data_factor = 1.0 if features.get("entry_allowed") is True else 0.0
+                    try:
+                        hours = market_state.hours_to_close()
+                    except (TypeError, ValueError):
+                        hours = None
+                    time_factor = 0.75 if hours is None else 1.0 / (1.0 + max(0.0, hours - 24.0) / 24.0)
+                    learning = state.strategy_learning(self.conn, sig.strategy)
+                    risk_factor = float(learning.get("risk_multiplier", 1.0))
+                    priority = edge * liquidity_factor * data_factor * time_factor * risk_factor
+                    ranked_signals.append((priority, edge, liquidity_factor, time_factor, risk_factor,
+                                           market_state, book, sig))
 
-                    exec_price = (
-                        book.best_ask
-                        if sig.side == "yes"
-                        else book.best_bid
+        ranked_signals.sort(key=lambda row: row[0], reverse=True)
+        for priority, rank_edge, liquidity_factor, time_factor, risk_factor, market_state, book, sig in ranked_signals:
+            features = market_state.meta.get("_paper_intelligence") or {}
+            exec_price = book.best_ask if sig.side == "yes" else book.best_bid
+
+            acted = False
+            fill = None
+            decision_contracts = sig.contracts
+
+            if (
+                killed
+                or self.risk.kill_switch_on()
+            ):
+                reason = "kill_switch on"
+
+            elif (state.get_status(self.conn, "paper_accounting_halt", "off") or "off").lower() in ("on", "true", "1"):
+                reason = "accounting reconciliation halt"
+
+            elif exec_price is None:
+                reason = "no opposing liquidity"
+
+            elif not (features.get("entry_allowed") is True):
+                reason = "unreliable market data: " + ",".join(features.get("rejection_reasons") or ["unknown"])
+
+            elif ("candle" in sig.strategy and features.get("candle_age_seconds") is not None
+                  and float(features["candle_age_seconds"]) > 120):
+                reason = "stale candle data"
+
+            else:
+                decision = self.risk.check(
+                    sig, exec_price
+                )
+                reason = decision.reason
+                decision_contracts = decision.contracts
+
+                if decision.allowed:
+                    fill = await self.executor.execute(
+                        sig,
+                        decision.contracts,
+                        book,
                     )
-
-                    acted = False
-                    fill = None
-                    decision_contracts = sig.contracts
-
-                    if (
-                        killed
-                        or self.risk.kill_switch_on()
-                    ):
-                        reason = "kill_switch on"
-
-                    elif (state.get_status(self.conn, "paper_accounting_halt", "off") or "off").lower() in ("on", "true", "1"):
-                        reason = "accounting reconciliation halt"
-
-                    elif exec_price is None:
-                        reason = "no opposing liquidity"
-
-                    elif not (features.get("entry_allowed") is True):
-                        reason = "unreliable market data: " + ",".join(features.get("rejection_reasons") or ["unknown"])
-
-                    elif ("candle" in sig.strategy and features.get("candle_age_seconds") is not None
-                          and float(features["candle_age_seconds"]) > 120):
-                        reason = "stale candle data"
-
-                    else:
-                        decision = self.risk.check(
-                            sig, exec_price
-                        )
-                        reason = decision.reason
-                        decision_contracts = decision.contracts
-
-                        if decision.allowed:
-                            fill = await self.executor.execute(
-                                sig,
-                                decision.contracts,
-                                book,
-                            )
-                            acted = fill is not None
-                            if not acted:
-                                reason = "paper executor did not fill"
-
-                    side_current_price = (
-                        exec_price if sig.side == "yes" else
-                        (1.0 - exec_price if exec_price is not None else None)
-                    )
-                    if fill is not None and not fill.resting:
-                        entry_price = float(fill.price)
-                        trade_fee = float(fill.fee)
-                        decision_name = "filled"
-                        contracts_for_log = float(fill.contracts)
-                        net_for_log = -trade_fee
-                    elif fill is not None and fill.resting:
-                        entry_price = float(sig.limit_price if sig.side == "yes" else 1.0 - sig.limit_price)
-                        trade_fee = taker_fee(entry_price, float(fill.contracts))
-                        decision_name = "queued"
-                        contracts_for_log = float(fill.contracts)
-                        net_for_log = -trade_fee
-                    else:
-                        entry_price = side_current_price
-                        trade_fee = taker_fee(entry_price, float(decision_contracts)) if entry_price is not None and decision_contracts else 0.0
-                        decision_name = "blocked"
-                        contracts_for_log = float(decision_contracts or sig.contracts)
-                        net_for_log = -trade_fee if entry_price is not None else None
-                    log.info(
-                        "PAPER BUY decision=%s contract=%s side=%s contracts=%.2f "
-                        "entry_price=%s current_price=%s exit_price=n/a fees=%s "
-                        "net_pnl_after_fees=%s reason=%s",
-                        decision_name, sig.ticker, sig.side, contracts_for_log,
-                        f"{entry_price:.4f}" if entry_price is not None else "unavailable",
-                        f"{side_current_price:.4f}" if side_current_price is not None else "unavailable",
-                        f"{trade_fee:.4f}" if fill is not None and not fill.resting else f"estimated:{trade_fee:.4f}",
-                        f"{net_for_log:+.4f}" if net_for_log is not None else "unavailable",
-                        f"{sig.reason}; {reason}",
-                    )
-
-                    state.record_signal(
-                        self.conn,
-                        sig.strategy,
-                        sig.ticker,
-                        sig.side,
-                        sig.contracts,
-                        sig.fair_value,
-                        exec_price,
-                        (
-                            f"{sig.reason} "
-                            f"| risk: {reason}"
-                        ),
-                        acted,
-                    )
-                    shadow_entry_price = None
-                    if exec_price is not None:
-                        shadow_entry_price = exec_price if sig.side == "yes" else 1.0 - exec_price
+                    acted = fill is not None
                     if not acted:
-                        risk_blocks[reason] += 1
-                    n_shadow_signals += int(record_shadow_signal(
-                        self.conn, sig, shadow_entry_price, observed_at=now,
-                        acted=acted, skip_reason=reason,
-                    ))
+                        reason = "paper executor did not fill"
 
-                    n_acted += int(acted)
+            side_current_price = (
+                exec_price if sig.side == "yes" else
+                (1.0 - exec_price if exec_price is not None else None)
+            )
+            if fill is not None and not fill.resting:
+                entry_price = float(fill.price)
+                trade_fee = float(fill.fee)
+                decision_name = "filled"
+                contracts_for_log = float(fill.contracts)
+                net_for_log = -trade_fee
+            elif fill is not None and fill.resting:
+                entry_price = float(sig.limit_price if sig.side == "yes" else 1.0 - sig.limit_price)
+                trade_fee = taker_fee(entry_price, float(fill.contracts))
+                decision_name = "queued"
+                contracts_for_log = float(fill.contracts)
+                net_for_log = -trade_fee
+            else:
+                entry_price = side_current_price
+                trade_fee = taker_fee(entry_price, float(decision_contracts)) if entry_price is not None and decision_contracts else 0.0
+                decision_name = "blocked"
+                contracts_for_log = float(decision_contracts or sig.contracts)
+                net_for_log = -trade_fee if entry_price is not None else None
+            log.info(
+                "PAPER BUY decision=%s contract=%s category=%s name=%r side=%s contracts=%.2f "
+                "entry_price=%s current_price=%s exit_price=n/a fees=%s "
+                "net_pnl_after_fees=%s ranked_net_edge_per_contract=%+.5f liquidity_factor=%.3f "
+                "time_factor=%.3f learned_risk_factor=%.3f reason=%s",
+                decision_name, sig.ticker,
+                market_state.meta.get("_paper_category") or market_state.meta.get("category") or "unknown",
+                str(market_state.meta.get("title") or market_state.meta.get("subtitle") or sig.ticker)[:120],
+                sig.side, contracts_for_log,
+                f"{entry_price:.4f}" if entry_price is not None else "unavailable",
+                f"{side_current_price:.4f}" if side_current_price is not None else "unavailable",
+                f"{trade_fee:.4f}" if fill is not None and not fill.resting else f"estimated:{trade_fee:.4f}",
+                f"{net_for_log:+.4f}" if net_for_log is not None else "unavailable",
+                rank_edge, liquidity_factor, time_factor, risk_factor,
+                f"{sig.reason}; {reason}",
+            )
+
+            state.record_signal(
+                self.conn,
+                sig.strategy,
+                sig.ticker,
+                sig.side,
+                sig.contracts,
+                sig.fair_value,
+                exec_price,
+                (
+                    f"{sig.reason} "
+                    f"| risk: {reason}"
+                ),
+                acted,
+            )
+            shadow_entry_price = None
+            if exec_price is not None:
+                shadow_entry_price = exec_price if sig.side == "yes" else 1.0 - exec_price
+            if not acted:
+                risk_blocks[reason] += 1
+            n_shadow_signals += int(record_shadow_signal(
+                self.conn, sig, shadow_entry_price, observed_at=now,
+                acted=acted, skip_reason=reason,
+            ))
+
+            n_acted += int(acted)
+        for market_state in states:
+            book = books.get(market_state.ticker)
+            if book is None:
+                continue
 
             # Run every non-selected strategy as an independent paper-only
             # shadow. It writes observations and never reaches the executor.
@@ -1105,6 +1126,21 @@ class ExecutionEngine:
             "completed_at": now_iso(),
             "cycle_duration_seconds": round(asyncio.get_running_loop().time() - cycle_started, 3),
             "markets": len(markets),
+            "markets_selected_for_analysis": len(markets),
+            "eligible_markets_cached": int(self.discovery.report.get("eligible_cached_markets", len(self.discovery.market_cache))),
+            "markets_discovered_last_iteration": int(self.discovery.report.get("total_discovered_last_iteration", 0)),
+            "markets_filtered_last_iteration": int(self.discovery.report.get("filtered_last_iteration", 0)),
+            "market_categories_cached": self.discovery.report.get("category_counts", {}),
+            "opportunity_ranking": {
+                "method": "fee-adjusted strategy edge x visible liquidity x time-to-close x validated risk shrinkage",
+                "candidates": len(ranked_signals),
+                "top_candidates": [
+                    {"ticker": row[5].ticker, "strategy": row[7].strategy,
+                     "rank_score": round(float(row[0]), 6), "expected_net_edge_per_contract": round(float(row[1]), 6),
+                     "visible_liquidity_factor": round(float(row[2]), 4)}
+                    for row in ranked_signals[:10]
+                ],
+            },
             "books": len(books),
             "orderbook_failures": dict(book_failures),
             "books_skipped_cycle_budget": skipped_books_budget,

@@ -39,4 +39,3 @@ async def test_combo_results_persist_and_settle_from_read_only_market_results(tm
     assert run["realized_pnl"] == pytest.approx(-10.10)
     assert conn.execute("SELECT COUNT(*) FROM bot_sports_combo_legs WHERE won IS NOT NULL").fetchone()[0] == 2
     conn.close()
-

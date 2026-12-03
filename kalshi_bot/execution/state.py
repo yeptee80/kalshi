@@ -1058,12 +1058,15 @@ def exit_policy_learning(conn: sqlite3.Connection, strategy: str, lookback: int 
     }
 
 
-def record_upcoming_market(conn: sqlite3.Connection, market: dict, observed_at: str | None = None) -> None:
+def record_upcoming_market(conn: sqlite3.Connection, market: dict, observed_at: str | None = None) -> bool:
     """Persist a pre-open watchlist row; do not create an executable order."""
     observed_at = observed_at or now_iso()
     ticker = str(market.get("ticker") or "")
     if not ticker:
-        return
+        return False
+    first_seen = conn.execute(
+        "SELECT 1 FROM bot_upcoming_markets WHERE ticker=?", (ticker,),
+    ).fetchone() is None
     conn.execute(
         "INSERT INTO bot_upcoming_markets(ticker,event_ticker,series_ticker,title,open_time,close_time,status,first_seen_at,last_seen_at,opened_at,payload_json) "
         "VALUES(?,?,?,?,?,?,?,?,?,NULL,?) ON CONFLICT(ticker) DO UPDATE SET "
@@ -1076,6 +1079,7 @@ def record_upcoming_market(conn: sqlite3.Connection, market: dict, observed_at: 
          observed_at, json.dumps(market, separators=(",", ":"))),
     )
     conn.commit()
+    return first_seen
 
 
 def mark_upcoming_market_open(conn: sqlite3.Connection, ticker: str, observed_at: str | None = None) -> bool:
@@ -1149,6 +1153,44 @@ def set_status(conn: sqlite3.Connection, key: str, value: str) -> None:
 def get_status(conn: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
     row = conn.execute("SELECT value FROM bot_status WHERE key=?", (key,)).fetchone()
     return row["value"] if row else default
+
+
+def position_opened_at(conn: sqlite3.Connection, ticker: str, mode: str = "paper") -> str | None:
+    """Reconstruct the start of the currently open position from immutable fills.
+
+    ``bot_positions.updated_at`` changes on adds/reductions, so it is not a
+    reliable holding-duration clock. Legacy positions without a complete fill
+    history return ``None`` and callers can use the position timestamp fallback.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT ts,side,contracts FROM bot_fills WHERE ticker=? AND mode=? ORDER BY id",
+            (ticker, mode),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    signed = 0.0
+    opened: str | None = None
+    for row in rows:
+        try:
+            quantity = abs(float(row["contracts"] or 0))
+        except (TypeError, ValueError):
+            continue
+        delta = quantity if str(row["side"] or "").lower() == "yes" else -quantity
+        before = signed
+        signed += delta
+        if abs(before) <= 1e-9 and abs(signed) > 1e-9:
+            opened = str(row["ts"] or "") or None
+        elif before * signed < 0:
+            opened = str(row["ts"] or "") or None
+        elif abs(signed) <= 1e-9:
+            opened = None
+    current = conn.execute(
+        "SELECT contracts FROM bot_positions WHERE ticker=? AND mode=?", (ticker, mode),
+    ).fetchone()
+    if current is None or abs(float(current["contracts"] or 0) - signed) > 1e-6:
+        return None
+    return opened
 
 
 # -- writes -----------------------------------------------------------------

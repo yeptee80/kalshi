@@ -289,6 +289,24 @@ def test_upcoming_and_shadow_endpoints_are_safe_before_engine_initializes(client
     assert shadow["paper_only"] is True
 
 
+def test_compact_diagnostics_endpoint_exposes_reports_without_credentials(db_path: Path, client: TestClient) -> None:
+    _seed(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT INTO bot_status(key,value) VALUES(?,?)",
+        ("incremental_market_discovery", json.dumps({"eligible_cached_markets": 83, "category_counts": {"Crypto": 12}})),
+    )
+    conn.execute("INSERT INTO bot_status(key,value) VALUES(?,?)", ("ODDS_API_KEY", "must-not-be-returned"))
+    conn.commit()
+    conn.close()
+
+    response = client.get("/api/diagnostics")
+    assert response.status_code == 200
+    assert response.json()["paper_only"] is True
+    assert response.json()["diagnostics"]["incremental_market_discovery"]["eligible_cached_markets"] == 83
+    assert "must-not-be-returned" not in response.text
+
+
 # ---------------------------------------------------------------- static SPA
 
 

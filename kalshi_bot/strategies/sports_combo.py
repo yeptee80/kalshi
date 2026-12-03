@@ -315,4 +315,3 @@ async def settle_simulated_combos(conn, client, *, limit: int = 50, refresh_seco
     conn.commit()
     return {"checked_markets": checked, "resolved_legs": resolved}
 
-

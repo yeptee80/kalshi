@@ -37,4 +37,3 @@ def maker_fee(price: float, contracts: float, multiplier: float = 1.0) -> float:
 def round_trip_cost(price: float, contracts: float = 1.0, multiplier: float = 1.0) -> float:
     """Worst-case fee drag entering at `price` and exiting at the same price."""
     return 2 * taker_fee(price, contracts, multiplier)
-

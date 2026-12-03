@@ -58,4 +58,3 @@ def test_combo_comparison_labels_monte_carlo_as_independence_model():
     assert result[0]["simulation_samples"] == 25_000
     assert "independent" in result[0]["simulation_model"]
 
-
