@@ -29,7 +29,10 @@ log = logging.getLogger("kalshi_bot.discovery")
 
 
 class IncrementalMarketDiscovery:
-    def __init__(self, client, conn, *, short_batch: int = 8, sports_batch: int = 8):
+    def __init__(
+        self, client, conn, *, short_batch: int = 8, sports_batch: int = 8,
+        additional_series: list[str] | None = None,
+    ):
         self.client = client
         self.conn = conn
         self.short_batch = max(1, int(short_batch))
@@ -38,6 +41,7 @@ class IncrementalMarketDiscovery:
         self._seen_at: dict[str, float] = {}
         self._series: dict[str, dict] = {}
         self._series_cursors: dict[tuple[str, str], str | None] = {}
+        self._additional_series = {str(ticker).upper() for ticker in (additional_series or []) if ticker and ticker != "AUTO"}
         self._short_series: list[str] = sorted(REQUIRED_FIFTEEN_MINUTE_SERIES)
         self._sports_series: list[str] = []
         self._short_offset = 0
@@ -98,6 +102,7 @@ class IncrementalMarketDiscovery:
             category = str(row.get("category") or "").lower()
             if category == "sports" or ticker.upper().startswith(SPORTS_SERIES_PREFIXES):
                 sports.add(ticker)
+        short.update(self._additional_series)
         self._short_series = sorted(short)
         self._sports_series = sorted(sports)
         self._last_catalog_refresh = time.monotonic()
@@ -116,11 +121,12 @@ class IncrementalMarketDiscovery:
             or is_fifteen_minute_market(market, series)
             or _duration_minutes(market) == 15
         )
+        configured = series_ticker.upper() in self._additional_series
         sports_kind = sports_market_kind(market, series)
-        if not short and sports_kind is None:
+        if not short and sports_kind is None and not configured:
             return None, "unsupported_market_type"
         market["_paper_category"] = series.get("category") or market.get("category")
-        market["_paper_market_type"] = sports_kind or "15_minute"
+        market["_paper_market_type"] = sports_kind or ("15_minute" if short else "configured")
         now_ts = int(time.time())
         status = str(market.get("status") or "open").lower()
         open_ts = _iso_to_ts(market.get("open_time"))

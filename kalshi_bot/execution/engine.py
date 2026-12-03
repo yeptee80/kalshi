@@ -94,7 +94,10 @@ class ExecutionEngine:
         self.executor = executor
         self.conn = conn if conn is not None else state.connect()
         self.interval = interval
-        self.discovery = IncrementalMarketDiscovery(client, self.conn)
+        self.discovery = IncrementalMarketDiscovery(
+            client, self.conn,
+            additional_series=[ticker for ticker in series if ticker != "AUTO"],
+        )
         self.client.discovery_paused = False
         self._cycle_number = int(state.get_status(self.conn, "paper_cycle_count", "0") or 0)
 
