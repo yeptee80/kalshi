@@ -85,6 +85,20 @@ def _payout(qty: float, avg: float, result: str) -> tuple[float, float, float]:
     return cost_basis, payout, payout - cost_basis
 
 
+def _log_settlement_hold(position: dict, ticker: str, reason: str) -> None:
+    qty = float(position.get("contracts") or 0.0)
+    side = "yes" if qty > 0 else "no"
+    yes_basis = float(position.get("avg_price") or 0.0)
+    entry = yes_basis if side == "yes" else 1.0 - yes_basis
+    fees = float(position.get("entry_fee_remaining") or 0.0)
+    log.info(
+        "PAPER HOLD contract=%s side=%s contracts=%.2f entry_price=%.4f "
+        "current_price=unavailable exit_price=n/a fees=%.4f "
+        "net_pnl_after_fees=unavailable reason=%s",
+        ticker, side, abs(qty), entry, fees, reason,
+    )
+
+
 async def settle_open_positions(
     client, conn: sqlite3.Connection, mode: str,
 ) -> list[SettlementRecord]:
@@ -110,6 +124,8 @@ async def settle_open_positions(
                     "settle: public get_market unavailable for %s (client_type=%s); position remains open",
                     ticker, type(client).__name__,
                 )
+                if pos is not None:
+                    _log_settlement_hold(pos, ticker, "public market result endpoint unavailable; position remains open")
                 continue
             try:
                 market = await get_market(ticker)
@@ -124,17 +140,23 @@ async def settle_open_positions(
                     "settle: market lookup failed for %s (error=%s http_status=%s detail=%s); position remains open",
                     ticker, type(exc).__name__, getattr(exc, "status", None), detail,
                 )
+                if pos is not None:
+                    _log_settlement_hold(pos, ticker, f"market result lookup failed; keep position open; error={type(exc).__name__}")
                 continue
         if not isinstance(market, dict):
             log.warning(
                 "settle: invalid market response for %s (type=%s); position remains open",
                 ticker, type(market).__name__,
             )
+            if pos is not None:
+                _log_settlement_hold(pos, ticker, "market result response invalid; position remains open")
             continue
         result = str(market.get("result") or "").lower()
         if result not in DECISIVE:
             log.info("settle: %s not decisive (status=%s result=%r); skip",
                      ticker, market.get("status"), result)
+            if pos is not None:
+                _log_settlement_hold(pos, ticker, "market expiration observed but public result is not decisive; keep position open")
             continue
         try:
             resolve_feature_sample(conn, ticker, result)
@@ -255,8 +277,20 @@ async def settle_open_positions(
             continue
         records.append(SettlementRecord(ticker, strategy, qty, result,
                                         payout, cost_basis, pnl))
-        log.info("settle: %s result=%s payout=%.2f pnl=%+.2f",
-                 ticker, result, payout, pnl)
+        entry_price = float(avg) if qty > 0 else 1.0 - float(avg)
+        if result == "void":
+            current_contract_value = entry_price
+        elif result == "yes":
+            current_contract_value = 1.0 if qty > 0 else 0.0
+        else:
+            current_contract_value = 0.0 if qty > 0 else 1.0
+        log.info(
+            "PAPER SETTLEMENT decision=closed_at_expiration contract=%s side=%s contracts=%.2f "
+            "entry_price=%.4f current_price=%.4f exit_price=%.4f fees=%.4f "
+            "net_pnl_after_fees=%+.4f result=%s reason=public market resolution committed",
+            ticker, entry_side, abs(float(qty)), entry_price, current_contract_value,
+            current_contract_value, fees, pnl - fees, result,
+        )
     return records
 
 

@@ -475,6 +475,23 @@ def test_twenty_cent_profit_activates_trailing_without_immediate_sale(conn):
     assert state.get_positions(conn, "paper") == {}
 
 
+def test_armed_trailing_exit_closes_after_gap_below_break_even(conn, caplog):
+    """A 20c peak arms protection; a fast reversal may exit below entry."""
+    caplog.set_level("INFO", logger="kalshi_bot.paper")
+    executor = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
+    executor._fill("MKT-GAP", "yes", 10, 0.50, "gap_test", taker=True)
+
+    assert executor.take_quick_profits({"MKT-GAP": Book(bids=[(0.75, 10)], asks=[(0.77, 10)])}) == []
+    assert "MKT-GAP" in state.get_positions(conn, "paper")
+    assert executor.take_quick_profits({"MKT-GAP": Book(bids=[(0.95, 10)], asks=[(0.97, 10)])}) == []
+    closed = executor.take_quick_profits({"MKT-GAP": Book(bids=[(0.40, 10)], asks=[(0.42, 10)])})
+
+    assert len(closed) == 1
+    assert state.get_positions(conn, "paper") == {}
+    assert any("PAPER SELL contract=MKT-GAP" in record.message and "fees=" in record.message
+               and "net_pnl_after_fees=-" in record.message for record in caplog.records)
+
+
 async def test_resting_orders_and_reserved_exposure_recover(conn):
     ex = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
     book = Book(bids=[(0.88, 10.0)], asks=[(0.93, 10.0)])

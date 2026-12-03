@@ -23,6 +23,7 @@ from collections import Counter
 from statistics import median, pstdev
 
 from kalshi_bot.api.client import PROD_BASE, KalshiClient
+from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.backtest.runner import load_context
 from kalshi_bot.config import Settings, get_settings
 from kalshi_bot.data.external.sports_reference import update_market_references
@@ -280,23 +281,28 @@ class ExecutionEngine:
         closed = []
         failures = Counter()
         for ticker in batch:
+            position = state.get_positions(self.conn, "paper").get(ticker)
+            if position is None:
+                continue
             try:
                 raw = await asyncio.wait_for(self.client.get_orderbook(ticker), timeout=1.5)
                 book = parse_orderbook(raw)
                 self.position_monitor_stats["quotes"] += 1
-                position = state.get_positions(self.conn, "paper").get(ticker)
-                if position is None:
-                    continue
                 liquidation = book.best_bid if float(position["contracts"]) > 0 else book.best_ask
                 if liquidation is not None:
                     marks[ticker] = liquidation
-                if not book.empty:
-                    closed.extend(self.executor.take_quick_profits({ticker: book}))
+                # The executor logs HOLD for missing liquidity and for positions
+                # below/inside the trailing trigger. Keep this call unconditional.
+                closed.extend(self.executor.take_quick_profits({ticker: book}))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 failures[type(exc).__name__] += 1
                 self.position_monitor_stats["errors"] += 1
+                PaperExecutor._log_hold(
+                    ticker, position, None,
+                    f"independent monitor quote failed; position remains open; error={type(exc).__name__}",
+                )
         elapsed = monitor_loop.time() - observed
         self.position_monitor_stats["max_position_quote_age_seconds"] = round(elapsed, 3)
         self.position_monitor_stats["last_errors"] = dict(failures)
@@ -440,6 +446,7 @@ class ExecutionEngine:
             "performance_by_strategy": by_strategy,
             "performance_by_market": by_market,
             "exit_method_counts": exit_method,
+            "close_timing": self._close_timing_counts(day),
             "shadow_strategy_results": shadow,
             "learning": {
                 "market_model": diagnostics.get("adaptive_model", {}),
@@ -469,6 +476,28 @@ class ExecutionEngine:
             },
         }
 
+    def _close_timing_counts(self, day: str | None = None) -> dict:
+        """Count actual early-close outcome events and expiration settlements."""
+        params = ()
+        early_filter = "mode='paper' AND (outcome LIKE '%trailing_exit%' OR outcome LIKE '%quick_exit%')"
+        settle_filter = "mode='paper'"
+        if day:
+            early_filter = f"({early_filter}) AND substr(ts,1,10)=?"
+            settle_filter += " AND substr(ts,1,10)=?"
+            params = (day,)
+        early = self.conn.execute(
+            f"SELECT COUNT(*) FROM bot_trade_outcomes WHERE {early_filter}", params,
+        ).fetchone()[0]
+        settlements = self.conn.execute(
+            f"SELECT COUNT(*) FROM bot_settlements WHERE {settle_filter}", params,
+        ).fetchone()[0]
+        return {
+            "period_utc": day or "all_time",
+            "early_close_events": int(early),
+            "expiration_settlement_events": int(settlements),
+            "note": "Counts close events; partial exits and later settlement can both occur for one position.",
+        }
+
     async def cycle(self) -> None:
         # Reserve the shared Kalshi request lane for live positions, open orders,
         # and this cycle's paper decisions. Background catalog work yields here.
@@ -494,14 +523,19 @@ class ExecutionEngine:
         )
 
         # Settle resolved simulated positions.
+        settled = []
+        settlement_credit_applied = 0.0
         try:
             settled = await asyncio.wait_for(settle.settle_open_positions(
                 self.client, self.conn, "paper",
             ), timeout=8.0)
             if settled:
+                settlement_credit_applied = sum(float(record.payout) for record in settled)
+                self.executor.cash += settlement_credit_applied
                 log.info(
-                    "settled %d simulated positions",
-                    len(settled),
+                    "PAPER SETTLEMENT cash_applied=true positions=%d payout=%+.4f runtime_cash=%.4f "
+                    "reason=public settlement records committed",
+                    len(settled), settlement_credit_applied, self.executor.cash,
                 )
             state.set_status(self.conn, "settlement_step_status", "ok")
             state.set_status(self.conn, "settlement_step_error", "")
@@ -523,17 +557,28 @@ class ExecutionEngine:
         runtime_cash_before_recovery = float(self.executor.cash)
         recovered_cash = state.recover_paper_cash(self.conn, self.settings.starting_balance)
         if abs(runtime_cash_before_recovery - recovered_cash) >= 0.005:
+            recovery_reason = (
+                "settlement committed before settlement task timed out; runtime cash recovered from durable ledger"
+                if state.get_status(self.conn, "settlement_step_status", "") == "timeout"
+                else "runtime cash differed from durable ledger; entries remain gated by independent reconciliation"
+            )
             recovery_event = {
                 "at": now_iso(),
                 "runtime_cash_before": runtime_cash_before_recovery,
                 "ledger_cash_after": recovered_cash,
                 "difference": recovered_cash - runtime_cash_before_recovery,
-                "source": "committed paper cash ledger",
+                "settlement_credit_applied_before_recovery": settlement_credit_applied,
+                "reason": recovery_reason,
+                "source": "committed paper cash ledger; no correction ledger row is written",
             }
             state.set_status(self.conn, "paper_cash_recovery_event", json.dumps(recovery_event, sort_keys=True))
+            recovery_count = int(state.get_status(self.conn, "paper_cash_recovery_count", "0") or 0) + 1
+            state.set_status(self.conn, "paper_cash_recovery_count", str(recovery_count))
             log.warning(
-                "paper runtime cash recovered from committed ledger: before=%.2f after=%.2f delta=%+.2f; independent flow audit gates entries if inconsistent",
-                runtime_cash_before_recovery, recovered_cash, recovered_cash - runtime_cash_before_recovery,
+                "PAPER CASH RECONCILIATION event=%d before=%.2f after=%.2f delta=%+.2f "
+                "settlement_credit_applied=%+.2f reason=%s",
+                recovery_count, runtime_cash_before_recovery, recovered_cash,
+                recovered_cash - runtime_cash_before_recovery, settlement_credit_applied, recovery_reason,
             )
         self.executor.cash = recovered_cash
         _refresh_accounting_gate(self.conn, self.executor.cash)
@@ -926,6 +971,8 @@ class ExecutionEngine:
                     )
 
                     acted = False
+                    fill = None
+                    decision_contracts = sig.contracts
 
                     if (
                         killed
@@ -951,16 +998,51 @@ class ExecutionEngine:
                             sig, exec_price
                         )
                         reason = decision.reason
+                        decision_contracts = decision.contracts
 
                         if decision.allowed:
-                            result = await self.executor.execute(
+                            fill = await self.executor.execute(
                                 sig,
                                 decision.contracts,
                                 book,
                             )
-                            acted = result is not None
+                            acted = fill is not None
                             if not acted:
                                 reason = "paper executor did not fill"
+
+                    side_current_price = (
+                        exec_price if sig.side == "yes" else
+                        (1.0 - exec_price if exec_price is not None else None)
+                    )
+                    if fill is not None and not fill.resting:
+                        entry_price = float(fill.price)
+                        trade_fee = float(fill.fee)
+                        decision_name = "filled"
+                        contracts_for_log = float(fill.contracts)
+                        net_for_log = -trade_fee
+                    elif fill is not None and fill.resting:
+                        entry_price = float(sig.limit_price if sig.side == "yes" else 1.0 - sig.limit_price)
+                        trade_fee = taker_fee(entry_price, float(fill.contracts))
+                        decision_name = "queued"
+                        contracts_for_log = float(fill.contracts)
+                        net_for_log = -trade_fee
+                    else:
+                        entry_price = side_current_price
+                        trade_fee = taker_fee(entry_price, float(decision_contracts)) if entry_price is not None and decision_contracts else 0.0
+                        decision_name = "blocked"
+                        contracts_for_log = float(decision_contracts or sig.contracts)
+                        net_for_log = -trade_fee if entry_price is not None else None
+                    log.info(
+                        "PAPER BUY decision=%s contract=%s side=%s contracts=%.2f "
+                        "entry_price=%s current_price=%s exit_price=n/a fees=%s "
+                        "net_pnl_after_fees=%s reason=%s",
+                        decision_name, sig.ticker, sig.side, contracts_for_log,
+                        f"{entry_price:.4f}" if entry_price is not None else "unavailable",
+                        f"{side_current_price:.4f}" if side_current_price is not None else "unavailable",
+                        f"{trade_fee:.4f}" if fill is not None and not fill.resting else f"estimated:{trade_fee:.4f}",
+                        f"{net_for_log:+.4f}" if net_for_log is not None else "unavailable",
+                        f"{sig.reason}; {reason}",
+                    )
 
                     state.record_signal(
                         self.conn,
@@ -1010,6 +1092,14 @@ class ExecutionEngine:
                     ):
                         n_shadow_signals += 1
 
+        feature_coverage = market_feature_report(self.conn)
+        try:
+            training_status = json.loads(
+                state.get_status(self.conn, "adaptive_market_model_training", "{}") or "{}"
+            )
+        except (TypeError, ValueError):
+            training_status = {"status": "unavailable"}
+        model_samples = int(feature_coverage.get("resolved_training_markets", 0) or 0)
         diagnostics = {
             "cycle_number": self._cycle_number + 1,
             "completed_at": now_iso(),
@@ -1019,13 +1109,17 @@ class ExecutionEngine:
             "orderbook_failures": dict(book_failures),
             "books_skipped_cycle_budget": skipped_books_budget,
             "market_data_quality": dict(feature_quality_counts),
-            "feature_coverage": market_feature_report(self.conn),
+            "feature_coverage": feature_coverage,
             "adaptive_model": {
                 "active": bool(active_model.get("validated")),
                 "sample_count": active_model.get("sample_count", 0),
+                "available_training_samples": model_samples,
+                "minimum_samples": 100,
+                "training_progress": min(1.0, model_samples / 100.0),
                 "validation_brier": active_model.get("validation_brier"),
-                "training_status": state.get_status(self.conn, "adaptive_market_model_training", "not_started"),
+                "training_status": training_status,
             },
+            "close_timing": self._close_timing_counts(),
             "position_monitor": dict(self.position_monitor_stats),
             "discovery": dict(self.discovery.report),
             "active_signals": n_signals,
@@ -1053,6 +1147,13 @@ class ExecutionEngine:
             },
         }
         state.set_status(self.conn, "paper_cycle_diagnostics", json.dumps(diagnostics, sort_keys=True))
+        log.info(
+            "PAPER LEARNING samples=%d minimum=100 active=%s active_samples=%s "
+            "training_status=%s validation_brier=%s",
+            model_samples, diagnostics["adaptive_model"]["active"],
+            diagnostics["adaptive_model"]["sample_count"], training_status.get("status", "unknown"),
+            diagnostics["adaptive_model"]["validation_brier"],
+        )
         state.set_status(self.conn, "shadow_strategy_performance", json.dumps(shadow_performance(self.conn), sort_keys=True))
         self._cycle_number += 1
         state.set_status(self.conn, "paper_cycle_count", str(self._cycle_number))

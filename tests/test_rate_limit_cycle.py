@@ -99,6 +99,45 @@ async def test_cycle_completes_while_background_discovery_is_slow(monkeypatch, t
 
 
 @pytest.mark.asyncio
+async def test_engine_applies_settlement_credit_without_runtime_cash_recovery(monkeypatch, tmp_path):
+    """A successful settlement updates runtime cash and durable cash once."""
+    conn = state.connect(tmp_path / "settlement-cash-cycle.db")
+
+    class Client:
+        base_url = "paper"
+        request_stats = {"requests": 0, "rate_limited": 0, "retries": 0}
+
+        async def get_market(self, ticker):
+            return {"ticker": ticker, "status": "settled", "result": "yes"}
+
+    client = Client()
+    executor = PaperExecutor(client, conn, starting_cash=1000.0)
+    executor._fill("KX-SETTLE-CREDIT", "yes", 10, 0.50, "settle_test", taker=True)
+    settings = Settings(_env_file=None, trading_mode="paper", live_trading_ack="no")
+    engine = ExecutionEngine(settings, "paper", [], ["AUTO"], client, executor, conn=conn)
+
+    async def no_source(*args):
+        return {"updated": False, "sources": []}
+
+    async def no_combos(*args):
+        return {"resolved_legs": 0}
+
+    monkeypatch.setattr("kalshi_bot.execution.engine.refresh_public_market_sources", no_source)
+    monkeypatch.setattr("kalshi_bot.execution.engine.settle_simulated_combos", no_combos)
+    monkeypatch.setattr(engine, "_refresh_listed_combo_markets", no_combos)
+
+    await asyncio.wait_for(engine.cycle(), timeout=2.0)
+
+    assert state.get_positions(conn, "paper") == {}
+    assert executor.cash == pytest.approx(state.recover_paper_cash(conn, 1000.0))
+    assert state.get_status(conn, "paper_cash_recovery_count", "0") == "0"
+    diagnostics = __import__("json").loads(state.get_status(conn, "paper_cycle_diagnostics"))
+    assert diagnostics["close_timing"]["expiration_settlement_events"] == 1
+    assert diagnostics["close_timing"]["early_close_events"] == 0
+    conn.close()
+
+
+@pytest.mark.asyncio
 async def test_cached_btc_15m_position_is_monitored_and_trails_while_discovery_waits(monkeypatch, tmp_path):
     conn = state.connect(tmp_path / "fast-15m-exit.db")
 
@@ -163,7 +202,7 @@ async def test_cached_btc_15m_position_is_monitored_and_trails_while_discovery_w
 
 
 @pytest.mark.asyncio
-async def test_independent_position_monitor_refreshes_and_trails_without_catalog_cycle(tmp_path):
+async def test_independent_position_monitor_refreshes_and_trails_without_catalog_cycle(tmp_path, caplog):
     conn = state.connect(tmp_path / "independent-position-monitor.db")
 
     class QuoteClient:
@@ -180,6 +219,7 @@ async def test_independent_position_monitor_refreshes_and_trails_without_catalog
             }}
 
     client = QuoteClient()
+    caplog.set_level("INFO", logger="kalshi_bot.paper")
     executor = PaperExecutor(client, conn, starting_cash=1000)
     executor._fill("KXBTC15M-MONITOR", "yes", 10, 0.50, "monitor_test", taker=True)
     settings = Settings(_env_file=None, trading_mode="paper")
@@ -199,6 +239,12 @@ async def test_independent_position_monitor_refreshes_and_trails_without_catalog
     assert report["quotes"] == 3
     assert report["last_closed_positions"] == ["KXBTC15M-MONITOR"]
     assert state.get_status(conn, "paper_cycle_count", "0") == "0"
+    assert any("PAPER HOLD contract=KXBTC15M-MONITOR" in record.message
+               and "entry_price=" in record.message and "reason=" in record.message
+               for record in caplog.records)
+    assert any("PAPER SELL contract=KXBTC15M-MONITOR" in record.message
+               and "current_price=" in record.message and "net_pnl_after_fees=" in record.message
+               for record in caplog.records)
     conn.close()
 
 
