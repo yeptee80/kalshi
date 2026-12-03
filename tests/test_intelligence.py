@@ -75,6 +75,19 @@ def test_model_activates_only_after_chronological_validation_and_predicts():
     replay = train_candidate(samples, model)
     assert replay["status"] == "insufficient_fresh_validation"
     assert replay["active_model_preserved"] is True
+    drift = []
+    for i in range(30):
+        mid = 0.2 + (i % 10) * 0.06
+        features = {"mid": mid, "spread": 0.02, "depth_imbalance": mid - 0.5,
+                    "microprice_delta": 0.0, "momentum_3": mid - 0.5,
+                    "momentum_10": mid - 0.5, "realized_volatility": 0.01,
+                    "reversal": 0.0, "volume_log": 1.0, "liquidity_log": 2.0,
+                    "spot_threshold_distance_pct": 0.0,
+                    "__result": "no" if mid >= 0.5 else "yes"}
+        drift.append((f"KX-DRIFT-{i}", f"2027-01-{1 + i // 24:02d}T{i % 24:02d}:00:00+00:00", json.dumps(features)))
+    rejected = train_candidate(samples + drift, model)
+    assert rejected["status"] == "rejected"
+    assert rejected["active_model_preserved"] is True
 
 
 def test_unvalidated_candidate_preserves_existing_model():
