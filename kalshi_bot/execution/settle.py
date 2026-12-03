@@ -210,9 +210,17 @@ async def settle_open_positions(
                 "DELETE FROM bot_positions WHERE ticker=? AND mode=?", (ticker, mode),
             )
             conn.commit()
-        except Exception:
+        except Exception as exc:
             conn.rollback()
-            raise
+            # A failure on one market must not discard already committed
+            # records from earlier tickers: the engine uses the returned
+            # payout list to update its in-memory cash. Keep this position open
+            # and retry it next cycle while returning prior successful settles.
+            log.exception(
+                "settle: atomic accounting write failed for %s (error=%s); position remains open for retry",
+                ticker, type(exc).__name__,
+            )
+            continue
         records.append(SettlementRecord(ticker, strategy, qty, result,
                                         payout, cost_basis, pnl))
         log.info("settle: %s result=%s payout=%.2f pnl=%+.2f",

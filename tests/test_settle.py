@@ -174,9 +174,9 @@ def test_settlement_writes_are_atomic_when_learning_write_fails(tmp_path):
     )
     client = FakeClient({ticker: {"status": "settled", "result": "yes"}})
 
-    with pytest.raises(Exception, match="injected learning write failure"):
-        asyncio.run(settle.settle_open_positions(client, conn, "paper"))
+    records = asyncio.run(settle.settle_open_positions(client, conn, "paper"))
 
+    assert records == []
     assert ticker in state.get_positions(conn, "paper")
     assert conn.execute("SELECT COUNT(*) AS n FROM bot_settlements").fetchone()["n"] == 0
     assert conn.execute("SELECT COUNT(*) AS n FROM bot_cash_ledger WHERE kind='settlement'").fetchone()["n"] == 0
@@ -204,4 +204,27 @@ def test_observation_sidecar_errors_do_not_block_position_settlement(tmp_path, m
     assert len(records) == 1
     assert ticker not in state.get_positions(conn, "paper")
     assert conn.execute("SELECT COUNT(*) AS n FROM bot_cash_ledger WHERE kind='settlement'").fetchone()["n"] == 1
+    conn.close()
+
+
+def test_later_settlement_failure_does_not_drop_prior_cash_payouts(tmp_path):
+    conn = _conn(tmp_path)
+    for ticker in ("KX-A-OK", "KX-B-FAIL"):
+        state.apply_fill_to_position(conn, "paper", ticker, 10.0, 0.4, "s")
+    conn.execute(
+        "CREATE TRIGGER reject_second_settlement BEFORE INSERT ON bot_settlements "
+        "WHEN NEW.ticker='KX-B-FAIL' BEGIN SELECT RAISE(ABORT,'second settlement failure'); END"
+    )
+    client = FakeClient({
+        "KX-A-OK": {"status": "settled", "result": "yes"},
+        "KX-B-FAIL": {"status": "settled", "result": "yes"},
+    })
+
+    records = asyncio.run(settle.settle_open_positions(client, conn, "paper"))
+
+    assert [(r.ticker, r.payout) for r in records] == [("KX-A-OK", 10.0)]
+    assert "KX-A-OK" not in state.get_positions(conn, "paper")
+    assert "KX-B-FAIL" in state.get_positions(conn, "paper")
+    assert conn.execute("SELECT SUM(amount) AS n FROM bot_cash_ledger WHERE kind='settlement'").fetchone()["n"] == 10.0
+    assert conn.execute("SELECT COUNT(*) AS n FROM bot_settlements").fetchone()["n"] == 1
     conn.close()
