@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 10320)
-Total output lines: 1056
-
 """Execution-state tables in data/kalshi.db.
 
 This schema is a CONTRACT shared with the UI — do not rename columns.
@@ -528,7 +525,37 @@ def accounting_false_daily_loss_evidence(
     displayed snapshot crossed the dynamic loss floor, correcting that
     snapshot with the ledger removes the breach, and the correction changes
     the measured day P/L. This is read-only and never posts a balance entry.
- …320 tokens truncated…
+    """
+    baseline_row = conn.execute(
+        "SELECT value FROM bot_status WHERE key='paper_cash_baseline'",
+    ).fetchone()
+    if baseline_row is None:
+        return {"proven": False, "reason": "paper cash baseline is unavailable"}
+    baseline = float(baseline_row["value"])
+    rows = conn.execute(
+        "SELECT ts,cash,equity FROM bot_equity WHERE mode='paper' "
+        "AND substr(ts,1,10)=? ORDER BY ts,rowid", (halt_day,),
+    ).fetchall()
+    if len(rows) < 2:
+        return {"proven": False, "reason": "fewer than two same-day equity snapshots"}
+
+    rebuilt = []
+    for row in rows:
+        ledger_amount = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) AS amount FROM bot_cash_ledger "
+            "WHERE mode='paper' AND ts<=?", (row["ts"],),
+        ).fetchone()["amount"]
+        actual_cash = float(row["cash"])
+        expected_cash = baseline + float(ledger_amount or 0)
+        correction = expected_cash - actual_cash
+        rebuilt.append({
+            "ts": str(row["ts"]),
+            "reported_cash": actual_cash,
+            "ledger_cash": expected_cash,
+            "cash_correction": correction,
+            "reported_equity": float(row["equity"]),
+            "reconstructed_equity": float(row["equity"]) + correction,
+        })
 
     reported_day_start = rebuilt[0]["reported_equity"]
     reconstructed_day_start = rebuilt[0]["reconstructed_equity"]
