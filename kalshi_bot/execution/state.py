@@ -1167,6 +1167,57 @@ def recent_live_candles(conn: sqlite3.Connection, since_ts: int,
     out: dict[str, list[dict]] = {}
     for row in rows:
         out.setdefault(row["ticker"], []).append(dict(row))
+    # The long-running collector stores historical market candles in the
+    # original ``candles`` table (with end-of-interval timestamps), while the
+    # paper worker writes minute snapshots to ``bot_live_candles`` (minute
+    # bucket starts). Prefer the finest stored history and merge live 1m rows
+    # into it. Without this bridge the analyzer sees only a single live bar
+    # after restart, even when thousands of verified candles are already in
+    # the same database.
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candles'"
+    ).fetchone()
+    if exists:
+        query = (
+            "SELECT market_ticker,period_minutes,end_ts,open,high,low,close,"
+            "yes_bid_close,yes_ask_close,volume FROM candles WHERE end_ts>=?"
+        )
+        legacy_params: tuple = (int(since_ts),)
+        if ticker is not None:
+            query += " AND market_ticker=?"
+            legacy_params += (ticker,)
+        query += " ORDER BY market_ticker,period_minutes,end_ts"
+        legacy_rows = conn.execute(query, legacy_params).fetchall()
+        legacy: dict[str, list[dict]] = {}
+        for row in legacy_rows:
+            try:
+                period = max(1, int(row["period_minutes"] or 1))
+                values = {key: float(row[key]) for key in ("open", "high", "low", "close")}
+                stamp = int(row["end_ts"]) - period * 60
+            except (TypeError, ValueError):
+                continue
+            legacy.setdefault(str(row["market_ticker"]), []).append({
+                **values, "ticker": str(row["market_ticker"]), "end_ts": stamp,
+                "period_minutes": period, "volume": float(row["volume"] or 0.0),
+                "yes_bid": row["yes_bid_close"], "yes_ask": row["yes_ask_close"],
+                "_legacy": True,
+            })
+        for key, history in legacy.items():
+            live = out.get(key, [])
+            # Keep a consistent cadence. Fine-grained live rows join 1m
+            # history; otherwise fall back to the finest historic interval.
+            historical_periods = [row["period_minutes"] for row in history]
+            period = min(historical_periods) if historical_periods else 1
+            selected = [row for row in history if row["period_minutes"] == period]
+            if period == 1:
+                selected.extend({**row, "period_minutes": 1} for row in live)
+            elif not selected and live:
+                selected = [{**row, "period_minutes": 1} for row in live]
+                period = 1
+            # Use bucket-start timestamps for the common analyzer interface.
+            unique = {int(row["end_ts"]): row for row in selected}
+            if unique:
+                out[key] = [unique[stamp] for stamp in sorted(unique)]
     return out
 
 

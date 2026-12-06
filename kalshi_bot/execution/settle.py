@@ -233,8 +233,15 @@ async def settle_open_positions(
     active_tickers = set(positions) | shadow_tickers
     progress = {ticker: row for ticker, row in progress.items() if ticker in active_tickers}
     now_ts = time.time()
-    tickers = sorted(set(positions) | shadow_tickers,
-                     key=lambda ticker: _market_priority(conn, ticker, now_ts))
+    # Settlements release actual paper collateral and must not be starved by
+    # the much larger shadow-observation queue. Prioritize open-account
+    # positions, then preserve the terminal/expired/active ordering within
+    # each group. Shadow validation still rotates through subsequent passes.
+    tickers = sorted(
+        set(positions) | shadow_tickers,
+        key=lambda ticker: (ticker not in positions,
+                            *_market_priority(conn, ticker, now_ts)),
+    )
     due_tickers = []
     deferred = 0
     for ticker in tickers:

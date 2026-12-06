@@ -69,8 +69,15 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
             reversal = 0.0
     candle_age = (max(0.0, observed_at - float(candles[-1].get("end_ts", 0)))
                   if candles else None)
+    periods = []
+    for row in candles:
+        try:
+            periods.append(max(1, int(row.get("period_minutes") or candle_interval_minutes)))
+        except (TypeError, ValueError):
+            continue
+    effective_candle_interval = min(periods) if periods else candle_interval_minutes
     candle_report = analyze_candles(
-        candles, observed_at=observed_at, base_minutes=candle_interval_minutes,
+        candles, observed_at=observed_at, base_minutes=effective_candle_interval,
     )
     underlying_report = analyze_candles(
         underlying_candles or [], observed_at=observed_at,

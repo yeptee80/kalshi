@@ -196,8 +196,7 @@ def _historical_crypto_candles(conn: sqlite3.Connection, asset: str | None,
         by_minute.setdefault(int(row["candle_ts"]), []).append(row)
     out = []
     for stamp, group in sorted(by_minute.items()):
-        if len({str(row["source"]) for row in group}) < 2:
-            continue
+        sources = {str(row["source"]) for row in group}
         out.append({
             "end_ts": stamp,
             "open": median(float(row["open"]) for row in group),
@@ -205,6 +204,9 @@ def _historical_crypto_candles(conn: sqlite3.Connection, asset: str | None,
             "low": median(float(row["low"]) for row in group),
             "close": median(float(row["close"]) for row in group),
             "volume": median(float(row["volume"]) for row in group),
+            # One venue supports historical indicators; the live spot
+            # comparison remains gated on two independent venues above.
+            "source_count": len(sources),
         })
     return out
 
@@ -549,12 +551,17 @@ class ExecutionEngine:
                     self.conn, int(time.time()) - 4 * 3600, ticker=ticker,
                 ).get(ticker, [])
                 candle_analysis = analyze_candles(
-                    candle_rows, observed_at=time.time(), base_minutes=1,
+                    candle_rows, observed_at=time.time(),
+                    base_minutes=min((int(row.get("period_minutes") or 1)
+                                      for row in candle_rows), default=1),
                 )
-                one_minute = (candle_analysis.get("by_timeframe") or {}).get("1") or {}
-                latest_minute_ts = one_minute.get("last_bar_end_ts")
+                base_minutes = min((int(row.get("period_minutes") or 1)
+                                    for row in candle_rows), default=1)
+                current_frame = (candle_analysis.get("by_timeframe") or {}).get(str(base_minutes)) or {}
+                latest_minute_ts = current_frame.get("last_bar_end_ts")
                 candles_fresh = (latest_minute_ts is not None
-                                 and time.time() - float(latest_minute_ts) <= 240)
+                                 and time.time() - float(latest_minute_ts)
+                                 <= max(240, base_minutes * 60 * 1.5))
                 yes_side = float(position["contracts"]) > 0
                 bullish = float(candle_analysis.get("bullish_score") or 0.0)
                 bearish = float(candle_analysis.get("bearish_score") or 0.0)
@@ -572,7 +579,8 @@ class ExecutionEngine:
                     "liquidity_factor": depth_factor * spread_factor,
                     "candlestick_timeframes": candle_analysis.get("timeframes_minutes", []),
                     "candlestick_patterns": candle_analysis.get("patterns", []),
-                    "candlestick_age_seconds": max(0.0, time.time() - float(latest_minute_ts) - 60)
+                    "candlestick_age_seconds": max(0.0, time.time() - float(latest_minute_ts)
+                    - base_minutes * 60)
                     if latest_minute_ts is not None else None,
                 }
                 closed.extend(self.executor.take_quick_profits(

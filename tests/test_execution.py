@@ -595,6 +595,19 @@ def test_live_quote_candles_persist_and_aggregate(conn):
     assert rows[0]["event_ticker"] == "EVENT-A"
 
 
+def test_existing_collector_candles_feed_live_analysis(conn):
+    conn.executemany(
+        "INSERT INTO candles VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        [("MKT-OLD", 1, stamp + 60, 0.40, 0.45, 0.38, 0.44, 0.42,
+          0.43, 0.45, 10, 5) for stamp in (120, 180, 240)],
+    )
+    state.record_live_candle(conn, {"ticker": "MKT-OLD"}, 300, 0.46, 0.48)
+    rows = state.recent_live_candles(conn, 120)["MKT-OLD"]
+    assert len(rows) == 4
+    assert all(row["period_minutes"] == 1 for row in rows)
+    assert rows[-1]["close"] == pytest.approx(0.47)
+
+
 @pytest.mark.parametrize(
     ("series", "title", "expected"),
     [

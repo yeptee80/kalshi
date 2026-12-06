@@ -1,10 +1,13 @@
 import asyncio
+import datetime as dt
 import json
 
 import pytest
 
 from kalshi_bot.data.collector import upsert_market
 from kalshi_bot.execution import settle, state
+from kalshi_bot.execution.shadow import record_shadow_signal
+from kalshi_bot.strategies.base import Signal
 
 
 class FakeClient:
@@ -173,6 +176,25 @@ def test_official_terminal_status_aliases_settle_once(tmp_path, status):
     assert repeated == []
     assert state.get_positions(conn, "paper") == {}
     assert conn.execute("SELECT COUNT(*) AS n FROM bot_settlements").fetchone()["n"] == 1
+
+
+def test_open_account_position_is_not_starved_by_shadow_queue(tmp_path):
+    conn = _conn(tmp_path)
+    ticker = "KXZEC15M-26DEC061015-15"
+    state.apply_fill_to_position(conn, "paper", ticker, -0.51, 0.14, "paper")
+    for index in range(15):
+        signal = Signal(f"SHADOW-{index:02}", "yes", 1, 0.60, strategy="shadow")
+        record_shadow_signal(conn, signal, 0.50,
+                             observed_at=dt.datetime.now(dt.UTC), skip_reason="validation")
+
+    client = FakeClient({ticker: {"ticker": ticker, "status": "determined", "result": "no"}})
+    records = asyncio.run(settle.settle_open_positions(
+        client, conn, "paper", max_positions=1,
+    ))
+
+    assert client.calls == [ticker]
+    assert len(records) == 1
+    assert state.get_positions(conn, "paper") == {}
 
 
 def test_lookup_exception_preserves_open_position_for_retry(tmp_path):
