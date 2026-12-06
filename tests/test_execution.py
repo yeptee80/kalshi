@@ -764,6 +764,24 @@ def test_high_price_entries_require_validated_fee_aware_expected_value():
     assert conflict["reason"] == "strategy estimate conflicts with validated independent model"
 
 
+def test_validated_model_blocks_negative_net_entry_below_high_price_threshold():
+    from kalshi_bot.execution.engine import review_validated_model_entry
+
+    # The live BTC signal had an 83-cent YES ask and a 78.43% model estimate.
+    rejected = review_validated_model_entry("yes", 0.83, 0.7843)
+    assert not rejected["allowed"]
+    assert rejected["expected_net_per_contract"] < 0
+
+
+def test_validated_model_entry_clears_fee_and_slippage_buffer_for_both_sides():
+    from kalshi_bot.execution.engine import review_validated_model_entry
+
+    yes = review_validated_model_entry("yes", 0.50, 0.56)
+    no = review_validated_model_entry("no", 0.50, 0.56)
+    assert yes["allowed"]
+    assert no["allowed"]
+
+
 def test_exit_thresholds_adapt_to_remaining_upside_volatility_and_expiration():
     from kalshi_bot.execution.paper import adaptive_exit_thresholds
 

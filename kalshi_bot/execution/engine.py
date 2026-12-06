@@ -72,6 +72,8 @@ HIGH_PRICE_ENTRY_THRESHOLD = 0.85
 HIGH_PRICE_MIN_EXPECTED_NET = 0.01
 HIGH_PRICE_MIN_RETURN_ON_RISK = 0.02
 HIGH_PRICE_MAX_MODEL_DISAGREEMENT = 0.10
+MODEL_ENTRY_MIN_NET_EXPECTED = 0.01
+MODEL_ENTRY_SLIPPAGE_BUFFER = 0.01
 
 
 def review_high_price_entry(
@@ -110,6 +112,25 @@ def review_high_price_entry(
         "maximum_upside_after_fee": upside, "downside_risk_with_fee": downside,
         "expected_net_per_contract": expected_net, "model_disagreement": disagreement,
         "validated_side_probability": probability,
+    }
+
+
+def review_validated_model_entry(
+    side: str, side_price: float, validated_side_probability: float,
+) -> dict:
+    """Require model-backed signals to clear entry fees and a slippage cushion."""
+    price = min(1.0, max(0.0, float(side_price)))
+    probability = min(1.0, max(0.0, float(validated_side_probability)))
+    fee = taker_fee(price, 1.0)
+    expected_net = probability - price - fee - MODEL_ENTRY_SLIPPAGE_BUFFER
+    return {
+        "allowed": expected_net >= MODEL_ENTRY_MIN_NET_EXPECTED,
+        "expected_net_per_contract": expected_net,
+        "probability": probability,
+        "price": price,
+        "entry_fee": fee,
+        "slippage_buffer": MODEL_ENTRY_SLIPPAGE_BUFFER,
+        "minimum_net_expected": MODEL_ENTRY_MIN_NET_EXPECTED,
     }
 
 
@@ -1234,6 +1255,14 @@ class ExecutionEngine:
                     probability = sig.fair_value if sig.side == "yes" else 1.0 - sig.fair_value
                     edge = probability - side_price - taker_fee(side_price, 1.0) if side_price is not None else -1.0
                     high_price_review = None
+                    model_entry_review = None
+                    if side_price is not None and model_probability is not None:
+                        model_side_probability = (
+                            model_probability if sig.side == "yes" else 1.0 - model_probability
+                        )
+                        model_entry_review = review_validated_model_entry(
+                            sig.side, side_price, model_side_probability,
+                        )
                     if side_price is not None and side_price >= HIGH_PRICE_ENTRY_THRESHOLD:
                         model_side_probability = (
                             model_probability if sig.side == "yes"
@@ -1257,11 +1286,11 @@ class ExecutionEngine:
                     risk_factor = float(learning.get("risk_multiplier", 1.0))
                     priority = edge * liquidity_factor * data_factor * time_factor * risk_factor
                     ranked_signals.append((priority, edge, liquidity_factor, time_factor, risk_factor,
-                                           high_price_review,
+                                           high_price_review, model_entry_review,
                                            market_state, book, sig))
 
         ranked_signals.sort(key=lambda row: row[0], reverse=True)
-        for priority, rank_edge, liquidity_factor, time_factor, risk_factor, high_price_review, market_state, book, sig in ranked_signals:
+        for priority, rank_edge, liquidity_factor, time_factor, risk_factor, high_price_review, model_entry_review, market_state, book, sig in ranked_signals:
             features = market_state.meta.get("_paper_intelligence") or {}
             exec_price = book.best_ask if sig.side == "yes" else book.best_bid
 
@@ -1290,6 +1319,16 @@ class ExecutionEngine:
                     f"expected_net={high_price_review['expected_net_per_contract']}; "
                     f"upside={high_price_review['maximum_upside_after_fee']:.4f}; "
                     f"downside={high_price_review['downside_risk_with_fee']:.4f}"
+                )
+
+            elif model_entry_review is not None and not model_entry_review["allowed"]:
+                reason = (
+                    "validated-model expected net after entry fee and slippage buffer below minimum; "
+                    f"expected_net={model_entry_review['expected_net_per_contract']:+.5f}; "
+                    f"probability={model_entry_review['probability']:.4f}; "
+                    f"price={model_entry_review['price']:.4f}; "
+                    f"fee={model_entry_review['entry_fee']:.4f}; "
+                    f"slippage_buffer={model_entry_review['slippage_buffer']:.4f}"
                 )
 
             elif not (features.get("entry_allowed") is True):
@@ -1434,10 +1473,10 @@ class ExecutionEngine:
                 "method": "fee-adjusted strategy edge x visible liquidity x time-to-close x validated risk shrinkage",
                 "candidates": len(ranked_signals),
                 "top_candidates": [
-                    {"ticker": row[6].ticker, "strategy": row[8].strategy,
+                    {"ticker": row[7].ticker, "strategy": row[9].strategy,
                      "rank_score": round(float(row[0]), 6), "expected_net_edge_per_contract": round(float(row[1]), 6),
                      "visible_liquidity_factor": round(float(row[2]), 4),
-                     "high_price_review": row[5]}
+                     "high_price_review": row[5], "validated_model_review": row[6]}
                     for row in ranked_signals[:10]
                 ],
             },
