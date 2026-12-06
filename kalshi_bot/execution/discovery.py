@@ -26,6 +26,7 @@ from kalshi_bot.data.collector import (
 )
 from kalshi_bot.data.store import decode_market_payload
 from kalshi_bot.execution import state
+from kalshi_bot.storage import MARKET_CACHE_LIMIT
 
 log = logging.getLogger("kalshi_bot.discovery")
 
@@ -64,6 +65,7 @@ class IncrementalMarketDiscovery:
     # contracts. Keeping every decoded object in RAM is unnecessary: pages
     # continue rotating and position tickers are loaded independently.
     MAX_MARKET_CACHE = 20_000
+    MAX_DURABLE_MARKET_CACHE = MARKET_CACHE_LIMIT
 
     def __init__(
         self, client, conn, *, short_batch: int = 8, sports_batch: int = 8,
@@ -100,6 +102,9 @@ class IncrementalMarketDiscovery:
         self._last_successful_page_at: str | None = None
         self._consecutive_page_failures = 0
         self._iteration = 0
+        self._durable_market_count_checked = 0.0
+        self._durable_market_count: int | None = None
+        self._refresh_durable_market_count(force=True)
         self._urgent_offset = 0
         self._slow_offset = 0
         self._announced_upcoming: set[str] = set()
@@ -139,6 +144,25 @@ class IncrementalMarketDiscovery:
         state.set_status(self.conn, "market_discovery_short_offset", str(self._short_offset))
         state.set_status(self.conn, "market_discovery_sports_offset", str(self._sports_offset))
         state.set_status(self.conn, "market_discovery_upcoming_cursor", self._upcoming_cursor or "")
+
+    def _refresh_durable_market_count(self, *, force: bool = False) -> int | None:
+        """Refresh the on-disk catalog count at a low cadence.
+
+        The scanner keeps the broad rotating feed in memory; the durable table
+        is only a bounded cache. A failed count read fails closed for new cache
+        writes, while existing rows can still receive status/result updates.
+        """
+        now = time.monotonic()
+        if not force and self._durable_market_count is not None and now - self._durable_market_count_checked < 300:
+            return self._durable_market_count
+        self._durable_market_count_checked = now
+        try:
+            self._durable_market_count = int(
+                self.conn.execute("SELECT COUNT(*) FROM markets").fetchone()[0]
+            )
+        except Exception:
+            self._durable_market_count = None
+        return self._durable_market_count
 
     def seed_from_storage(self, limit: int = 5000) -> int:
         """Warm the cache after a restart from already persisted open markets."""
@@ -280,8 +304,10 @@ class IncrementalMarketDiscovery:
                 continue
             self.market_cache[ticker] = market
             self._seen_at[ticker] = time.time()
-            # At 85% volume use fresh pages in-memory for discovery/trading but
-            # stop rewriting bulky raw market JSON until cleanup restores room.
+            # At 85% volume use fresh pages in-memory and stop raw cache
+            # writes. Independently cap the durable catalog: the public feed
+            # can rotate through far more markets than paper trading can use,
+            # and raw descriptions are not learning/accounting records.
             if not (self.storage_monitor and self.storage_monitor.collection_throttled):
                 stored = self.conn.execute(
                     "SELECT status,result,fetched_at FROM markets WHERE ticker=?", (ticker,),
@@ -300,8 +326,15 @@ class IncrementalMarketDiscovery:
                         or not stored["fetched_at"]
                         or str(stored["fetched_at"]) < stale_before
                     )
+                if persist_due and stored is None:
+                    durable_count = self._refresh_durable_market_count()
+                    if durable_count is None or durable_count >= self.MAX_DURABLE_MARKET_CACHE:
+                        counts["market_cache_write_skipped_capacity"] += 1
+                        continue
                 if persist_due:
                     upsert_market(self.conn, market, market["series_ticker"])
+                    if stored is None and self._durable_market_count is not None:
+                        self._durable_market_count += 1
                     counts["market_cache_persisted"] += 1
                 else:
                     counts["market_cache_write_skipped_unchanged"] += 1
