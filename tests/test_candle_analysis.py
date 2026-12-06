@@ -53,6 +53,94 @@ def test_recognizes_three_candle_patterns_and_trend_context():
     assert "three_white_soldiers" in soldiers["patterns"]
 
 
+def test_recognizes_requested_bearish_reversals_and_harami_patterns():
+    bearish_engulfing = _pattern_evidence([
+        bar(.40, .65, .39, .62), bar(.63, .64, .35, .38),
+    ])
+    assert "bearish_engulfing" in bearish_engulfing["patterns"]
+
+    inverted_hammer = _pattern_evidence([
+        bar(.60, .62, .48, .50), bar(.50, .62, .49, .51),
+    ])
+    assert "inverted_hammer" in inverted_hammer["patterns"]
+
+    hanging_man = _pattern_evidence([
+        bar(.40, .55, .39, .53), bar(.52, .54, .41, .52),
+    ])
+    assert "hanging_man" in hanging_man["patterns"]
+
+    shooting_star = _pattern_evidence([
+        bar(.40, .55, .39, .53), bar(.52, .65, .50, .53),
+    ])
+    assert "shooting_star" in shooting_star["patterns"]
+
+    spinning_top = _pattern_evidence([
+        bar(.40, .55, .39, .53), bar(.49, .55, .45, .51),
+    ])
+    assert "spinning_top" in spinning_top["patterns"]
+
+    bearish_harami = _pattern_evidence([
+        bar(.40, .62, .38, .60), bar(.55, .56, .49, .50),
+    ])
+    assert "bearish_harami" in bearish_harami["patterns"]
+
+
+def test_recognizes_evening_star_crows_marubozu_and_false_breakouts():
+    evening = _pattern_evidence([
+        bar(.50, .62, .49, .60), bar(.60, .61, .59, .601),
+        bar(.61, .63, .43, .44),
+    ])
+    assert "evening_star" in evening["patterns"]
+
+    crows = _pattern_evidence([
+        bar(.60, .62, .49, .50), bar(.51, .52, .45, .46),
+        bar(.47, .48, .41, .42),
+    ])
+    assert "three_black_crows" in crows["patterns"]
+
+    marubozu = _pattern_evidence([
+        bar(.40, .50, .40, .50), bar(.40, .50, .40, .50),
+    ])
+    assert "marubozu_bullish" in marubozu["patterns"]
+
+    base = [bar(.40, .50, .30, .42 + i * .001, i * 60) for i in range(6)]
+    false_up = _pattern_evidence(base + [bar(.45, .53, .34, .48, 6 * 60)])
+    assert "false_breakout_up" in false_up["patterns"]
+    false_down = _pattern_evidence(base + [bar(.36, .46, .25, .32, 6 * 60)])
+    assert "false_breakout_down" in false_down["patterns"]
+
+
+def test_recognizes_downside_breakout_and_uptrend_exhaustion():
+    prior = [bar(.40, .50, .30, .41 + i * .001, i * 60) for i in range(6)]
+    downside = _pattern_evidence(prior + [bar(.31, .35, .28, .29, 6 * 60)])
+    assert "breakout_down" in downside["patterns"]
+
+    closes = [0.30 + i * 0.01 for i in range(19)]
+    rows = [bar(value, value + 0.005, value - 0.005, value, i * 60)
+            for i, value in enumerate(closes)]
+    rows.append(bar(.48, .49, .44, .47, 19 * 60))
+    exhausted = _pattern_evidence(rows)
+    assert "bull_trend_exhaustion" in exhausted["patterns"]
+
+
+def test_recognizes_pullback_recovery_and_trend_continuations():
+    closes = [.30, .31, .32, .31, .33, .34]
+    uptrend = [bar(value, value + .01, value - .01, value, i * 60)
+               for i, value in enumerate(closes)]
+    uptrend[-1]["low"] = .30
+    up = _pattern_evidence(uptrend)
+    assert "uptrend_pullback_recovery" in up["patterns"]
+    assert "uptrend_continuation" in up["patterns"]
+
+    closes = [.70, .69, .68, .69, .67, .66]
+    downtrend = [bar(value, value + .01, value - .01, value, i * 60)
+                 for i, value in enumerate(closes)]
+    downtrend[-1]["high"] = .70
+    down = _pattern_evidence(downtrend)
+    assert "downtrend_pullback_rejection" in down["patterns"]
+    assert "downtrend_continuation" in down["patterns"]
+
+
 def test_aggregates_only_completed_well_covered_timeframes():
     start = 1_800_000_000
     rows = [bar(.4 + i * .0001, .41 + i * .0001, .39 + i * .0001,
