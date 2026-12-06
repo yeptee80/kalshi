@@ -101,13 +101,11 @@ class RiskManager:
                              }, sort_keys=True))
 
     def _reset_expired_daily_halt(self) -> None:
-        if not self.kill_switch_on():
-            return
-        reason = state.get_status(self.conn, "halt_reason", "") or ""
-        day = state.get_status(self.conn, "daily_loss_halt_day", "") or ""
-        if reason.startswith("daily loss") and day and day < today_utc():
-            state.set_status(self.conn, "kill_switch", "off")
-            state.set_status(self.conn, "halt_reason", "")
+        # Daily-loss halts remain latched across UTC day boundaries. A new day
+        # resets the P/L measurement window, but never proves that the original
+        # risk stop was spurious. Only the explicit, evidence-based stale-halt
+        # recovery below may clear a halt, and manual/risk halts remain latched.
+        return
 
     def refresh_expired_daily_halt(self) -> None:
         """Apply the normal next-day reset before engine gating decisions."""

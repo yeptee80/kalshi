@@ -253,7 +253,7 @@ def test_manual_kill_switch_remains_on_when_displayed_loss_is_below_limit(conn):
     assert state.get_status(conn, "kill_switch_trigger_type") == "risk_or_manual"
 
 
-def test_daily_loss_halt_resets_only_after_its_utc_day(conn):
+def test_legitimate_daily_loss_halt_remains_latched_after_its_utc_day(conn):
     import datetime as dt
     from kalshi_bot.execution.util import today_utc
 
@@ -265,8 +265,8 @@ def test_daily_loss_halt_resets_only_after_its_utc_day(conn):
 
     rm.refresh_expired_daily_halt()
 
-    assert state.get_status(conn, "kill_switch") == "off"
-    assert state.get_status(conn, "halt_reason") == ""
+    assert state.get_status(conn, "kill_switch") == "on"
+    assert state.get_status(conn, "halt_reason") == "daily loss limit breached"
 
 
 def test_attributed_daily_halt_with_114_error_clears_only_after_trigger_snapshot_proves_false(conn):
