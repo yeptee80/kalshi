@@ -1134,7 +1134,11 @@ class StorageMonitor:
         self.last_maintenance = time.monotonic()
         self.last_pressure_maintenance = 0.0
         self.maintenance_retry_after = 0.0
-        self.maintenance_enabled = False
+        # Run verified cache retention/compaction once a day.  Pressure
+        # maintenance remains gated at 75% volume use, and daily_maintenance
+        # validates an archived copy and critical accounting rows before its
+        # atomic replacement; a failure backs off for 24 hours.
+        self.maintenance_enabled = True
         self.last_usage = volume_usage(db_path)
         self.preventive_threshold = 75.0
         self.collection_throttle_threshold = 85.0
