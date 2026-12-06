@@ -291,7 +291,8 @@ CREATE TABLE IF NOT EXISTS bot_shadow_trades (
     market_result TEXT,
     hold_pnl REAL,
     status TEXT NOT NULL DEFAULT 'pending',
-    settled_at TEXT
+    settled_at TEXT,
+    market_close_time TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_shadow_signal_bucket
     ON bot_shadow_trades(strategy,ticker,side,signal_bucket);
@@ -328,6 +329,10 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     outcome_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_trade_outcomes)")}
     if "details_json" not in outcome_columns:
         conn.execute("ALTER TABLE bot_trade_outcomes ADD COLUMN details_json TEXT NOT NULL DEFAULT '{}'")
+        conn.commit()
+    shadow_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_shadow_trades)")}
+    if "market_close_time" not in shadow_columns:
+        conn.execute("ALTER TABLE bot_shadow_trades ADD COLUMN market_close_time TEXT")
         conn.commit()
     position_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_positions)")}
     if "entry_fee_remaining" not in position_columns:

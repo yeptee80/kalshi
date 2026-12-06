@@ -85,7 +85,10 @@ def observe_shadow_quotes(
         conn.commit()
 
 
-def settle_shadow_trades(conn: sqlite3.Connection, ticker: str, result: str) -> int:
+def settle_shadow_trades(
+    conn: sqlite3.Connection, ticker: str, result: str, *,
+    market_close_time: str | None = None,
+) -> int:
     """Resolve shadow holds when the venue publishes the market result."""
     result = str(result or "").lower()
     if result not in ("yes", "no", "void"):
@@ -105,8 +108,9 @@ def settle_shadow_trades(conn: sqlite3.Connection, ticker: str, result: str) -> 
             payout = 1.0 if row["side"] == result else 0.0
             hold_pnl = payout - float(row["entry_price"]) - float(row["entry_fee"])
         conn.execute(
-            "UPDATE bot_shadow_trades SET market_result=?,hold_pnl=?,status='settled',settled_at=? WHERE id=?",
-            (result, hold_pnl, settled_at, row["id"]),
+            "UPDATE bot_shadow_trades SET market_result=?,hold_pnl=?,status='settled',settled_at=?,"
+            "market_close_time=? WHERE id=?",
+            (result, hold_pnl, settled_at, market_close_time, row["id"]),
         )
     conn.commit()
     return len(rows)

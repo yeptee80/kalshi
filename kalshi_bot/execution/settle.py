@@ -331,7 +331,10 @@ async def settle_open_positions(
         # Observation/learning sidecars must never prevent a real paper
         # position from being settled if their own persistence has a problem.
         try:
-            settled_shadow = settle_shadow_trades(conn, ticker, result)
+            settled_shadow = settle_shadow_trades(
+                conn, ticker, result,
+                market_close_time=market.get("close_time") or market.get("expiration_time"),
+            )
         except Exception:
             settled_shadow = 0
             log.exception("settle: shadow observation update failed for %s", ticker)
