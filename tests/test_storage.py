@@ -169,6 +169,27 @@ def test_market_cache_limit_keeps_15m_and_all_accounting_or_learning_dependencie
     conn.close()
 
 
+def test_market_cache_pruning_uses_batched_eviction_for_legacy_catalog(tmp_path: Path):
+    conn = state.connect(tmp_path / "large-cache.db")
+    now = dt.datetime.now(dt.UTC).isoformat()
+    conn.executemany(
+        "INSERT INTO markets(ticker,series_ticker,status,fetched_at,volume) VALUES(?,?,?,?,?)",
+        ((f"KX-LEGACY-{index:05d}", "KXOTHER", "open", now, float(index))
+         for index in range(2_250)),
+    )
+    conn.commit()
+    from kalshi_bot.storage import _prune_market_cache
+
+    existing = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    removed = _prune_market_cache(conn, existing, keep=1_000)
+
+    assert removed == 1_250
+    assert conn.execute("SELECT COUNT(*) FROM markets").fetchone()[0] == 1_000
+    assert conn.execute("SELECT COUNT(*) FROM sqlite_temp_master WHERE name LIKE 'market_cache_%'").fetchone()[0] == 0
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    conn.close()
+
+
 def test_verified_recovery_archive_rotation_keeps_only_selected_backup(tmp_path: Path):
     from kalshi_bot.storage import _rotate_verified_archives
 

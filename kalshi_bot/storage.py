@@ -171,25 +171,39 @@ def _prune_market_cache(conn: sqlite3.Connection, existing: set[str], *, keep: i
     conn.execute("DELETE FROM market_cache_protected")
     conn.executemany("INSERT OR IGNORE INTO market_cache_protected(ticker) VALUES(?)",
                      ((ticker,) for ticker in protected))
+    # Compute the ranked keep-set and eviction list once. Re-running a full
+    # ORDER BY over a legacy 800k+ row cache for every 500 deletes can make
+    # startup appear hung due to excessive repeated full-table work.
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS market_cache_keep (ticker TEXT PRIMARY KEY)")
+    conn.execute("DELETE FROM market_cache_keep")
+    conn.execute(
+        "INSERT OR IGNORE INTO market_cache_keep(ticker) "
+        "SELECT ticker FROM markets ORDER BY "
+        "CASE WHEN upper(COALESCE(series_ticker,'')) LIKE '%15M' THEN 0 ELSE 1 END, "
+        "COALESCE(fetched_at,'') DESC, COALESCE(volume,0) DESC, ticker LIMIT ?",
+        (max(1, int(keep)),),
+    )
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS market_cache_evict (ticker TEXT PRIMARY KEY)")
+    conn.execute("DELETE FROM market_cache_evict")
+    conn.execute(
+        "INSERT OR IGNORE INTO market_cache_evict(ticker) "
+        "SELECT ticker FROM markets WHERE ticker NOT IN (SELECT ticker FROM market_cache_keep) "
+        "AND ticker NOT IN (SELECT ticker FROM market_cache_protected)"
+    )
     # Prune in bounded transactions so even a legacy cache with hundreds of
     # thousands of rows cannot create a second volume-sized WAL file.
     removed = 0
     while True:
-        rows = conn.execute(
-            "SELECT ticker FROM markets WHERE ticker NOT IN ("
-            "SELECT ticker FROM markets ORDER BY "
-            "CASE WHEN upper(COALESCE(series_ticker,'')) LIKE '%15M' THEN 0 ELSE 1 END, "
-            "COALESCE(fetched_at,'') DESC, COALESCE(volume,0) DESC, ticker LIMIT ?) "
-            "AND NOT EXISTS (SELECT 1 FROM market_cache_protected p WHERE p.ticker=markets.ticker) "
-            "ORDER BY COALESCE(fetched_at,'') ASC LIMIT 500",
-            (max(1, int(keep)),),
-        ).fetchall()
+        rows = conn.execute("SELECT ticker FROM market_cache_evict LIMIT 500").fetchall()
         if not rows:
             break
         tickers = [str(row[0]) for row in rows]
         placeholders = ",".join("?" for _ in tickers)
         removed += _delete_rows(conn, f"DELETE FROM markets WHERE ticker IN ({placeholders})", tuple(tickers))
+        conn.executemany("DELETE FROM market_cache_evict WHERE ticker=?", ((ticker,) for ticker in tickers))
         conn.commit()
+    conn.execute("DROP TABLE market_cache_evict")
+    conn.execute("DROP TABLE market_cache_keep")
     conn.execute("DROP TABLE market_cache_protected")
     return removed
 
