@@ -88,9 +88,12 @@ CREATE TABLE IF NOT EXISTS collector_state (
 def connect(db_path: Path | None = None) -> sqlite3.Connection:
     path = db_path or DB_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA journal_size_limit=16777216")
+    conn.execute("PRAGMA wal_autocheckpoint=1000")
     conn.executescript(SCHEMA)
     return conn
 

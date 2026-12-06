@@ -89,8 +89,17 @@ class IncrementalMarketDiscovery:
         self._urgent_offset = 0
         self._slow_offset = 0
         self._announced_upcoming: set[str] = set()
+        self._last_error_log: dict[str, float] = {}
         self.report: dict = {"cache_markets": 0, "short_series": 0, "sports_series": 0}
         self.seed_from_storage()
+
+    def _log_error_once_per_minute(self, key: str, level: str, message: str,
+                                   *args, exc_info: bool = False) -> None:
+        now = time.monotonic()
+        if now - self._last_error_log.get(key, 0.0) < 60:
+            return
+        self._last_error_log[key] = now
+        getattr(log, level)(message, *args, exc_info=exc_info)
 
     def _load_cursor_map(self, key: str, *, tuple_key: bool = False) -> dict:
         try:
@@ -292,7 +301,9 @@ class IncrementalMarketDiscovery:
                     # A cursor rejected by the API must not pin BTC/ETH or a
                     # rotating series on the same failing page forever.
                     self._series_cursors.pop((ticker, status), None)
-                    log.warning("priority series scan failed for %s (%s)", ticker, type(exc).__name__)
+                    self._log_error_once_per_minute(f"priority:{ticker}", "warning",
+                                                    "priority series scan failed for %s (%s)",
+                                                    ticker, type(exc).__name__)
 
         others = [ticker for ticker in self._short_series if ticker not in REQUIRED_FIFTEEN_MINUTE_SERIES]
         if others:
@@ -309,7 +320,9 @@ class IncrementalMarketDiscovery:
                         counts[f"request_error:{type(exc).__name__}"] += 1
                         self._page_failed(exc)
                         self._series_cursors.pop((ticker, status), None)
-                        log.warning("15-minute series scan failed for %s (%s)", ticker, type(exc).__name__)
+                        self._log_error_once_per_minute(f"short:{ticker}", "warning",
+                                                        "15-minute series scan failed for %s (%s)",
+                                                        ticker, type(exc).__name__)
         self._save_cursors()
         return counts
 
@@ -341,7 +354,9 @@ class IncrementalMarketDiscovery:
                 counts[f"request_error:{type(exc).__name__}"] += 1
                 self._page_failed(exc)
                 self._sports_cursors.pop(ticker, None)
-                log.warning("rotating sports scan failed for %s (%s)", ticker, type(exc).__name__)
+                self._log_error_once_per_minute(f"sports:{ticker}", "warning",
+                                                "rotating sports scan failed for %s (%s)",
+                                                ticker, type(exc).__name__)
         self._save_cursors()
         return counts
 
@@ -365,7 +380,9 @@ class IncrementalMarketDiscovery:
             self._page_failed(exc)
             state.set_status(self.conn, "market_discovery_cursor", "")
             counts[f"request_error:{type(exc).__name__}"] += 1
-            log.warning("rotating broad market scan failed (%s); cursor reset", type(exc).__name__)
+            self._log_error_once_per_minute("broad", "warning",
+                                            "rotating broad market scan failed (%s); cursor reset",
+                                            type(exc).__name__)
         return counts
 
     async def _scan_global_upcoming(self) -> Counter:
@@ -391,7 +408,8 @@ class IncrementalMarketDiscovery:
             self._page_failed(exc)
             state.set_status(self.conn, "market_discovery_upcoming_cursor", "")
             counts[f"request_error:{type(exc).__name__}"] += 1
-            log.warning("upcoming market scan failed (%s)", type(exc).__name__)
+            self._log_error_once_per_minute("upcoming", "warning",
+                                            "upcoming market scan failed (%s)", type(exc).__name__)
         return counts
 
     def _prune(self) -> None:
@@ -421,7 +439,9 @@ class IncrementalMarketDiscovery:
                     self._catalog_retry_at = time.monotonic() + min(
                         15 * 60, 15 * (2 ** (self._catalog_failures - 1)),
                     )
-                    log.exception("market series catalog refresh failed; continuing priority scans")
+                    self._log_error_once_per_minute("catalog", "exception",
+                                                    "market series catalog refresh failed; continuing priority scans",
+                                                    exc_info=True)
                 counts.update(await self._scan_priority())
                 counts.update(await self._scan_sports_rotation())
                 counts.update(await self._scan_global_page())
@@ -429,7 +449,9 @@ class IncrementalMarketDiscovery:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                log.exception("incremental market discovery iteration failed")
+                self._log_error_once_per_minute("iteration", "exception",
+                                                "incremental market discovery iteration failed",
+                                                exc_info=True)
                 self.report["last_error"] = type(exc).__name__
                 counts[f"iteration_error:{type(exc).__name__}"] += 1
             self._prune()

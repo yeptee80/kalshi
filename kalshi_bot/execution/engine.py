@@ -335,27 +335,37 @@ class ExecutionEngine:
             try:
                 metrics = self.storage_monitor.observe()
                 now = time.monotonic()
-                if metrics["used_percent"] >= self.storage_monitor.preventive_threshold and now - self.storage_monitor.last_maintenance >= 24 * 3600:
+                preventive_due = (
+                    metrics["used_percent"] >= self.storage_monitor.preventive_threshold
+                    and now - self.storage_monitor.last_pressure_maintenance >= 6 * 3600
+                )
+                daily_due = now - self.storage_monitor.last_maintenance >= 24 * 3600
+                if preventive_due or daily_due:
                     self.storage_monitor.last_maintenance = now
-                    def maintain_database():
-                        maintenance_conn = sqlite3.connect(DB_PATH, timeout=3)
-                        try:
-                            maintenance_conn.execute("PRAGMA busy_timeout=3000")
-                            result = storage.apply_retention(maintenance_conn)
-                            maintenance_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                            return result
-                        finally:
-                            maintenance_conn.close()
+                    if preventive_due:
+                        self.storage_monitor.last_pressure_maintenance = now
                     try:
-                        removed = await asyncio.to_thread(maintain_database)
+                        maintenance = await asyncio.to_thread(storage.daily_maintenance, DB_PATH)
                         log.warning("daily storage maintenance at %.2f%% volume use: %s",
-                                    metrics["used_percent"], removed)
+                                    metrics["used_percent"], maintenance)
                         self.storage_monitor.note_write_success()
                     except sqlite3.Error as exc:
+                        self.storage_monitor.last_maintenance = time.monotonic() - 23 * 3600
+                        if preventive_due:
+                            self.storage_monitor.last_pressure_maintenance = time.monotonic() - 5 * 3600
                         if self.storage_monitor.note_write_failure(exc):
                             pass
                         else:
                             log.error("daily storage maintenance database error (%s); will retry next day",
+                                      type(exc).__name__)
+                    except OSError as exc:
+                        self.storage_monitor.last_maintenance = time.monotonic() - 23 * 3600
+                        if preventive_due:
+                            self.storage_monitor.last_pressure_maintenance = time.monotonic() - 5 * 3600
+                        if self.storage_monitor.note_write_failure(exc):
+                            pass
+                        else:
+                            log.error("daily storage backup/maintenance failed (%s); retrying within an hour",
                                       type(exc).__name__)
                 if now - self.storage_monitor.last_report_log >= 300:
                     state.set_status(self.conn, "storage_usage", json.dumps(metrics, sort_keys=True))

@@ -333,16 +333,16 @@ def apply_retention(conn: sqlite3.Connection) -> dict:
     return removed
 
 
-def _backup_to_temp(db_path: Path) -> tuple[Path, Path, int]:
+def _backup_to_temp(db_path: Path, *, label: str = "pre-maintenance") -> tuple[Path, Path, int]:
     """Create and integrity-check a compressed pre-maintenance SQLite backup."""
     db_bytes = db_path.stat().st_size
     temp_root = Path(tempfile.gettempdir())
     free_bytes = shutil.disk_usage(temp_root).free
     if free_bytes < max(64 * 1024 * 1024, int(db_bytes * 1.2)):
         raise OSError(f"insufficient temporary space for verified database backup ({free_bytes} free, {db_bytes} database)")
-    stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
-    raw = temp_root / f"kalshi-pre-maintenance-{stamp}.sqlite3"
-    archive = temp_root / f"kalshi-pre-maintenance-{stamp}.sqlite3.gz"
+    stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%S") + f"-{time.time_ns() % 1_000_000_000:09d}"
+    raw = temp_root / f"kalshi-{label}-{stamp}.sqlite3"
+    archive = temp_root / f"kalshi-{label}-{stamp}.sqlite3.gz"
     source = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
     target = sqlite3.connect(raw, timeout=30)
     try:
@@ -367,6 +367,70 @@ def _backup_to_temp(db_path: Path) -> tuple[Path, Path, int]:
         archive.unlink(missing_ok=True)
         raise
     return raw, archive, db_bytes
+
+
+def _persist_verified_archive(archive: Path, backup_dir: Path) -> Path:
+    """Copy a gzip backup atomically and verify the full compressed stream."""
+    backup_dir.mkdir(exist_ok=True)
+    persistent = backup_dir / archive.name
+    staged = backup_dir / (archive.name + ".partial")
+    try:
+        shutil.copy2(archive, staged)
+        with gzip.open(staged, "rb") as reader:
+            while reader.read(4 * 1024 * 1024):
+                pass
+        os.replace(staged, persistent)
+    except Exception:
+        staged.unlink(missing_ok=True)
+        raise
+    return persistent
+
+
+def daily_maintenance(db_path: Path) -> dict:
+    """Verify a backup, then apply daily retention and checkpoint the live DB."""
+    if not db_path.exists():
+        return {"status": "no_database", "removed": {}}
+    raw, archive, backed_up_bytes = _backup_to_temp(db_path, label="daily-maintenance")
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        removed = apply_retention(conn)
+        check = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        if check != "ok":
+            raise sqlite3.DatabaseError(f"database integrity check failed after retention: {check}")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except Exception:
+        # Keep the verified archive in /tmp so an operator can recover it if
+        # daily maintenance fails after any cache deletion has committed.
+        raise
+    finally:
+        conn.close()
+
+    backup_location = "temporary_only"
+    usage = volume_usage(db_path)
+    if usage["free_bytes"] > archive.stat().st_size + int(usage["total_bytes"] * 0.10):
+        backup_dir = db_path.parent / "backups"
+        try:
+            persistent = _persist_verified_archive(archive, backup_dir)
+            backup_location = str(persistent)
+        except OSError:
+            backup_location = "temporary_only"
+        # Keep a single compressed daily snapshot; the new verified copy is
+        # durable before older copies are removed.
+        for previous in backup_dir.glob("kalshi-daily-maintenance-*.sqlite3.gz"):
+            if previous != persistent:
+                previous.unlink(missing_ok=True)
+        archive.unlink(missing_ok=True)
+    for previous in Path(tempfile.gettempdir()).glob("kalshi-daily-maintenance-*.sqlite3.gz"):
+        if previous != archive:
+            previous.unlink(missing_ok=True)
+    raw.unlink(missing_ok=True)
+    return {
+        "status": "maintained", "database_bytes_backed_up": backed_up_bytes,
+        "backup_archive_bytes": archive.stat().st_size if archive.exists() else 0,
+        "backup_location": backup_location, "removed": removed,
+        "usage_after": volume_usage(db_path),
+    }
 
 
 def _verify_critical_rows(conn: sqlite3.Connection, expected: dict) -> None:
@@ -535,10 +599,11 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
         final_usage = volume_usage(db_path)
         if final_usage["free_bytes"] > archive.stat().st_size + int(final_usage["total_bytes"] * 0.10):
             backup_dir = db_path.parent / "backups"
-            backup_dir.mkdir(exist_ok=True)
-            persistent = backup_dir / archive.name
-            shutil.copy2(archive, persistent)
-            archive_status = str(persistent)
+            try:
+                persistent = _persist_verified_archive(archive, backup_dir)
+                archive_status = str(persistent)
+            except OSError as exc:
+                log.error("could not retain verified recovery archive on Railway volume (%s); keeping ephemeral backup", type(exc).__name__)
         usage_after = volume_usage(db_path)
         final_conn = sqlite3.connect(db_path)
         try:
@@ -579,7 +644,8 @@ class StorageMonitor:
         self.write_failed = False
         self.last_error_log = 0.0
         self.last_report_log = 0.0
-        self.last_maintenance = 0.0
+        self.last_maintenance = time.monotonic()
+        self.last_pressure_maintenance = 0.0
         self.last_usage = volume_usage(db_path)
         self.preventive_threshold = 75.0
         self.collection_throttle_threshold = 85.0

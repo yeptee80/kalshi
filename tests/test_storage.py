@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 
 from kalshi_bot.execution import state
-from kalshi_bot.storage import apply_retention, startup_recovery
+from kalshi_bot.storage import apply_retention, daily_maintenance, startup_recovery
 
 
 def test_retention_preserves_paper_accounting_and_learning(tmp_path: Path):
@@ -118,6 +118,15 @@ def test_storage_monitor_thresholds_and_disk_full_latch(tmp_path: Path, monkeypa
     assert monitor.write_failed is False
 
 
+def test_sqlite_connections_bound_lock_wait_and_wal_growth(tmp_path: Path):
+    conn = state.connect(tmp_path / "pragmas.db")
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+    assert conn.execute("PRAGMA journal_size_limit").fetchone()[0] == 16 * 1024 * 1024
+    assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 1000
+    conn.close()
+
+
 def test_startup_recovery_backs_up_compacts_and_preserves_ledger(tmp_path: Path):
     db_path = tmp_path / "data" / "kalshi.db"
     db_path.parent.mkdir()
@@ -139,5 +148,32 @@ def test_startup_recovery_backs_up_compacts_and_preserves_ledger(tmp_path: Path)
     try:
         assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert check.execute("SELECT amount FROM bot_cash_ledger").fetchone()[0] == -4.25
+    finally:
+        check.close()
+
+
+def test_daily_maintenance_verifies_backup_before_pruning_and_keeps_accounting(tmp_path: Path):
+    db_path = tmp_path / "daily" / "kalshi.db"
+    db_path.parent.mkdir()
+    conn = state.connect(db_path)
+    from kalshi_bot.data.store import SCHEMA
+    conn.executescript(SCHEMA)
+    old = dt.datetime.now(dt.UTC) - dt.timedelta(days=4)
+    conn.execute("INSERT INTO candles VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                 ("KXRAW", 1, int(old.timestamp()), .3, .4, .2, .35, .32, .3, .4, 5, 10))
+    conn.execute("INSERT INTO bot_cash_ledger(ts,mode,ticker,kind,amount) VALUES(?,?,?,?,?)",
+                 (old.isoformat(), "paper", "KXHISTORY", "settlement", 12.5))
+    conn.commit()
+    conn.close()
+
+    report = daily_maintenance(db_path)
+    assert report["status"] == "maintained"
+    assert report["removed"]["candles:age"] == 1
+    assert Path(report["backup_location"]).exists()
+    check = sqlite3.connect(db_path)
+    try:
+        assert check.execute("SELECT amount FROM bot_cash_ledger").fetchone()[0] == 12.5
+        assert check.execute("SELECT COUNT(*) FROM candles").fetchone()[0] == 0
+        assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     finally:
         check.close()
