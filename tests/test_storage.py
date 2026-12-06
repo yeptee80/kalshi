@@ -220,7 +220,7 @@ def test_storage_monitor_thresholds_and_disk_full_latch(tmp_path: Path, monkeypa
     assert monitor.collection_throttled is True
     monitor.last_usage = dict(usages)
     monitor.last_pressure_maintenance = 0.0
-    assert monitor.maintenance_due(now=30 * 60) == (False, False)
+    assert monitor.maintenance_due(now=30 * 60) == (True, False)
     usages.update(used_percent=90.0, used_bytes=900)
     assert monitor.observe()["entries_blocked"] is True
     full = sqlite3.OperationalError("database or disk is full")
@@ -420,9 +420,10 @@ def test_startup_health_check_is_read_only_and_reconciles_cash(tmp_path: Path):
     assert db_path.stat().st_size == before_bytes
 
 
-def test_storage_monitor_disables_automatic_compaction_by_default(tmp_path: Path):
+def test_storage_monitor_schedules_verified_daily_maintenance(tmp_path: Path):
     monitor = StorageMonitor(tmp_path / "not-created.db")
-    assert monitor.maintenance_due(now=10**9) == (False, False)
+    assert monitor.maintenance_due(now=monitor.last_maintenance + 24 * 3600 - 1) == (False, False)
+    assert monitor.maintenance_due(now=monitor.last_maintenance + 24 * 3600) == (False, True)
 
 
 def test_startup_health_check_refuses_missing_database(tmp_path: Path):
