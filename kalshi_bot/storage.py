@@ -537,7 +537,9 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
             conn = None
             return {"status": "healthy", "usage_before": usage_before, "database_before": before}
         # Never perform destructive retention without a verified pre-maintenance copy.
-        backup_db, archive, backed_up_bytes = _backup_to_temp(\n            db_path, allow_raw_copy_fallback=True\n        )
+        backup_db, archive, backed_up_bytes = _backup_to_temp(
+            db_path, allow_raw_copy_fallback=True
+        )
         backup_check = sqlite3.connect(backup_db)
         backup_check.row_factory = sqlite3.Row
         try:
