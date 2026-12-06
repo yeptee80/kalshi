@@ -800,7 +800,7 @@ def test_exit_thresholds_adapt_to_remaining_upside_volatility_and_expiration():
 
     expensive = adaptive_exit_thresholds(0.93, None, [], learned_activation=0.20, learned_giveback=0.05)
     ordinary = adaptive_exit_thresholds(0.50, None, [], learned_activation=0.20, learned_giveback=0.05)
-    assert expensive["activation_net_per_contract"] < 0.20
+    assert expensive["activation_net_per_contract"] == pytest.approx(0.20)
     assert expensive["remaining_upside_after_fees"] < ordinary["remaining_upside_after_fees"]
     assert ordinary["activation_net_per_contract"] == pytest.approx(0.20)
 
@@ -809,5 +809,17 @@ def test_exit_thresholds_adapt_to_remaining_upside_volatility_and_expiration():
     near_expiry = adaptive_exit_thresholds(0.50, 30, [0.05, 0.12, 0.04, 0.13],
                                            learned_activation=0.20, learned_giveback=0.05)
     assert volatile["giveback_net_per_contract"] > 0.05
-    assert near_expiry["activation_net_per_contract"] <= 0.02
+    assert near_expiry["activation_net_per_contract"] == pytest.approx(0.20)
     assert near_expiry["giveback_net_per_contract"] <= 0.02
+
+
+def test_reversal_and_limited_upside_do_not_lower_trailing_activation():
+    from kalshi_bot.execution.paper import adaptive_exit_thresholds
+
+    reversal = adaptive_exit_thresholds(
+        0.83, None, [], learned_activation=0.20, learned_giveback=0.05,
+        reversal_pressure=0.9,
+    )
+    assert reversal["remaining_upside_after_fees"] < 0.20
+    assert reversal["activation_net_per_contract"] == pytest.approx(0.20)
+    assert reversal["giveback_net_per_contract"] < 0.05
