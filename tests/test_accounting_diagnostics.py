@@ -127,6 +127,28 @@ def test_fill_ledger_is_independently_reconciled_and_closes_entry_gate(tmp_path)
     conn.close()
 
 
+
+def test_nontrailing_exit_reasons_reconcile_as_cash_inflows(tmp_path):
+    from kalshi_bot.execution.engine import _refresh_accounting_gate
+
+    conn = state.connect(tmp_path / "exit-reasons.db")
+    executor = PaperExecutor(NoNetworkClient(), conn, starting_cash=1000.0)
+    executor._fill("KXEXIT", "yes", 10, 0.40, "test", taker=True)
+    exit_fee = 0.03
+    state.record_paper_fill_and_cash(
+        conn, ticker="KXEXIT", strategy="test_loss_protection_exit", side="no",
+        contracts=10, price=0.70, fee=exit_fee, order_id="loss-protection-close",
+        cash_delta=10 * 0.70 - exit_fee, signed_yes_contracts=-10, yes_price=0.70,
+    )
+    cash = state.recover_paper_cash(conn, 1000.0)
+
+    report = _refresh_accounting_gate(conn, cash)
+
+    assert report["cash_flow_reconciliation"]["ok"] is True
+    assert report["cash_flow_reconciliation"]["mismatches"] == []
+    assert state.get_status(conn, "paper_accounting_halt") == "off"
+    conn.close()
+
 def test_atomic_partial_exit_tracks_remaining_entry_fees_and_learning(tmp_path):
     conn = state.connect(tmp_path / "fee-basis.db")
     executor = PaperExecutor(NoNetworkClient(), conn, starting_cash=1000.0)
