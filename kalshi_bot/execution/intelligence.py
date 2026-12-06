@@ -16,11 +16,16 @@ from typing import Any
 
 from kalshi_bot.execution import state
 from kalshi_bot.execution.util import Book
+from kalshi_bot.strategies.candle_analysis import analyze_candles
 
 FEATURE_NAMES = ("mid", "spread", "depth_imbalance", "microprice_delta",
                  "momentum_3", "momentum_10", "realized_volatility", "reversal",
                  "volume_log", "liquidity_log", "spot_threshold_distance_pct",
-                 "strategy_probability")
+                 "strategy_probability", "candle_bullish_score", "candle_bearish_score",
+                 "candle_rsi_14", "candle_macd_histogram", "candle_ma_trend_strength",
+                 "candle_support_distance", "candle_resistance_distance", "candle_volume_ratio",
+                 "spot_candle_bullish_score", "spot_candle_bearish_score", "spot_rsi_14",
+                 "spot_macd_histogram", "spot_ma_trend_strength")
 MODEL_MIN_SAMPLES = 100
 MODEL_MIN_VALIDATION = 20
 
@@ -31,7 +36,11 @@ def _clamp(value: float, low: float, high: float) -> float:
 
 def extract_market_features(book: Book, candles: list[dict], *, observed_at: float,
                             spot: float | None = None, market_volume: float = 0.0,
-                            threshold: float | None = None) -> dict[str, Any]:
+                            threshold: float | None = None,
+                            underlying_candles: list[dict] | None = None,
+                            candle_interval_minutes: int = 1,
+                            underlying_interval_minutes: int = 1,
+                            category: str = "unknown") -> dict[str, Any]:
     """Derive bounded book/candle features and an explicit data-quality result."""
     bid, ask = book.best_bid, book.best_ask
     bid_depth = sum(max(0.0, size) for _, size in book.bids[:5])
@@ -60,6 +69,13 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
             reversal = 0.0
     candle_age = (max(0.0, observed_at - float(candles[-1].get("end_ts", 0)))
                   if candles else None)
+    candle_report = analyze_candles(
+        candles, observed_at=observed_at, base_minutes=candle_interval_minutes,
+    )
+    underlying_report = analyze_candles(
+        underlying_candles or [], observed_at=observed_at,
+        base_minutes=underlying_interval_minutes,
+    )
     reasons = []
     if not both_sides:
         reasons.append("two_sided_book_missing")
@@ -92,6 +108,19 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
         "spot_threshold_distance_pct": ((spot - threshold) / threshold
                                          if spot is not None and threshold else None),
         "strategy_probability": None,
+        "candle_bullish_score": candle_report["bullish_score"],
+        "candle_bearish_score": candle_report["bearish_score"],
+        "candle_rsi_14": candle_report["rsi_14"],
+        "candle_macd_histogram": candle_report["macd_histogram"],
+        "candle_ma_trend_strength": candle_report["ma_trend_strength"],
+        "candle_support_distance": candle_report["support_distance"],
+        "candle_resistance_distance": candle_report["resistance_distance"],
+        "candle_volume_ratio": candle_report["volume_ratio"],
+        "spot_candle_bullish_score": underlying_report["bullish_score"],
+        "spot_candle_bearish_score": underlying_report["bearish_score"],
+        "spot_rsi_14": underlying_report["rsi_14"],
+        "spot_macd_histogram": underlying_report["macd_histogram"],
+        "spot_ma_trend_strength": underlying_report["ma_trend_strength"],
     }
     return {
         **values,
@@ -105,6 +134,11 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
         "observation_allowed": observation_allowed,
         "entry_allowed": entry_allowed,
         "rejection_reasons": reasons,
+        "candlestick_context": {
+            "category": str(category or "unknown"),
+            "market": candle_report,
+            "underlying": underlying_report,
+        },
     }
 
 
@@ -118,6 +152,7 @@ def record_feature_sample(conn: sqlite3.Connection, ticker: str, features: dict,
         return
     stamp = observed_at or datetime.fromtimestamp(float(features["observed_at"]), UTC).isoformat()
     values = {name: features.get(name) for name in FEATURE_NAMES}
+    values["__context"] = features.get("candlestick_context") or {}
     conn.execute(
         "INSERT OR IGNORE INTO bot_market_feature_samples(ticker,observed_at,features_json,result,resolved_at) "
         "VALUES(?,?,?,NULL,NULL)", (ticker, stamp, json.dumps(values, sort_keys=True)),
@@ -144,7 +179,14 @@ def _vector(payload: str | dict) -> list[float]:
                 "microprice_delta": 0.0, "momentum_3": 0.0,
                 "momentum_10": 0.0, "realized_volatility": 0.0, "reversal": 0.0,
                 "volume_log": 0.0, "liquidity_log": 0.0,
-                "spot_threshold_distance_pct": 0.0, "strategy_probability": 0.5}
+                "spot_threshold_distance_pct": 0.0, "strategy_probability": 0.5,
+                "candle_bullish_score": 0.0, "candle_bearish_score": 0.0,
+                "candle_rsi_14": 50.0, "candle_macd_histogram": 0.0,
+                "candle_ma_trend_strength": 0.0, "candle_support_distance": 0.0,
+                "candle_resistance_distance": 0.0, "candle_volume_ratio": 1.0,
+                "spot_candle_bullish_score": 0.0, "spot_candle_bearish_score": 0.0,
+                "spot_rsi_14": 50.0, "spot_macd_histogram": 0.0,
+                "spot_ma_trend_strength": 0.0}
     out = []
     for key in FEATURE_NAMES:
         value = row.get(key)
@@ -366,6 +408,7 @@ def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, 
     # and minute buckets; exclude outcomes that disagree with the venue cache.
     shadow_rows = conn.execute(
         "SELECT t.ticker,t.side,t.fair_value,t.entry_price,t.created_at,t.market_result,"
+        "t.market_context_json,"
         "t.settled_at,t.market_close_time,m.result AS cached_result,m.status AS cached_status,"
         "m.close_time,m.expiration_time "
         "FROM bot_shadow_trades t LEFT JOIN markets m ON m.ticker=t.ticker "
@@ -401,6 +444,16 @@ def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, 
                 continue
             yes_price = entry_price if side == "yes" else 1.0 - entry_price
             features = {name: None for name in FEATURE_NAMES}
+            try:
+                context = json.loads(row["market_context_json"] or "{}")
+                features.update(context.get("features") or {})
+                candle_context = context.get("candlestick_context") or {}
+                if candle_context:
+                    features["__context"] = {"market": candle_context.get("market") or {},
+                                              "underlying": candle_context.get("underlying") or {},
+                                              "category": candle_context.get("category", "unknown")}
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
             features["mid"] = yes_price
             features["strategy_probability"] = fair_value
             features["__result"] = result
@@ -418,8 +471,34 @@ def market_feature_report(conn: sqlite3.Connection) -> dict:
     legacy = conn.execute(
         "SELECT COUNT(*) FROM bot_settlements WHERE mode='paper' AND result IN ('yes','no')"
     ).fetchone()[0]
+    pattern_stats: dict[str, dict[str, int]] = {}
+    rows = conn.execute(
+        "SELECT features_json,result FROM bot_market_feature_samples WHERE result IN ('yes','no')"
+    ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(row["features_json"] or "{}")
+            context = payload.get("__context") or {}
+            market = context.get("market") or {}
+            by_timeframe = market.get("by_timeframe") or {}
+            for timeframe, frame in by_timeframe.items():
+                for pattern in frame.get("patterns") or []:
+                    key = f"{timeframe}m:{pattern}"
+                    item = pattern_stats.setdefault(key, {"samples": 0, "directional_hits": 0})
+                    item["samples"] += 1
+                    lower = pattern.lower()
+                    direction = 1 if any(term in lower for term in ("bullish", "morning", "hammer", "breakout_up", "pullback_recovery", "continuation")) else -1 if any(term in lower for term in ("bearish", "evening", "shooting", "hanging", "crows", "breakout_down", "pullback_rejection", "exhaustion")) else 0
+                    if direction and ((row["result"] == "yes") == (direction > 0)):
+                        item["directional_hits"] += 1
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
     return {"feature_markets_recorded": int(total), "resolved_feature_markets": int(labeled),
             "verified_legacy_settlement_markets": int(legacy),
             "resolved_training_markets": len(training_samples_from_database(conn)),
-            "minimum_model_samples": MODEL_MIN_SAMPLES}
+            "minimum_model_samples": MODEL_MIN_SAMPLES,
+            "candlestick_learning": {
+                key: {**value, "directional_hit_rate": round(value["directional_hits"] / value["samples"], 4)
+                      if value["samples"] else None}
+                for key, value in sorted(pattern_stats.items())
+            }}
 

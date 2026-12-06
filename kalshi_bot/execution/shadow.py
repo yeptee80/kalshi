@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import sqlite3
 
 from kalshi_bot.backtest.fees import taker_fee
@@ -23,6 +24,7 @@ def record_shadow_signal(
     observed_at: dt.datetime,
     acted: bool = False,
     skip_reason: str = "shadow only",
+    market_context: dict | None = None,
 ) -> bool:
     """Store one unit-sized hypothetical trade per strategy/market/minute."""
     if signal.side not in ("yes", "no"):
@@ -31,17 +33,32 @@ def record_shadow_signal(
         entry_price = None
     bucket = int(observed_at.timestamp()) // 60
     fee = taker_fee(float(entry_price), 1.0) if entry_price is not None else 0.0
+    context = market_context or {}
+    context_json = "{}"
+    if context:
+        context_json = json.dumps({
+            "candlestick_context": context.get("candlestick_context") or {},
+            "features": {key: context.get(key) for key in (
+                "candle_bullish_score", "candle_bearish_score", "candle_rsi_14",
+                "candle_macd_histogram", "candle_ma_trend_strength",
+                "spot_candle_bullish_score", "spot_candle_bearish_score",
+                "spot_rsi_14", "spot_macd_histogram", "spot_ma_trend_strength",
+            )},
+        }, sort_keys=True, separators=(",", ":"))
     existing = conn.execute(
         "SELECT 1 FROM bot_shadow_trades WHERE strategy=? AND ticker=? AND side=? AND signal_bucket=?",
         (signal.strategy or "unknown", signal.ticker, signal.side, bucket),
     ).fetchone()
     cur = conn.execute(
         "INSERT INTO bot_shadow_trades(strategy,ticker,side,fair_value,entry_price,entry_fee,"
-        "signal_bucket,created_at,acted,skip_reason) VALUES(?,?,?,?,?,?,?,?,?,?) "
+        "signal_bucket,created_at,acted,skip_reason,market_context_json) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(strategy,ticker,side,signal_bucket) DO UPDATE SET "
-        "acted=MAX(bot_shadow_trades.acted,excluded.acted),skip_reason=excluded.skip_reason",
+        "acted=MAX(bot_shadow_trades.acted,excluded.acted),skip_reason=excluded.skip_reason,"
+        "market_context_json=CASE WHEN excluded.market_context_json='{}' "
+        "THEN bot_shadow_trades.market_context_json ELSE excluded.market_context_json END",
         (signal.strategy or "unknown", signal.ticker, signal.side, float(signal.fair_value),
-         entry_price, fee, bucket, observed_at.isoformat(), int(acted), str(skip_reason)[:180]),
+         entry_price, fee, bucket, observed_at.isoformat(), int(acted), str(skip_reason)[:180],
+         context_json),
     )
     conn.commit()
     return existing is None and cur.rowcount > 0

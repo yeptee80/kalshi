@@ -400,7 +400,7 @@ def apply_retention(conn: sqlite3.Connection) -> dict:
     run("bot_external_candles:age", "DELETE FROM bot_external_candles WHERE candle_ts < ?",
         (int(time.time()) - 24 * 3600,))
     run("bot_live_candles:age", "DELETE FROM bot_live_candles WHERE end_ts < ?",
-        (int(time.time()) - 24 * 3600,))
+        (int(time.time()) - 4 * 3600,))
     run("bot_sports_availability_snapshots:age",
         "DELETE FROM bot_sports_availability_snapshots WHERE observed_at < ?", (_iso_days_ago(7),))
     run("bot_sports_reference_snapshots:age",

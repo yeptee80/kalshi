@@ -50,12 +50,12 @@ def load_context(conn=None) -> Context:
         pass
     try:
         market_candles = state.recent_live_candles(
-            conn, int(time.time()) - 15 * 60
+            conn, int(time.time()) - 4 * 3600
         )
     except Exception:
         market_candles = {}
     try:
-        cutoff = int(time.time()) - 15 * 60
+        cutoff = int(time.time()) - 24 * 3600
         for asset in ("BTC", "ETH"):
             rows = conn.execute(
                 "SELECT candle_ts,source,close FROM bot_external_candles "

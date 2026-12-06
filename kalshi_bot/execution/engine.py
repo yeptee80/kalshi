@@ -54,6 +54,7 @@ from kalshi_bot.execution.util import (
 )
 from kalshi_bot.strategies import STRATEGIES
 from kalshi_bot.strategies.base import MarketState, Strategy
+from kalshi_bot.strategies.candle_analysis import analyze_candles
 from kalshi_bot.strategies.sports_combo import settle_simulated_combos
 
 log = logging.getLogger("kalshi_bot.engine")
@@ -178,6 +179,34 @@ def _fresh_crypto_spot(conn: sqlite3.Connection, market: dict, now_ts: int) -> t
     if len(latest_by_source) < 2:
         return asset, None
     return asset, median(latest_by_source.values())
+
+
+def _historical_crypto_candles(conn: sqlite3.Connection, asset: str | None,
+                               now_ts: int, hours: int = 24) -> list[dict]:
+    """Build a reliable minute spot series only where two venues agree."""
+    if not asset:
+        return []
+    rows = conn.execute(
+        "SELECT candle_ts,source,open,high,low,close,volume FROM bot_external_candles "
+        "WHERE asset=? AND candle_ts>=? AND candle_ts<=? ORDER BY candle_ts,source",
+        (asset, now_ts - hours * 3600, now_ts),
+    ).fetchall()
+    by_minute: dict[int, list] = {}
+    for row in rows:
+        by_minute.setdefault(int(row["candle_ts"]), []).append(row)
+    out = []
+    for stamp, group in sorted(by_minute.items()):
+        if len({str(row["source"]) for row in group}) < 2:
+            continue
+        out.append({
+            "end_ts": stamp,
+            "open": median(float(row["open"]) for row in group),
+            "high": median(float(row["high"]) for row in group),
+            "low": median(float(row["low"]) for row in group),
+            "close": median(float(row["close"]) for row in group),
+            "volume": median(float(row["volume"]) for row in group),
+        })
+    return out
 
 
 def _contract_threshold(market: dict) -> float | None:
@@ -516,7 +545,39 @@ class ExecutionEngine:
                     marks[ticker] = liquidation
                 # The executor logs HOLD for missing liquidity and for positions
                 # below/inside the trailing trigger. Keep this call unconditional.
-                closed.extend(self.executor.take_quick_profits({ticker: book}))
+                candle_rows = state.recent_live_candles(
+                    self.conn, int(time.time()) - 4 * 3600, ticker=ticker,
+                ).get(ticker, [])
+                candle_analysis = analyze_candles(
+                    candle_rows, observed_at=time.time(), base_minutes=1,
+                )
+                one_minute = (candle_analysis.get("by_timeframe") or {}).get("1") or {}
+                latest_minute_ts = one_minute.get("last_bar_end_ts")
+                candles_fresh = (latest_minute_ts is not None
+                                 and time.time() - float(latest_minute_ts) <= 240)
+                yes_side = float(position["contracts"]) > 0
+                bullish = float(candle_analysis.get("bullish_score") or 0.0)
+                bearish = float(candle_analysis.get("bearish_score") or 0.0)
+                aligned = bullish - bearish if yes_side else bearish - bullish
+                reversal = bearish if yes_side else bullish
+                depth_levels = book.bids if yes_side else book.asks
+                visible_depth = sum(max(0.0, float(size)) for _, size in depth_levels[:5])
+                depth_factor = min(1.0, visible_depth / max(1.0, abs(float(position["contracts"]))))
+                quote_spread = ((book.best_ask - book.best_bid)
+                                if book.best_ask is not None and book.best_bid is not None else 0.20)
+                spread_factor = max(0.0, 1.0 - max(0.0, float(quote_spread)) / 0.20)
+                conditions = {
+                    "trend_strength_aligned": max(-1.0, min(1.0, aligned)) if candles_fresh else 0.0,
+                    "reversal_pressure": reversal if candles_fresh else 0.0,
+                    "liquidity_factor": depth_factor * spread_factor,
+                    "candlestick_timeframes": candle_analysis.get("timeframes_minutes", []),
+                    "candlestick_patterns": candle_analysis.get("patterns", []),
+                    "candlestick_age_seconds": max(0.0, time.time() - float(latest_minute_ts) - 60)
+                    if latest_minute_ts is not None else None,
+                }
+                closed.extend(self.executor.take_quick_profits(
+                    {ticker: book}, {ticker: conditions},
+                ))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -985,6 +1046,8 @@ class ExecutionEngine:
         states: list[MarketState] = []
         marks: dict[str, float] = {}
         feature_quality_counts = Counter()
+        candlestick_coverage = Counter()
+        candlestick_pattern_counts = Counter()
         active_model_raw = state.get_status(self.conn, "adaptive_market_model", "{}") or "{}"
         try:
             active_model = json.loads(active_model_raw)
@@ -1043,9 +1106,12 @@ class ExecutionEngine:
                     book.best_bid, book.best_ask,
                 )
             recent_candles = state.recent_live_candles(
-                self.conn, int(now.timestamp()) - 20 * 60,
+                self.conn, int(now.timestamp()) - 4 * 3600, ticker=ticker,
             ).get(ticker, [])
             asset, spot = _fresh_crypto_spot(self.conn, market, int(now.timestamp()))
+            underlying_candles = _historical_crypto_candles(
+                self.conn, asset, int(now.timestamp()), hours=24,
+            )
             threshold = _contract_threshold(market)
             try:
                 volume = float(market.get("volume_24h_fp") or market.get("volume_fp") or market.get("volume") or 0.0)
@@ -1054,6 +1120,8 @@ class ExecutionEngine:
             features = extract_market_features(
                 book, recent_candles, observed_at=now.timestamp(), spot=spot,
                 market_volume=volume, threshold=threshold,
+                underlying_candles=underlying_candles,
+                category=str(market.get("_paper_category") or market.get("category") or "unknown"),
             )
             if spot is not None and threshold is not None:
                 features["contract_threshold"] = threshold
@@ -1062,6 +1130,17 @@ class ExecutionEngine:
             features["active_model_yes_probability"] = predict_yes(active_model, features)
             market["_paper_intelligence"] = features
             feature_quality_counts[features["quality"]] += 1
+            candle_context = features.get("candlestick_context") or {}
+            candle_market = candle_context.get("market") or {}
+            candle_underlying = candle_context.get("underlying") or {}
+            candlestick_coverage["market_series"] += int(bool(candle_market.get("available")))
+            candlestick_coverage["underlying_series"] += int(bool(candle_underlying.get("available")))
+            for frame in candle_market.get("timeframes_minutes") or []:
+                candlestick_coverage[f"market_{frame}m"] += 1
+            for frame in candle_underlying.get("timeframes_minutes") or []:
+                candlestick_coverage[f"underlying_{frame}m"] += 1
+            for pattern in candle_market.get("patterns") or []:
+                candlestick_pattern_counts[pattern] += 1
             if str(market.get("status") or "").lower() == "open":
                 record_feature_sample(self.conn, ticker, features, now.isoformat())
             resolved_result = str(market.get("result") or "").lower()
@@ -1101,7 +1180,7 @@ class ExecutionEngine:
         # history for a 15-minute cross-market signal and crash recovery.
         self.conn.execute(
             "DELETE FROM bot_live_candles WHERE end_ts < ?",
-            (int(now.timestamp()) - 20 * 60,),
+            (int(now.timestamp()) - 4 * 3600,),
         )
         self.conn.commit()
 
@@ -1421,6 +1500,7 @@ class ExecutionEngine:
             n_shadow_signals += int(record_shadow_signal(
                 self.conn, sig, shadow_entry_price, observed_at=now,
                 acted=acted, skip_reason=reason,
+                market_context=market_state.meta.get("_paper_intelligence") or {},
             ))
 
             n_acted += int(acted)
@@ -1448,6 +1528,7 @@ class ExecutionEngine:
                     if record_shadow_signal(
                         self.conn, sig, entry_price, observed_at=now,
                         acted=False, skip_reason="parallel shadow only",
+                        market_context=market_state.meta.get("_paper_intelligence") or {},
                     ):
                         n_shadow_signals += 1
 
@@ -1484,6 +1565,13 @@ class ExecutionEngine:
             "orderbook_failures": dict(book_failures),
             "books_skipped_cycle_budget": skipped_books_budget,
             "market_data_quality": dict(feature_quality_counts),
+            "candlestick_analysis": {
+                "available_series": dict(candlestick_coverage),
+                "latest_market_patterns": dict(candlestick_pattern_counts),
+                "timeframes_minutes": [1, 5, 15, 60, 240],
+                "source_interval_minutes": 1,
+                "uses_completed_bars_only": True,
+            },
             "feature_coverage": feature_coverage,
             "adaptive_model": {
                 "active": bool(active_model.get("validated")),
@@ -1528,6 +1616,16 @@ class ExecutionEngine:
             model_samples, diagnostics["adaptive_model"]["active"],
             diagnostics["adaptive_model"]["sample_count"], training_status.get("status", "unknown"),
             diagnostics["adaptive_model"]["validation_brier"],
+        )
+        log.info(
+            "CANDLE ANALYSIS market_series=%d underlying_series=%d coverage=%s patterns=%s "
+            "resolved_pattern_learning=%s",
+            candlestick_coverage.get("market_series", 0),
+            candlestick_coverage.get("underlying_series", 0),
+            {key: value for key, value in candlestick_coverage.items()
+             if key not in ("market_series", "underlying_series")},
+            dict(candlestick_pattern_counts),
+            feature_coverage.get("candlestick_learning", {}),
         )
         state.set_status(self.conn, "shadow_strategy_performance", json.dumps(shadow_performance(self.conn), sort_keys=True))
         self._cycle_number += 1

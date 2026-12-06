@@ -41,9 +41,10 @@ EARLY_PROFIT_NET_BUFFER = 0.01
 def adaptive_exit_thresholds(
     entry_price: float, remaining_seconds: float | None,
     recent_net_per_contract: list[float], learned_activation: float = PROFIT_ACTIVATION,
-    learned_giveback: float = PROFIT_TRAIL,
+    learned_giveback: float = PROFIT_TRAIL, *, trend_strength: float = 0.0,
+    reversal_pressure: float = 0.0, liquidity_factor: float = 1.0,
 ) -> dict:
-    """Scale trailing activation/giveback to upside, recent variation, and expiry."""
+    """Scale trailing protection to upside, trend, reversal, liquidity, and expiry."""
     entry_price = min(0.999, max(0.001, float(entry_price)))
     entry_fee = taker_fee(entry_price, 1.0)
     near_certain_exit_fee = taker_fee(0.99, 1.0)
@@ -54,6 +55,19 @@ def adaptive_exit_thresholds(
     )]
     volatility = pstdev(changes) if len(changes) > 1 else (changes[0] if changes else 0.0)
     giveback = min(0.12, max(0.02, float(learned_giveback) + min(0.04, volatility)))
+    trend_strength = min(1.0, max(-1.0, float(trend_strength)))
+    reversal_pressure = min(1.0, max(0.0, float(reversal_pressure)))
+    liquidity_factor = min(1.0, max(0.0, float(liquidity_factor)))
+    # Let an aligned trend breathe. Countertrend evidence and thin executable
+    # depth tighten the trail; quotes still determine P/L and any actual close.
+    if trend_strength >= 0.35 and reversal_pressure < 0.35:
+        giveback = min(0.12, giveback * (1.0 + 0.30 * trend_strength))
+    if reversal_pressure >= 0.35:
+        giveback = max(0.01, giveback * (1.0 - 0.50 * reversal_pressure))
+        activation = min(activation, max(0.05, float(learned_activation) *
+                                        (1.0 - 0.35 * reversal_pressure)))
+    if liquidity_factor < 0.50:
+        giveback = max(0.01, giveback - 0.02 * (0.50 - liquidity_factor))
     if upside > 0:
         giveback = min(giveback, max(0.01, upside * 0.35))
     if remaining_seconds is not None and remaining_seconds <= 45:
@@ -64,6 +78,9 @@ def adaptive_exit_thresholds(
         "giveback_net_per_contract": giveback,
         "remaining_upside_after_fees": upside,
         "recent_net_volatility": volatility,
+        "trend_strength_aligned": trend_strength,
+        "reversal_pressure": reversal_pressure,
+        "liquidity_factor": liquidity_factor,
         "remaining_seconds": remaining_seconds,
     }
 
@@ -567,6 +584,7 @@ class PaperExecutor:
     def quick_profit_opportunities(
         self,
         books: dict[str, Book],
+        market_conditions: dict[str, dict] | None = None,
     ) -> list[dict]:
         """Find fee-aware protective and profit-taking exits."""
 
@@ -610,10 +628,14 @@ class PaperExecutor:
             exit_policy = state.exit_policy_learning(
                 self.conn, position.get("strategy") or "unknown",
             )
+            conditions = (market_conditions or {}).get(ticker) or {}
             exit_thresholds = adaptive_exit_thresholds(
                 quote["entry_price"], self._seconds_to_close(ticker), history,
                 learned_activation=self.profit_target,
                 learned_giveback=float(exit_policy["giveback_net_per_contract"]),
+                trend_strength=conditions.get("trend_strength_aligned", 0.0),
+                reversal_pressure=conditions.get("reversal_pressure", 0.0),
+                liquidity_factor=conditions.get("liquidity_factor", 1.0),
             )
             activation = float(exit_thresholds["activation_net_per_contract"])
             giveback_trigger = float(exit_thresholds["giveback_net_per_contract"])
@@ -722,13 +744,14 @@ class PaperExecutor:
     def take_quick_profits(
         self,
         books: dict[str, Book],
+        market_conditions: dict[str, dict] | None = None,
     ) -> list[dict]:
         """Close qualifying simulated positions only."""
 
         closed = []
 
         for item in self.quick_profit_opportunities(
-            books
+            books, market_conditions,
         ):
             ticker = item["ticker"]
             position = state.get_positions(

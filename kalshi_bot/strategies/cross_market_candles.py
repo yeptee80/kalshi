@@ -1,10 +1,8 @@
-"""Paper-only relative momentum using persistent, same-event 1-minute candles.
+"""Paper-only relative momentum using completed, same-event 1-minute candles.
 
-The scanner records quotes for every tracked contract. This strategy only
-acts in explicitly labeled 15-minute markets when the contract and its event
-siblings move together, with the candidate showing additional momentum. Its
-small probability adjustment is an experimental paper signal, not a proven
-fair-value model; persisted outcomes feed the risk learner.
+This runs across supported contract durations. Crypto siblings can be matched
+across their separate event IDs only when their contract interval is identical.
+Candlestick evidence can veto an opposing signal; it does not invent edge.
 """
 
 from __future__ import annotations
@@ -65,8 +63,6 @@ class CrossMarketCandles(Strategy):
     def generate_signals(self, state: MarketState, ctx: Context) -> list[Signal]:
         if ctx.positions.get(state.ticker) or state.yes_bid is None or state.yes_ask is None:
             return []
-        if state.meta.get("_paper_market_type") != "15_minute":
-            return []
         if state.spread is None or not 0 < state.spread <= self.max_spread:
             return []
 
@@ -107,6 +103,17 @@ class CrossMarketCandles(Strategy):
         if (own_move >= self.min_move
                 and sibling_mean > 0
                 and own_move - sibling_mean >= self.min_relative_move):
+            features = state.meta.get("_paper_intelligence") or {}
+            # Do not chase a move into a strong, contemporaneous reversal.
+            # Pattern evidence is informational until enough resolved samples
+            # validate a learned weight; this conservative veto only suppresses
+            # a clearly conflicting signal.
+            if (float(features.get("candle_bearish_score") or 0.0) >= 0.70
+                    and float(features.get("candle_bullish_score") or 0.0) <= 0.20):
+                return []
+            if (float(features.get("spot_candle_bearish_score") or 0.0) >= 0.85
+                    and float(features.get("spot_candle_bullish_score") or 0.0) <= 0.15):
+                return []
             fair_yes = min(0.99, max(mid + 0.03, state.yes_ask + 0.015))
             edge = fair_yes - state.yes_ask - taker_fee(state.yes_ask, 1)
             if edge + 1e-9 >= self.min_net_edge:
@@ -121,6 +128,13 @@ class CrossMarketCandles(Strategy):
         if (own_move <= -self.min_move
                 and sibling_mean < 0
                 and sibling_mean - own_move >= self.min_relative_move):
+            features = state.meta.get("_paper_intelligence") or {}
+            if (float(features.get("candle_bullish_score") or 0.0) >= 0.70
+                    and float(features.get("candle_bearish_score") or 0.0) <= 0.20):
+                return []
+            if (float(features.get("spot_candle_bullish_score") or 0.0) >= 0.85
+                    and float(features.get("spot_candle_bearish_score") or 0.0) <= 0.15):
+                return []
             no_price = 1.0 - state.yes_bid
             fair_yes = max(0.01, min(mid - 0.03, state.yes_bid - 0.015))
             edge = (1.0 - fair_yes) - no_price - taker_fee(no_price, 1)

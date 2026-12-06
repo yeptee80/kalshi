@@ -292,7 +292,8 @@ CREATE TABLE IF NOT EXISTS bot_shadow_trades (
     hold_pnl REAL,
     status TEXT NOT NULL DEFAULT 'pending',
     settled_at TEXT,
-    market_close_time TEXT
+    market_close_time TEXT,
+    market_context_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_shadow_signal_bucket
     ON bot_shadow_trades(strategy,ticker,side,signal_bucket);
@@ -333,6 +334,9 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     shadow_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_shadow_trades)")}
     if "market_close_time" not in shadow_columns:
         conn.execute("ALTER TABLE bot_shadow_trades ADD COLUMN market_close_time TEXT")
+        conn.commit()
+    if "market_context_json" not in shadow_columns:
+        conn.execute("ALTER TABLE bot_shadow_trades ADD COLUMN market_context_json TEXT NOT NULL DEFAULT '{}'")
         conn.commit()
     position_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_positions)")}
     if "entry_fee_remaining" not in position_columns:
@@ -1148,12 +1152,18 @@ def record_live_candle(conn: sqlite3.Connection, market: dict, ts: int, bid: flo
     )
 
 
-def recent_live_candles(conn: sqlite3.Connection, since_ts: int) -> dict[str, list[dict]]:
-    rows = conn.execute(
+def recent_live_candles(conn: sqlite3.Connection, since_ts: int,
+                        ticker: str | None = None) -> dict[str, list[dict]]:
+    query = (
         "SELECT ticker,event_ticker,series_ticker,end_ts,open,high,low,close,yes_bid,yes_ask "
-        "FROM bot_live_candles WHERE end_ts>=? ORDER BY event_ticker,end_ts,ticker",
-        (int(since_ts),),
+        "FROM bot_live_candles WHERE end_ts>=?"
     )
+    params: tuple = (int(since_ts),)
+    if ticker is not None:
+        query += " AND ticker=?"
+        params += (ticker,)
+    query += " ORDER BY event_ticker,end_ts,ticker"
+    rows = conn.execute(query, params)
     out: dict[str, list[dict]] = {}
     for row in rows:
         out.setdefault(row["ticker"], []).append(dict(row))
