@@ -59,9 +59,22 @@ def file_inventory(db_path: Path, limit: int = 20) -> list[dict]:
 def database_inventory(conn: sqlite3.Connection, db_path: Path) -> dict:
     """Report page-level table sizes and row counts without mutating data."""
     tables = {}
-    names = [row[0] for row in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-    )]
+    try:
+        names = [row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )]
+    except sqlite3.Error as exc:
+        # A full or unhealthy volume can make a metadata read fail. Diagnostics
+        # must not be the gate that prevents startup recovery from backing up
+        # and rebuilding a readable SQLite copy.
+        return {
+            "database_bytes": db_path.stat().st_size if db_path.exists() else 0,
+            "wal_bytes": Path(str(db_path) + "-wal").stat().st_size if Path(str(db_path) + "-wal").exists() else 0,
+            "shm_bytes": Path(str(db_path) + "-shm").stat().st_size if Path(str(db_path) + "-shm").exists() else 0,
+            "page_count": None, "page_size": None, "freelist_pages": None,
+            "freelist_bytes": None, "tables": {},
+            "inventory_error": f"{type(exc).__name__}: {str(exc)[:180]}",
+        }
     page_sizes = {}
     try:
         for row in conn.execute(
@@ -469,21 +482,28 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
     conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
-        # This only checkpoints committed WAL frames; it does not remove or
-        # rewrite database rows. It can return reclaimed sidecar space first.
-        try:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except sqlite3.Error:
-            pass
         before = database_inventory(conn, db_path)
         log.warning("storage audit before maintenance: usage=%s files=%s sqlite=%s",
                     usage_before, file_inventory(db_path), before)
-        if not force and usage_before["used_percent"] < 75.0:
+        inventory_failed = bool(before.get("inventory_error"))
+        if not force and not inventory_failed and usage_before["used_percent"] < 75.0:
             conn.close()
             conn = None
             return {"status": "healthy", "usage_before": usage_before, "database_before": before}
         # Never perform destructive retention without a verified pre-maintenance copy.
         backup_db, archive, backed_up_bytes = _backup_to_temp(db_path)
+        backup_check = sqlite3.connect(backup_db)
+        backup_check.row_factory = sqlite3.Row
+        try:
+            backup_integrity = backup_check.execute("PRAGMA integrity_check").fetchone()[0]
+            if backup_integrity != "ok":
+                raise sqlite3.DatabaseError(f"verified database backup failed integrity check: {backup_integrity}")
+            # Use the verified snapshot as the preservation baseline. Avoid a
+            # second read of the source volume, which may be returning I/O
+            # errors precisely because startup recovery is needed.
+            expected_critical = _accounting_fingerprint(backup_check)
+        finally:
+            backup_check.close()
         temp_removed = []
         for pattern in ("*.tmp", "*.part", "*.temp"):
             for path in db_path.parent.glob(pattern):
@@ -494,7 +514,6 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
                         temp_removed.append({"path": str(path), "bytes": size})
                     except OSError:
                         log.warning("could not remove stale temporary data file %s", path)
-        expected_critical = _accounting_fingerprint(conn)
         conn.close()
         conn = None
 

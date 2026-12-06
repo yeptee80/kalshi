@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 
 from kalshi_bot.execution import state
-from kalshi_bot.storage import apply_retention, daily_maintenance, startup_recovery
+from kalshi_bot.storage import apply_retention, daily_maintenance, database_inventory, startup_recovery
 
 
 def test_retention_preserves_paper_accounting_and_learning(tmp_path: Path):
@@ -125,6 +125,19 @@ def test_sqlite_connections_bound_lock_wait_and_wal_growth(tmp_path: Path):
     assert conn.execute("PRAGMA journal_size_limit").fetchone()[0] == 16 * 1024 * 1024
     assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 1000
     conn.close()
+
+
+def test_database_inventory_read_failure_is_reported_without_blocking_recovery(tmp_path: Path):
+    class BrokenMetadataConnection:
+        def execute(self, _sql):
+            raise sqlite3.OperationalError("disk I/O error")
+
+    db_path = tmp_path / "unreadable.sqlite"
+    db_path.write_bytes(b"preserve me")
+    report = database_inventory(BrokenMetadataConnection(), db_path)
+    assert report["inventory_error"] == "OperationalError: disk I/O error"
+    assert report["database_bytes"] == len(b"preserve me")
+    assert db_path.read_bytes() == b"preserve me"
 
 
 def test_startup_recovery_backs_up_compacts_and_preserves_ledger(tmp_path: Path):
