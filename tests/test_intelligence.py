@@ -5,8 +5,9 @@ import asyncio
 
 from kalshi_bot.execution import state
 from kalshi_bot.execution.intelligence import (
-    FEATURE_NAMES, extract_market_features, predict_yes, record_feature_sample,
-    resolve_feature_sample, train_candidate, training_samples_from_database,
+    FEATURE_NAMES, extract_market_features, market_supports_learning_observation,
+    predict_yes, record_feature_sample, resolve_feature_sample, train_candidate,
+    training_samples_from_database,
 )
 from kalshi_bot.execution.util import parse_orderbook
 
@@ -66,6 +67,23 @@ def test_feature_samples_persist_and_get_labeled_once(tmp_path):
     record_feature_sample(conn, "KXBTC15M-SAMPLE", features, "2026-12-01T00:03:00+00:00")
     assert conn.execute("SELECT result FROM bot_market_feature_samples").fetchone()[0] == "yes"
     assert json.loads(conn.execute("SELECT features_json FROM bot_market_feature_samples").fetchone()[0])["mid"] == 0.2
+    conn.close()
+
+
+def test_kalshi_active_market_status_is_learnable(tmp_path):
+    conn = state.connect(tmp_path / "active-feature.db")
+    market = {"ticker": "KXACTIVE-SAMPLE", "status": "active"}
+    assert market_supports_learning_observation(market)
+    assert market_supports_learning_observation({"status": "OPEN"})
+    assert not market_supports_learning_observation({"status": "unopened"})
+    features = {"observation_allowed": True, "observed_at": 1234.0, "mid": 0.54,
+                "candlestick_context": {"market": {"timeframes_minutes": [1],
+                                                     "by_timeframe": {"1": {"patterns": ["doji"]}}}}}
+    if market_supports_learning_observation(market):
+        record_feature_sample(conn, market["ticker"], features, "2026-12-06T00:00:00+00:00")
+    row = conn.execute("SELECT ticker,features_json,result FROM bot_market_feature_samples").fetchone()
+    assert row is not None and row["ticker"] == market["ticker"] and row["result"] is None
+    assert json.loads(row["features_json"])["__context"]["market"]["by_timeframe"]["1"]["patterns"] == ["doji"]
     conn.close()
 
 
