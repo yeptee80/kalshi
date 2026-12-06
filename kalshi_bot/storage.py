@@ -118,6 +118,33 @@ def database_inventory(conn: sqlite3.Connection, db_path: Path) -> dict:
     }
 
 
+def inventory_growth(current: dict, previous: dict | None) -> dict | None:
+    """Compare one read-only table/file inventory with its prior snapshot."""
+    if not isinstance(previous, dict):
+        return None
+    prior_tables = previous.get("tables") or {}
+    table_deltas = []
+    for name, row in (current.get("tables") or {}).items():
+        prior = prior_tables.get(name) or {}
+        delta = int(row.get("allocated_bytes") or 0) - int(prior.get("allocated_bytes") or 0)
+        if delta:
+            table_deltas.append({"name": name, "allocated_bytes_delta": delta,
+                                 "rows": row.get("rows")})
+    prior_files = {row.get("path"): int(row.get("bytes") or 0)
+                   for row in previous.get("files") or [] if row.get("path")}
+    file_deltas = []
+    for row in current.get("files") or []:
+        path = row.get("path")
+        if not path:
+            continue
+        delta = int(row.get("bytes") or 0) - prior_files.get(path, 0)
+        if delta:
+            file_deltas.append({"path": path, "bytes_delta": delta})
+    table_deltas.sort(key=lambda item: abs(item["allocated_bytes_delta"]), reverse=True)
+    file_deltas.sort(key=lambda item: abs(item["bytes_delta"]), reverse=True)
+    return {"tables": table_deltas[:10], "files": file_deltas[:10]}
+
+
 def _accounting_fingerprint(conn: sqlite3.Connection) -> dict:
     """Values that must survive cache maintenance and database compaction."""
     tables = (
@@ -858,6 +885,8 @@ def startup_health_check(db_path: Path, *, min_free_bytes: int = MIN_STARTUP_FRE
             "cash_flow_reconciled": bool(cash_flow["ok"]),
             "cash_flow_mismatch_count": len(cash_flow["mismatches"]),
             "counts": counts,
+            "database_inventory": database_inventory(conn, db_path),
+            "files": file_inventory(db_path, limit=10),
         }
     finally:
         conn.close()

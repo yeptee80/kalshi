@@ -67,7 +67,6 @@ ORDERBOOK_REQUEST_TIMEOUT_SECONDS = 8.0
 DEFAULT_SERIES = ["AUTO"]
 DEFAULT_STRATEGIES = [
     "cross_market_candles", "sports_devig", "inplay_favorite",
-    "expiry_convergence",
 ]
 HIGH_PRICE_ENTRY_THRESHOLD = 0.85
 HIGH_PRICE_MIN_EXPECTED_NET = 0.01
@@ -367,6 +366,24 @@ class ExecutionEngine:
                                       type(exc).__name__)
                 if now - self.storage_monitor.last_report_log >= 300:
                     state.set_status(self.conn, "storage_usage", json.dumps(metrics, sort_keys=True))
+                    previous_inventory = None
+                    try:
+                        previous_inventory = json.loads(
+                            state.get_status(self.conn, "storage_inventory", "") or ""
+                        )
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        pass
+                    inventory = storage.database_inventory(self.conn, DB_PATH)
+                    inventory["files"] = storage.file_inventory(DB_PATH, limit=10)
+                    inventory["growth_since_previous"] = storage.inventory_growth(
+                        inventory, previous_inventory,
+                    )
+                    inventory["observed_at"] = now_iso()
+                    state.set_status(
+                        self.conn, "storage_inventory",
+                        json.dumps(inventory, sort_keys=True),
+                    )
+                    log.info("storage inventory: %s", inventory)
                     self.storage_monitor.last_report_log = now
             except asyncio.CancelledError:
                 raise
@@ -851,10 +868,11 @@ class ExecutionEngine:
             state.set_status(self.conn, "market_discovery_report",
                              json.dumps(discovery_report, sort_keys=True))
             log.info(
-                "MARKET DISCOVERY discovered_last_iteration=%d filtered_last_iteration=%d "
-                "eligible_last_iteration=%d eligible_cached=%d analyzed_batch=%d categories_cached=%s "
+                "MARKET DISCOVERY unique_discovered_last_iteration=%d rows_seen_last_iteration=%d "
+                "filtered_last_iteration=%d eligible_unique_last_iteration=%d eligible_cached=%d analyzed_batch=%d categories_cached=%s "
                 "types_cached=%s reasons=%s upcoming=%d newly_opened=%d",
                 discovery_report.get("total_discovered_last_iteration", 0),
+                discovery_report.get("rows_seen_last_iteration", 0),
                 discovery_report.get("filtered_last_iteration", 0),
                 discovery_report.get("eligible_last_iteration", 0),
                 discovery_report.get("eligible_cached_markets", 0), len(markets),

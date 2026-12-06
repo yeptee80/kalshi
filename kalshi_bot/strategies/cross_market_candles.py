@@ -43,6 +43,25 @@ class CrossMarketCandles(Strategy):
             return None
         return float(current["close"]) - float(prior["close"])
 
+    @staticmethod
+    def _crypto_window(market: dict, ticker: str) -> str | None:
+        """Identify a crypto 15-minute interval across separate event IDs.
+
+        Kalshi lists each asset's 15-minute contract under its own event. Their
+        ticker's second segment is the shared interval token (for example,
+        ``26DEC060700``). Compare those markets only when that token matches.
+        """
+        series = str(market.get("series_ticker") or ticker.split("-", 1)[0]).upper()
+        category = str(market.get("_paper_category") or market.get("category") or "").lower()
+        if market.get("_paper_market_type") != "15_minute" and "15M" not in series:
+            return None
+        if category and "crypto" not in category:
+            return None
+        parts = ticker.split("-")
+        if len(parts) < 3 or "15M" not in series:
+            return None
+        return parts[1]
+
     def generate_signals(self, state: MarketState, ctx: Context) -> list[Signal]:
         if ctx.positions.get(state.ticker) or state.yes_bid is None or state.yes_ask is None:
             return []
@@ -52,7 +71,8 @@ class CrossMarketCandles(Strategy):
             return []
 
         event = state.meta.get("event_ticker") or ""
-        if not event:
+        crypto_window = self._crypto_window(state.meta, state.ticker)
+        if not event and crypto_window is None:
             return []
         now_ts = int(state.ts.timestamp()) // 60 * 60
         own_rows = ctx.market_candles.get(state.ticker, [])
@@ -64,7 +84,13 @@ class CrossMarketCandles(Strategy):
         for ticker, rows in ctx.market_candles.items():
             if ticker == state.ticker or len(rows) < 3:
                 continue
-            if rows[-1].get("event_ticker") != event:
+            same_event = bool(event and rows[-1].get("event_ticker") == event)
+            sibling_market = rows[-1]
+            same_crypto_window = (
+                crypto_window is not None
+                and self._crypto_window(sibling_market, ticker) == crypto_window
+            )
+            if not (same_event or same_crypto_window):
                 continue
             if now_ts - int(rows[-1]["end_ts"]) > 120:
                 continue
@@ -83,7 +109,7 @@ class CrossMarketCandles(Strategy):
                 and own_move - sibling_mean >= self.min_relative_move):
             fair_yes = min(0.99, max(mid + 0.03, state.yes_ask + 0.015))
             edge = fair_yes - state.yes_ask - taker_fee(state.yes_ask, 1)
-            if edge >= self.min_net_edge:
+            if edge + 1e-9 >= self.min_net_edge:
                 return [Signal(
                     ticker=state.ticker, side="yes", contracts=self.contracts,
                     fair_value=fair_yes,
@@ -98,7 +124,7 @@ class CrossMarketCandles(Strategy):
             no_price = 1.0 - state.yes_bid
             fair_yes = max(0.01, min(mid - 0.03, state.yes_bid - 0.015))
             edge = (1.0 - fair_yes) - no_price - taker_fee(no_price, 1)
-            if edge >= self.min_net_edge:
+            if edge + 1e-9 >= self.min_net_edge:
                 return [Signal(
                     ticker=state.ticker, side="no", contracts=self.contracts,
                     fair_value=fair_yes,

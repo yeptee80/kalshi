@@ -196,6 +196,49 @@ async def test_catalog_attribute_error_does_not_block_btc_eth_priority_scans(tmp
 
 
 @pytest.mark.asyncio
+async def test_incremental_scan_report_counts_unique_tickers_across_lanes(tmp_path):
+    import asyncio
+
+    conn = state.connect(tmp_path / "unique-discovery.db")
+
+    class Client:
+        pass
+
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    discovery = IncrementalMarketDiscovery(Client(), conn)
+    row = market("KXBTC15M-ONE")
+    row["series_ticker"] = "KXBTC15M"
+    stop = asyncio.Event()
+
+    async def refresh_catalog():
+        return None
+
+    async def duplicate_priority_rows():
+        return discovery._ingest([row, row])
+
+    async def duplicate_other_lane():
+        return discovery._ingest([row])
+
+    async def finish_iteration():
+        stop.set()
+        return Counter()
+
+    discovery._refresh_series_catalog = refresh_catalog
+    discovery._scan_priority = duplicate_priority_rows
+    discovery._scan_sports_rotation = duplicate_other_lane
+    discovery._scan_global_page = duplicate_other_lane
+    discovery._scan_global_upcoming = finish_iteration
+
+    await discovery.run(stop)
+
+    assert discovery.report["rows_seen_last_iteration"] == 4
+    assert discovery.report["unique_discovered_last_iteration"] == 1
+    assert discovery.report["eligible_last_iteration"] == 1
+    conn.close()
+
+
+@pytest.mark.asyncio
 async def test_malformed_catalog_rows_are_ignored_not_raised(tmp_path):
     conn = state.connect(tmp_path / "malformed-catalog.db")
 

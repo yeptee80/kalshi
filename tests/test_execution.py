@@ -10,7 +10,7 @@ from kalshi_bot.backtest.fees import maker_fee, taker_fee
 from kalshi_bot.config import Settings
 from kalshi_bot.data.collector import sports_market_kind
 from kalshi_bot.execution import state
-from kalshi_bot.execution.engine import ExecutionEngine
+from kalshi_bot.execution.engine import DEFAULT_STRATEGIES, ExecutionEngine
 from kalshi_bot.execution.live import LiveExecutor
 from kalshi_bot.execution.paper import PaperExecutor
 from kalshi_bot.execution.risk import RiskManager
@@ -188,7 +188,9 @@ def test_engine_builds_parallel_nonexecuting_shadow_strategies(conn):
     shadow_names = {strategy.name for strategy in engine.shadow_strategies}
     assert "sports_devig" not in shadow_names
     assert "cross_market_candles" in shadow_names
+    assert "expiry_convergence" in shadow_names
     assert len(shadow_names) == len(STRATEGIES) - 1
+    assert "expiry_convergence" not in DEFAULT_STRATEGIES
 
 
 # -- kill switch and daily loss ---------------------------------------------

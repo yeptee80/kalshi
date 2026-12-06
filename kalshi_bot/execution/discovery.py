@@ -102,6 +102,9 @@ class IncrementalMarketDiscovery:
         self._last_successful_page_at: str | None = None
         self._consecutive_page_failures = 0
         self._iteration = 0
+        self._iteration_seen_tickers: set[str] = set()
+        self._iteration_eligible_tickers: set[str] = set()
+        self._iteration_upcoming_tickers: set[str] = set()
         self._durable_market_count_checked = 0.0
         self._durable_market_count: int | None = None
         self._refresh_durable_market_count(force=True)
@@ -294,9 +297,15 @@ class IncrementalMarketDiscovery:
             if not isinstance(raw, dict):
                 counts["malformed_market_row"] += 1
                 continue
+            ticker = str(raw.get("ticker") or "")
+            if ticker:
+                self._iteration_seen_tickers.add(ticker)
             market, reason = self._prepare_market(dict(raw))
             counts[reason] += 1
-            ticker = str(raw.get("ticker") or "")
+            if ticker and reason == "upcoming":
+                self._iteration_upcoming_tickers.add(ticker)
+            if ticker and market is not None:
+                self._iteration_eligible_tickers.add(ticker)
             if market is None:
                 if reason in ("expired", "not_open") and ticker:
                     self.market_cache.pop(ticker, None)
@@ -531,6 +540,9 @@ class IncrementalMarketDiscovery:
         while not stop_event.is_set():
             started = time.monotonic()
             counts = Counter()
+            self._iteration_seen_tickers.clear()
+            self._iteration_eligible_tickers.clear()
+            self._iteration_upcoming_tickers.clear()
             try:
                 try:
                     await self._refresh_series_catalog()
@@ -580,16 +592,18 @@ class IncrementalMarketDiscovery:
                     str(market.get("_paper_market_type") or "general")
                     for market in self.market_cache.values()
                 )),
-                "total_discovered_last_iteration": sum(counts[key] for key in (
+                "rows_seen_last_iteration": sum(counts[key] for key in (
                     "eligible", "upcoming", "unsupported_market_type", "not_open", "expired",
                     "missing_ticker", "malformed_market_row",
                 )),
+                "unique_discovered_last_iteration": len(self._iteration_seen_tickers),
+                "total_discovered_last_iteration": len(self._iteration_seen_tickers),
                 "filtered_last_iteration": sum(counts[key] for key in (
                     "upcoming", "unsupported_market_type", "not_open", "expired",
                     "missing_ticker", "malformed_market_row",
                 )),
-                "eligible_last_iteration": int(counts.get("eligible", 0)),
-                "upcoming_last_iteration": int(counts.get("upcoming", 0)),
+                "eligible_last_iteration": len(self._iteration_eligible_tickers),
+                "upcoming_last_iteration": len(self._iteration_upcoming_tickers),
                 "upcoming_watchlist_count": upcoming_count,
                 "short_series": len(self._short_series),
                 "sports_series": len(self._sports_series),

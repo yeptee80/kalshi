@@ -10,7 +10,7 @@ from kalshi_bot.execution import state
 from kalshi_bot.data.store import decode_market_payload, encode_market_payload
 from kalshi_bot.storage import (
     MARKET_CACHE_LIMIT, apply_retention, compact_upcoming_payloads, compress_market_cache, daily_maintenance, database_inventory,
-    startup_health_check, startup_recovery, StorageMonitor,
+    inventory_growth, startup_health_check, startup_recovery, StorageMonitor,
 )
 
 
@@ -294,6 +294,25 @@ def test_database_inventory_read_failure_is_reported_without_blocking_recovery(t
     assert db_path.read_bytes() == b"preserve me"
 
 
+def test_inventory_growth_reports_table_and_file_deltas_without_history_rows():
+    previous = {
+        "tables": {"markets": {"rows": 100, "allocated_bytes": 4096}},
+        "files": [{"path": "/data/kalshi.db", "bytes": 8192}],
+    }
+    current = {
+        "tables": {"markets": {"rows": 120, "allocated_bytes": 8192}},
+        "files": [{"path": "/data/kalshi.db", "bytes": 12288}],
+    }
+
+    delta = inventory_growth(current, previous)
+
+    assert delta == {
+        "tables": [{"name": "markets", "allocated_bytes_delta": 4096, "rows": 120}],
+        "files": [{"path": "/data/kalshi.db", "bytes_delta": 4096}],
+    }
+    assert inventory_growth(current, None) is None
+
+
 def test_startup_backup_falls_back_to_verified_offline_wal_copy(tmp_path: Path, monkeypatch):
     import kalshi_bot.storage as storage
 
@@ -390,6 +409,8 @@ def test_startup_health_check_is_read_only_and_reconciles_cash(tmp_path: Path):
     assert report["cash_flow_reconciled"] is True
     assert report["paper_cash"] == 998.99
     assert report["counts"]["bot_fills"] == 1
+    assert "markets" in report["database_inventory"]["tables"]
+    assert any(row["path"].endswith("kalshi.db") for row in report["files"])
     check = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
         assert check.execute("SELECT COUNT(*) FROM bot_status").fetchone()[0] == before_status
