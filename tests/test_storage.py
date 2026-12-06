@@ -23,8 +23,8 @@ def test_retention_preserves_paper_accounting_and_learning(tmp_path: Path):
                  (old, "paper", "test", "KXZEC-SETTLED", "win", 1.2, 0.02, "{}"))
     conn.execute("INSERT INTO bot_shadow_trades(strategy,ticker,side,fair_value,entry_price,signal_bucket,created_at,status,market_result,hold_pnl,settled_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                  ("test", "KXZEC-SHADOW", "yes", 0.8, 0.5, 123, old, "settled", "yes", 0.5, old))
-    conn.execute("INSERT INTO markets(ticker,status,expiration_time,raw) VALUES(?,?,?,?)",
-                 ("KXOLD-CACHE", "closed", old, '{"unused":"cache"}'))
+    conn.execute("INSERT INTO markets(ticker,status,result,expiration_time,raw) VALUES(?,?,?,?,?)",
+                 ("KXOLD-CACHE", "closed", "yes", old, '{"unused":"cache"}'))
     conn.commit()
 
     removed = apply_retention(conn)
@@ -33,6 +33,89 @@ def test_retention_preserves_paper_accounting_and_learning(tmp_path: Path):
         assert conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0] == 1
     assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     conn.close()
+
+
+def test_retention_uses_requested_raw_windows_and_summarizes_before_pruning(tmp_path: Path):
+    conn = state.connect(tmp_path / "windows.db")
+    from kalshi_bot.data.store import SCHEMA
+    conn.executescript(SCHEMA)
+    now = int(dt.datetime.now(dt.UTC).timestamp())
+    old_3d = now - 3 * 86400
+    conn.execute("INSERT INTO candles VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                 ("KXOLD", 1, old_3d, .3, .4, .2, .35, .32, .3, .4, 5, 10))
+    conn.execute("INSERT INTO trades VALUES(?,?,?,?,?,?)",
+                 ("t-old", "KXOLD", dt.datetime.fromtimestamp(old_3d, dt.UTC).isoformat(), .35, 3, "yes"))
+    conn.execute("""CREATE TABLE orderbook_log (
+        id INTEGER PRIMARY KEY, recv_ts_ms INTEGER, channel TEXT, ticker TEXT,
+        seq INTEGER, payload TEXT
+    )""")
+    conn.execute("INSERT INTO orderbook_log VALUES(1,?,?,?,?,?)",
+                 ((now - 2 * 86400) * 1000, "orderbook_delta", "KXOLD", 1, "{}"))
+    conn.execute("INSERT INTO markets(ticker,series_ticker,status,result,expiration_time) VALUES(?,?,?,?,?)",
+                 ("KXOLD", "KX", "closed", "yes", dt.datetime.fromtimestamp(now - 2 * 86400, dt.UTC).isoformat()))
+    conn.commit()
+
+    removed = apply_retention(conn)
+    assert removed["candles:age"] == 1
+    assert removed["trades:retention"] == 1
+    assert removed["orderbook_log:retention"] == 1
+    summary = conn.execute(
+        "SELECT open,high,low,close,candle_volume,candle_count,trade_count,trade_volume "
+        "FROM bot_market_daily_summary WHERE ticker='KXOLD'"
+    ).fetchone()
+    assert tuple(summary)[:4] == (.3, .4, .2, .35)
+    assert tuple(summary)[4:] == (5.0, 1, 1, 3.0)
+    assert conn.execute("SELECT COUNT(*) FROM markets WHERE ticker='KXOLD'").fetchone()[0] == 0
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    conn.close()
+
+
+def test_market_cache_requires_confirmed_settlement_and_no_open_dependency(tmp_path: Path):
+    conn = state.connect(tmp_path / "market_dependencies.db")
+    from kalshi_bot.data.store import SCHEMA
+    conn.executescript(SCHEMA)
+    old = "2020-01-01T00:00:00+00:00"
+    conn.execute("INSERT INTO markets(ticker,status,result,expiration_time) VALUES(?,?,?,?)",
+                 ("KX-UNSETTLED", "closed", None, old))
+    conn.execute("INSERT INTO markets(ticker,status,result,expiration_time) VALUES(?,?,?,?)",
+                 ("KX-OPENPOS", "closed", "yes", old))
+    conn.execute("INSERT INTO bot_positions(ticker,mode,contracts,avg_price,strategy,updated_at) VALUES(?,?,?,?,?,?)",
+                 ("KX-OPENPOS", "paper", 1, .4, "test", old))
+    conn.execute("INSERT INTO markets(ticker,status,result,expiration_time) VALUES(?,?,?,?)",
+                 ("KX-READY", "settled", "no", old))
+    conn.execute("INSERT INTO bot_upcoming_markets(ticker,status,first_seen_at,last_seen_at,payload_json) VALUES(?,?,?,?,?)",
+                 ("KX-READY", "open", old, old, "{}"))
+    conn.execute("INSERT INTO bot_upcoming_markets(ticker,status,first_seen_at,last_seen_at,payload_json) VALUES(?,?,?,?,?)",
+                 ("KX-OPENPOS", "open", old, old, "{}"))
+    conn.commit()
+
+    removed = apply_retention(conn)
+    remaining = {row[0] for row in conn.execute("SELECT ticker FROM markets")}
+    assert remaining == {"KX-UNSETTLED", "KX-OPENPOS"}
+    assert removed["bot_upcoming_markets:settled_cache"] == 1
+    assert conn.execute("SELECT COUNT(*) FROM bot_upcoming_markets WHERE ticker='KX-OPENPOS'").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM bot_positions").fetchone()[0] == 1
+    conn.close()
+
+
+def test_storage_monitor_thresholds_and_disk_full_latch(tmp_path: Path, monkeypatch):
+    import kalshi_bot.storage as storage
+
+    usages = {"used_percent": 84.0, "free_bytes": 100, "total_bytes": 1000, "used_bytes": 840}
+    monkeypatch.setattr(storage, "volume_usage", lambda _path: dict(usages))
+    monitor = storage.StorageMonitor(tmp_path / "db.sqlite")
+    assert monitor.observe()["entries_blocked"] is False
+    usages.update(used_percent=85.0, used_bytes=850)
+    assert monitor.observe()["entries_blocked"] is False
+    assert monitor.collection_throttled is True
+    usages.update(used_percent=90.0, used_bytes=900)
+    assert monitor.observe()["entries_blocked"] is True
+    full = sqlite3.OperationalError("database or disk is full")
+    assert monitor.note_write_failure(full) is True
+    usages.update(used_percent=84.0, used_bytes=840)
+    monitor.note_write_success()
+    assert monitor.observe()["entries_blocked"] is False
+    assert monitor.write_failed is False
 
 
 def test_startup_recovery_backs_up_compacts_and_preserves_ledger(tmp_path: Path):

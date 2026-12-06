@@ -102,6 +102,20 @@ def test_initial_risk_limits(conn):
     assert total_cap == pytest.approx(80.0)
 
 
+def test_strategy_learning_is_cached_for_one_scan_and_refreshed_next_scan(conn, monkeypatch):
+    calls = []
+    monkeypatch.setattr(state, "strategy_learning", lambda _conn, strategy: (
+        calls.append(strategy) or {"risk_multiplier": 1.0}
+    ))
+    risk = RiskManager(make_settings(), conn, "paper", bankroll=1000.0)
+    risk.begin_cycle()
+    assert risk.learning("test") == risk.learning("test")
+    assert calls == ["test"]
+    risk.begin_cycle()
+    risk.learning("test")
+    assert calls == ["test", "test"]
+
+
 def test_correlated_underlying_exposure_is_capped_inside_global_limit(conn):
     risk = RiskManager(make_settings(), conn, "paper", bankroll=1000.0)
     state.apply_fill_to_position(conn, "paper", "KXBTC15M-EXISTING", 70.0, 0.50, "seed")

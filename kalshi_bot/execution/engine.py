@@ -212,9 +212,11 @@ class ExecutionEngine:
         self.executor = executor
         self.conn = conn if conn is not None else state.connect()
         self.interval = interval
+        self.storage_monitor = storage.StorageMonitor(DB_PATH)
         self.discovery = IncrementalMarketDiscovery(
             client, self.conn,
             additional_series=[ticker for ticker in series if ticker != "AUTO"],
+            storage_monitor=self.storage_monitor,
         )
         self.client.discovery_paused = False
         self._cycle_number = int(state.get_status(self.conn, "paper_cycle_count", "0") or 0)
@@ -235,8 +237,9 @@ class ExecutionEngine:
         }
         self._position_monitor_cursor = 0
         self._last_settlement_log_signature = None
-        self.storage_monitor = storage.StorageMonitor(DB_PATH)
         self._last_position_status_write = 0.0
+        self._last_monitor_error_log = 0.0
+        self._last_settlement_error_log = 0.0
 
     def request_stop(self) -> None:
         self._stop.set()
@@ -315,12 +318,13 @@ class ExecutionEngine:
                 raise
             except Exception as exc:
                 self.position_monitor_stats["errors"] += 1
+                self.position_monitor_stats["last_task_error"] = type(exc).__name__
                 if self.storage_monitor.note_write_failure(exc):
                     pass
-                elif isinstance(exc, sqlite3.OperationalError):
-                    log.error("fast paper-position monitor database error (%s); next poll will retry", type(exc).__name__)
-                else:
-                    log.exception("fast paper-position monitor failed; next poll will retry")
+                elif time.monotonic() - self._last_monitor_error_log >= 60:
+                    log.exception("fast paper-position monitor failed (%s); repeat logs are rate-limited for 60 seconds",
+                                  type(exc).__name__)
+                    self._last_monitor_error_log = time.monotonic()
             elapsed = asyncio.get_running_loop().time() - started
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=max(0.1, self.position_monitor_interval - elapsed))
@@ -331,14 +335,28 @@ class ExecutionEngine:
             try:
                 metrics = self.storage_monitor.observe()
                 now = time.monotonic()
-                if metrics["used_percent"] >= 75 and now - self.storage_monitor.last_maintenance >= 300:
+                if metrics["used_percent"] >= self.storage_monitor.preventive_threshold and now - self.storage_monitor.last_maintenance >= 24 * 3600:
                     self.storage_monitor.last_maintenance = now
-                    removed = storage.apply_retention(self.conn)
-                    self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                    self.conn.commit()
-                    log.warning("storage preventive retention at %.2f%% volume use: %s",
-                                metrics["used_percent"], removed)
-                    self.storage_monitor.note_write_success()
+                    def maintain_database():
+                        maintenance_conn = sqlite3.connect(DB_PATH, timeout=3)
+                        try:
+                            maintenance_conn.execute("PRAGMA busy_timeout=3000")
+                            result = storage.apply_retention(maintenance_conn)
+                            maintenance_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                            return result
+                        finally:
+                            maintenance_conn.close()
+                    try:
+                        removed = await asyncio.to_thread(maintain_database)
+                        log.warning("daily storage maintenance at %.2f%% volume use: %s",
+                                    metrics["used_percent"], removed)
+                        self.storage_monitor.note_write_success()
+                    except sqlite3.Error as exc:
+                        if self.storage_monitor.note_write_failure(exc):
+                            pass
+                        else:
+                            log.error("daily storage maintenance database error (%s); will retry next day",
+                                      type(exc).__name__)
                 if now - self.storage_monitor.last_report_log >= 300:
                     state.set_status(self.conn, "storage_usage", json.dumps(metrics, sort_keys=True))
                     self.storage_monitor.last_report_log = now
@@ -347,10 +365,9 @@ class ExecutionEngine:
             except Exception as exc:
                 if self.storage_monitor.note_write_failure(exc):
                     pass
-                elif isinstance(exc, sqlite3.OperationalError):
-                    log.error("storage monitor database error (%s); will retry in 30 seconds", type(exc).__name__)
-                else:
+                elif time.monotonic() - self.storage_monitor.last_error_log >= 60:
                     log.exception("storage monitor failed; will retry in 30 seconds")
+                    self.storage_monitor.last_error_log = time.monotonic()
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=30)
 
@@ -409,7 +426,9 @@ class ExecutionEngine:
             except Exception as exc:
                 state.set_status(self.conn, "settlement_step_status", "error")
                 state.set_status(self.conn, "settlement_step_error", f"{type(exc).__name__}: {str(exc)[:180]}")
-                log.exception("independent paper settlement pass failed; positions remain retryable")
+                if time.monotonic() - self._last_settlement_error_log >= 60:
+                    log.exception("independent paper settlement pass failed; repeat logs are rate-limited for 60 seconds")
+                    self._last_settlement_error_log = time.monotonic()
             elapsed = asyncio.get_running_loop().time() - started
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=max(5.0, 15.0 - elapsed))
@@ -755,6 +774,7 @@ class ExecutionEngine:
 
     async def _cycle_impl(self) -> None:
         cycle_started = asyncio.get_running_loop().time()
+        self.risk.begin_cycle()
         now = dt.datetime.now(dt.UTC)
         book_budget_seconds = 20.0
 
@@ -970,10 +990,11 @@ class ExecutionEngine:
             elif book.best_bid is not None:
                 marks[ticker] = book.best_bid
 
-            state.record_live_candle(
-                self.conn, market, int(now.timestamp()),
-                book.best_bid, book.best_ask,
-            )
+            if not self.storage_monitor.collection_throttled:
+                state.record_live_candle(
+                    self.conn, market, int(now.timestamp()),
+                    book.best_bid, book.best_ask,
+                )
             recent_candles = state.recent_live_candles(
                 self.conn, int(now.timestamp()) - 20 * 60,
             ).get(ticker, [])
@@ -1172,6 +1193,7 @@ class ExecutionEngine:
                     no_signal_counts[strategy.name] += 1
                 for sig in signals:
                     n_signals += 1
+                    independent_strategy_fair_value = min(0.99, max(0.01, float(sig.fair_value)))
                     model_probability = features.get("active_model_yes_probability")
                     if model_probability is not None:
                         sig.fair_value = min(0.99, max(0.01,
@@ -1188,7 +1210,9 @@ class ExecutionEngine:
                             else (1.0 - model_probability if model_probability is not None else None)
                         )
                         high_price_review = review_high_price_entry(
-                            sig.side, side_price, probability, model_side_probability,
+                            sig.side, side_price,
+                            independent_strategy_fair_value if sig.side == "yes" else 1.0 - independent_strategy_fair_value,
+                            model_side_probability,
                         )
                     depth_levels = book.asks if sig.side == "yes" else book.bids
                     visible = sum(max(0.0, float(size)) for _, size in depth_levels[:5])
@@ -1199,7 +1223,7 @@ class ExecutionEngine:
                     except (TypeError, ValueError):
                         hours = None
                     time_factor = 0.75 if hours is None else 1.0 / (1.0 + max(0.0, hours - 24.0) / 24.0)
-                    learning = state.strategy_learning(self.conn, sig.strategy)
+                    learning = self.risk.learning(sig.strategy)
                     risk_factor = float(learning.get("risk_multiplier", 1.0))
                     priority = edge * liquidity_factor * data_factor * time_factor * risk_factor
                     ranked_signals.append((priority, edge, liquidity_factor, time_factor, risk_factor,
@@ -1413,7 +1437,7 @@ class ExecutionEngine:
             "risk_block_reasons": dict(risk_blocks),
             "no_signal_by_strategy": dict(no_signal_counts),
             "learning": {
-                strategy.name: state.strategy_learning(self.conn, strategy.name)
+                strategy.name: self.risk.learning(strategy.name)
                 for strategy in self.strategies + self.shadow_strategies
             },
             "exit_learning": {

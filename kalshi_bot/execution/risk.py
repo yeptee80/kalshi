@@ -43,6 +43,21 @@ class RiskManager:
         self.mode = mode
         self.bankroll = float(bankroll)
         self.start_of_day_balance = float(bankroll)
+        self._learning_cache: dict[str, dict] = {}
+        self._cycle_cache_active = False
+
+    def begin_cycle(self) -> None:
+        """Reuse learning statistics throughout one scan; refresh next cycle."""
+        self._learning_cache.clear()
+        self._cycle_cache_active = True
+
+    def learning(self, strategy: str) -> dict:
+        key = str(strategy or "unknown")
+        if not self._cycle_cache_active:
+            return state.strategy_learning(self.conn, key)
+        if key not in self._learning_cache:
+            self._learning_cache[key] = state.strategy_learning(self.conn, key)
+        return self._learning_cache[key]
 
     def kill_switch_on(self) -> bool:
         return (state.get_status(
@@ -285,7 +300,7 @@ class RiskManager:
         correlation_cap = total_cap * CORRELATED_EXPOSURE_FRACTION
         correlated_remaining = max(0.0, correlation_cap - self._correlated_exposure(sig.ticker))
 
-        learning = state.strategy_learning(self.conn, sig.strategy)
+        learning = self.learning(sig.strategy)
         budget = min(
             KELLY_FRACTION * kelly * available * learning["risk_multiplier"],
             trade_cap,
@@ -350,7 +365,7 @@ class RiskManager:
         probability = sig.fair_value if sig.side == "yes" else 1.0 - sig.fair_value
         one_contract_fee = taker_fee(unit_cost, 1.0)
         net_edge_after_fee = float(probability) - unit_cost - one_contract_fee
-        learning = state.strategy_learning(self.conn, sig.strategy)
+        learning = self.learning(sig.strategy)
         learned_floor = one_contract_fee * float(learning.get("entry_minimum_fee_multiple", 0.0))
         if net_edge_after_fee <= 0:
             return RiskDecision(False, 0.0, "non-positive expected value after taker fee")

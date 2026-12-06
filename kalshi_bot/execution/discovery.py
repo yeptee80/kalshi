@@ -53,10 +53,11 @@ def _market_page(response, lane: str) -> tuple[list, str | None]:
 class IncrementalMarketDiscovery:
     def __init__(
         self, client, conn, *, short_batch: int = 8, sports_batch: int = 8,
-        additional_series: list[str] | None = None,
+        additional_series: list[str] | None = None, storage_monitor=None,
     ):
         self.client = client
         self.conn = conn
+        self.storage_monitor = storage_monitor
         self.short_batch = max(1, int(short_batch))
         self.sports_batch = max(1, int(sports_batch))
         self.market_cache: dict[str, dict] = {}
@@ -217,7 +218,9 @@ class IncrementalMarketDiscovery:
             status in ("open", "active") and open_ts is not None and open_ts > now_ts
         )
         if preopen and (close_ts is None or close_ts > now_ts):
-            first_seen = state.record_upcoming_market(self.conn, market)
+            first_seen = False
+            if not (self.storage_monitor and self.storage_monitor.collection_throttled):
+                first_seen = state.record_upcoming_market(self.conn, market)
             if first_seen and ticker not in self._announced_upcoming:
                 log.info(
                     "PREMARKET candidate ticker=%s category=%s name=%s open_time=%s close_time=%s "
@@ -254,7 +257,10 @@ class IncrementalMarketDiscovery:
                 continue
             self.market_cache[ticker] = market
             self._seen_at[ticker] = time.time()
-            upsert_market(self.conn, market, market["series_ticker"])
+            # At 85% volume use fresh pages in-memory for discovery/trading but
+            # stop rewriting bulky raw market JSON until cleanup restores room.
+            if not (self.storage_monitor and self.storage_monitor.collection_throttled):
+                upsert_market(self.conn, market, market["series_ticker"])
         self.conn.commit()
         return counts
 

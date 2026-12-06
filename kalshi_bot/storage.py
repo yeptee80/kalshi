@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import errno
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -95,20 +96,24 @@ def database_inventory(conn: sqlite3.Connection, db_path: Path) -> dict:
 
 def _accounting_fingerprint(conn: sqlite3.Connection) -> dict:
     """Values that must survive cache maintenance and database compaction."""
-    expressions = {
-        "bot_positions": "COUNT(*), COALESCE(SUM(contracts),0), COALESCE(SUM(contracts*avg_price),0)",
-        "bot_fills": "COUNT(*), COALESCE(SUM(contracts),0), COALESCE(SUM(price*contracts),0), COALESCE(SUM(fee),0)",
-        "bot_settlements": "COUNT(*), COALESCE(SUM(payout),0), COALESCE(SUM(cost_basis),0), COALESCE(SUM(realized_pnl),0)",
-        "bot_cash_ledger": "COUNT(*), COALESCE(SUM(amount),0)",
-        "bot_trade_outcomes": "COUNT(*), COALESCE(SUM(realized_pnl),0), COALESCE(SUM(fees),0)",
-        "bot_shadow_trades": "COUNT(*), COALESCE(SUM(hold_pnl),0)",
-        "bot_equity": "COUNT(*), COALESCE(SUM(cash),0), COALESCE(SUM(equity),0)",
-    }
+    tables = (
+        "bot_positions", "bot_fills", "bot_settlements", "bot_cash_ledger",
+        "bot_trade_outcomes", "bot_shadow_trades", "bot_equity",
+        "bot_market_feature_samples", "bot_external_signal_validation",
+        "bot_status", "bot_profit_peaks", "bot_resting_orders",
+    )
     result = {}
-    for table, fields in expressions.items():
+    for table in tables:
         exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
         if exists:
-            result[table] = tuple(conn.execute(f'SELECT {fields} FROM "{table}"').fetchone())
+            digest = hashlib.sha256()
+            count = 0
+            for row in conn.execute(f'SELECT * FROM "{table}" ORDER BY rowid'):
+                digest.update(json.dumps(tuple(row), sort_keys=True, separators=(",", ":"),
+                                         ensure_ascii=False, default=str).encode("utf-8"))
+                digest.update(b"\n")
+                count += 1
+            result[table] = (count, digest.hexdigest())
     return result
 
 
@@ -118,7 +123,7 @@ def _delete_rows(conn: sqlite3.Connection, sql: str, args: tuple = ()) -> int:
 
 
 def apply_retention(conn: sqlite3.Connection) -> dict:
-    """Prune only old raw/cache data; preserve all core accounting and learning."""
+    """Summarize then prune raw/cache data; preserve durable trade/account rows."""
     removed = {}
     existing = {row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'"
@@ -129,48 +134,163 @@ def apply_retention(conn: sqlite3.Connection) -> dict:
             removed[key] = _delete_rows(conn, sql, args)
             conn.commit()
 
+    # Keep one compact daily market bar/trade summary before raw price data ages
+    # out. The summary is keyed by market/day and is safe to upsert repeatedly.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS bot_market_daily_summary (
+            ticker TEXT NOT NULL,
+            day_utc TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'unknown',
+            open REAL, high REAL, low REAL, close REAL,
+            candle_volume REAL NOT NULL DEFAULT 0,
+            candle_count INTEGER NOT NULL DEFAULT 0,
+            trade_count INTEGER NOT NULL DEFAULT 0,
+            trade_volume REAL NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(ticker, day_utc)
+        )
+    """)
+    existing.add("bot_market_daily_summary")
+    candle_exists = "candles" in existing
+    trades_exists = "trades" in existing
+    if candle_exists:
+        conn.execute("""
+            WITH ranked AS (
+                SELECT market_ticker, date(end_ts,'unixepoch') AS day_utc,
+                       end_ts, open, high, low, close, COALESCE(volume,0) AS volume,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY market_ticker,date(end_ts,'unixepoch') ORDER BY end_ts
+                       ) AS first_row,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY market_ticker,date(end_ts,'unixepoch') ORDER BY end_ts DESC
+                       ) AS last_row
+                FROM candles WHERE end_ts < ?
+            ), agg AS (
+                SELECT market_ticker,day_utc,
+                    MAX(CASE WHEN first_row=1 THEN open END) AS open,
+                    MAX(high) AS high, MIN(low) AS low,
+                    MAX(CASE WHEN last_row=1 THEN close END) AS close,
+                    SUM(volume) AS candle_volume,COUNT(*) AS candle_count
+                FROM ranked GROUP BY market_ticker,day_utc
+            )
+            INSERT INTO bot_market_daily_summary(
+                ticker,day_utc,category,open,high,low,close,candle_volume,candle_count,updated_at
+            )
+            SELECT agg.market_ticker,agg.day_utc,COALESCE(markets.series_ticker,'unknown'),
+                   agg.open,agg.high,agg.low,agg.close,agg.candle_volume,agg.candle_count,?
+            FROM agg LEFT JOIN markets ON markets.ticker=agg.market_ticker
+            WHERE 1
+            ON CONFLICT(ticker,day_utc) DO UPDATE SET
+                category=excluded.category,open=COALESCE(bot_market_daily_summary.open,excluded.open),
+                high=CASE WHEN bot_market_daily_summary.high IS NULL THEN excluded.high
+                          ELSE MAX(bot_market_daily_summary.high,excluded.high) END,
+                low=CASE WHEN bot_market_daily_summary.low IS NULL THEN excluded.low
+                         ELSE MIN(bot_market_daily_summary.low,excluded.low) END,
+                close=excluded.close,
+                candle_volume=MAX(bot_market_daily_summary.candle_volume,excluded.candle_volume),
+                candle_count=MAX(bot_market_daily_summary.candle_count,excluded.candle_count),
+                updated_at=excluded.updated_at
+        """, (int(time.time()) - 48 * 3600,
+              dt.datetime.now(dt.UTC).isoformat()))
+        conn.commit()
+    if trades_exists:
+        conn.execute("""
+            INSERT INTO bot_market_daily_summary(
+                ticker,day_utc,category,trade_count,trade_volume,updated_at
+            )
+            SELECT t.market_ticker,date(t.created_time),COALESCE(m.series_ticker,'unknown'),
+                   COUNT(*),SUM(COALESCE(t.count,0)),?
+            FROM trades t LEFT JOIN markets m ON m.ticker=t.market_ticker
+            WHERE t.created_time < ?
+            GROUP BY t.market_ticker,date(t.created_time)
+            ON CONFLICT(ticker,day_utc) DO UPDATE SET
+                trade_count=MAX(bot_market_daily_summary.trade_count,excluded.trade_count),
+                trade_volume=MAX(bot_market_daily_summary.trade_volume,excluded.trade_volume),
+                category=excluded.category,updated_at=excluded.updated_at
+        """, (dt.datetime.now(dt.UTC).isoformat(), _iso_days_ago(2)))
+        conn.commit()
+
     # High-volume raw order book messages have no dependency from paper fills.
     run("orderbook_log:retention", "DELETE FROM orderbook_log WHERE recv_ts_ms < ?",
-        (int((time.time() - 2 * 86400) * 1000),))
-    # Keep raw exchange trade tape for 30 days; normalized paper accounting is untouched.
-    run("trades:retention", "DELETE FROM trades WHERE created_time < ?", (_iso_days_ago(30),))
-    # Keep historical candles for one year, but discard data for old closed markets.
-    run("candles:age", "DELETE FROM candles WHERE end_ts < ?", (int(time.time()) - 365 * 86400,))
+        (int((time.time() - 24 * 3600) * 1000),))
+    run("trades:retention", "DELETE FROM trades WHERE created_time < ?", (_iso_days_ago(2),))
+    run("candles:age", "DELETE FROM candles WHERE end_ts < ?", (int(time.time()) - 48 * 3600,))
     run("bot_external_candles:age", "DELETE FROM bot_external_candles WHERE candle_ts < ?",
-        (int(time.time()) - 400 * 86400,))
+        (int(time.time()) - 48 * 3600,))
     run("bot_live_candles:age", "DELETE FROM bot_live_candles WHERE end_ts < ?",
-        (int(time.time()) - 2 * 3600,))
+        (int(time.time()) - 48 * 3600,))
     run("bot_sports_availability_snapshots:age",
-        "DELETE FROM bot_sports_availability_snapshots WHERE observed_at < ?", (_iso_days_ago(30),))
+        "DELETE FROM bot_sports_availability_snapshots WHERE observed_at < ?", (_iso_days_ago(7),))
     run("bot_sports_reference_snapshots:age",
-        "DELETE FROM bot_sports_reference_snapshots WHERE observed_at < ?", (_iso_days_ago(30),))
-    run("bot_external_markets:age", "DELETE FROM bot_external_markets WHERE observed_at < ?", (_iso_days_ago(14),))
-    run("bot_kalshi_combo_markets:age", "DELETE FROM bot_kalshi_combo_markets WHERE updated_at < ?", (_iso_days_ago(30),))
+        "DELETE FROM bot_sports_reference_snapshots WHERE observed_at < ?", (_iso_days_ago(7),))
+    run("bot_external_markets:age", "DELETE FROM bot_external_markets WHERE observed_at < ?", (_iso_days_ago(7),))
+    run("bot_kalshi_combo_markets:age", "DELETE FROM bot_kalshi_combo_markets WHERE updated_at < ?", (_iso_days_ago(7),))
     run("bot_upcoming_markets:age",
         "DELETE FROM bot_upcoming_markets WHERE last_seen_at < ? AND status NOT IN ('open','unopened')",
-        (_iso_days_ago(30),))
+        (_iso_days_ago(7),))
+    if "bot_upcoming_markets" in existing and "markets" in existing:
+        dependency_checks = [
+            "NOT EXISTS (SELECT 1 FROM bot_positions p WHERE p.ticker=u.ticker AND p.mode='paper' AND p.contracts!=0)",
+        ]
+        if "bot_resting_orders" in existing:
+            dependency_checks.append("NOT EXISTS (SELECT 1 FROM bot_resting_orders o WHERE o.ticker=u.ticker)")
+        if "bot_shadow_trades" in existing:
+            dependency_checks.append("NOT EXISTS (SELECT 1 FROM bot_shadow_trades s WHERE s.ticker=u.ticker AND s.status='pending')")
+        removed["bot_upcoming_markets:settled_cache"] = _delete_rows(conn, """
+            DELETE FROM bot_upcoming_markets AS u
+            WHERE EXISTS (
+                SELECT 1 FROM markets m WHERE m.ticker=u.ticker
+                    AND lower(COALESCE(m.status,'')) IN ('closed','settled','finalized','determined','resolved')
+                    AND lower(COALESCE(m.result,'')) IN ('yes','no','void')
+                    AND COALESCE(m.expiration_time,m.close_time,m.fetched_at) < ?
+            ) AND """ + " AND ".join(dependency_checks), (_iso_days_ago(1),))
+        conn.commit()
+    # De-duplicate replayed orderbook updates by venue sequence number. Keep
+    # all distinct deltas; only byte-identical duplicate observations collapse.
+    if "orderbook_log" in existing:
+        removed["orderbook_log:duplicates"] = _delete_rows(conn, """
+            DELETE FROM orderbook_log WHERE id IN (
+                SELECT id FROM (
+                    SELECT id,ROW_NUMBER() OVER (
+                        PARTITION BY ticker,channel,seq ORDER BY recv_ts_ms DESC,id DESC
+                    ) AS n FROM orderbook_log WHERE seq IS NOT NULL
+                ) WHERE n>1
+            )
+        """)
+        conn.commit()
+        removed["orderbook_log:identical_second_duplicates"] = _delete_rows(conn, """
+            DELETE FROM orderbook_log WHERE id IN (
+                SELECT id FROM (
+                    SELECT id,ROW_NUMBER() OVER (
+                        PARTITION BY ticker,channel,CAST(recv_ts_ms/1000 AS INTEGER),payload
+                        ORDER BY recv_ts_ms DESC,id DESC
+                    ) AS n FROM orderbook_log WHERE seq IS NULL
+                ) WHERE n>1
+            )
+        """)
+        conn.commit()
     # Keep current market catalog and all tickers referenced by positions or durable history.
     if "markets" in existing:
-        old_tickers = [row[0] for row in conn.execute(
-            "SELECT ticker FROM markets WHERE status NOT IN ('open','unopened') "
-            "AND COALESCE(expiration_time,close_time,fetched_at) < ? "
-            "AND ticker NOT IN (SELECT ticker FROM bot_positions WHERE mode='paper') "
-            "AND ticker NOT IN (SELECT ticker FROM bot_fills) "
-            "AND ticker NOT IN (SELECT ticker FROM bot_settlements) "
-            "AND ticker NOT IN (SELECT ticker FROM bot_shadow_trades) "
-            "AND ticker NOT IN (SELECT ticker FROM bot_trade_outcomes)", (_iso_days_ago(30),)
-        )]
-        if old_tickers:
-            marks = ",".join("?" for _ in old_tickers)
-            if "candles" in existing:
-                removed["candles:stale_markets"] = _delete_rows(
-                    conn, f"DELETE FROM candles WHERE market_ticker IN ({marks})", tuple(old_tickers))
-            if "trades" in existing:
-                removed["trades:stale_markets"] = _delete_rows(
-                    conn, f"DELETE FROM trades WHERE market_ticker IN ({marks})", tuple(old_tickers))
-            removed["markets:stale_unreferenced"] = _delete_rows(
-                conn, f"DELETE FROM markets WHERE ticker IN ({marks})", tuple(old_tickers))
-            conn.commit()
+        # Only evict terminal cache rows with a confirmed outcome, after 24h,
+        # and only when no live paper position/order or unresolved shadow label
+        # still needs the market. Durable fills, settlements, outcomes, and
+        # daily summaries intentionally remain.
+        clauses = [
+            "lower(COALESCE(m.status,'')) IN ('closed','settled','finalized','determined','resolved')",
+            "lower(COALESCE(m.result,'')) IN ('yes','no','void')",
+            "COALESCE(m.expiration_time,m.close_time,m.fetched_at) < ?",
+            "NOT EXISTS (SELECT 1 FROM bot_positions p WHERE p.ticker=m.ticker AND p.mode='paper' AND p.contracts!=0)",
+        ]
+        args = [_iso_days_ago(1)]
+        if "bot_resting_orders" in existing:
+            clauses.append("NOT EXISTS (SELECT 1 FROM bot_resting_orders o WHERE o.ticker=m.ticker)")
+        if "bot_shadow_trades" in existing:
+            clauses.append("NOT EXISTS (SELECT 1 FROM bot_shadow_trades s WHERE s.ticker=m.ticker AND s.status='pending')")
+        if "bot_market_feature_samples" in existing:
+            clauses.append("NOT EXISTS (SELECT 1 FROM bot_market_feature_samples f WHERE f.ticker=m.ticker AND f.result IS NULL)")
+        removed["markets:stale_unreferenced"] = _delete_rows(
+            conn, "DELETE FROM markets AS m WHERE " + " AND ".join(clauses), tuple(args))
+        conn.commit()
 
     # Collapse duplicate sports snapshots within a 15-minute interval, keeping
     # the newest observation for each ticker/source or provider/sport/event.
@@ -202,7 +322,7 @@ def apply_retention(conn: sqlite3.Connection) -> dict:
         """)
         conn.commit()
     # Old, unacted signals are redundant with the persistent shadow evaluation.
-    run("bot_signals:old_unacted", "DELETE FROM bot_signals WHERE acted=0 AND ts < ?", (_iso_days_ago(90),))
+    run("bot_signals:old_unacted", "DELETE FROM bot_signals WHERE acted=0 AND ts < ?", (_iso_days_ago(7),))
 
     # A full checkpoint releases WAL pages before opening the long-running engine connection.
     try:
@@ -252,6 +372,17 @@ def _backup_to_temp(db_path: Path) -> tuple[Path, Path, int]:
 def _verify_critical_rows(conn: sqlite3.Connection, expected: dict) -> None:
     if _accounting_fingerprint(conn) != expected:
         raise sqlite3.DatabaseError("paper accounting/learning rows changed during storage compaction")
+
+
+def _daily_summary_fingerprint(conn: sqlite3.Connection) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    count = 0
+    for row in conn.execute("SELECT * FROM bot_market_daily_summary ORDER BY ticker,day_utc"):
+        digest.update(json.dumps(tuple(row), sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=False, default=str).encode("utf-8"))
+        digest.update(b"\n")
+        count += 1
+    return count, digest.hexdigest()
 
 
 def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
@@ -317,6 +448,7 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
             work.commit()
             after_prune = database_inventory(work, backup_db)
             _verify_critical_rows(work, expected_critical)
+            expected_summaries = _daily_summary_fingerprint(work)
             escaped = str(backup_db.with_name(f"kalshi-compacted-{int(time.time())}.sqlite3")).replace("'", "''")
             candidate = Path(escaped.replace("''", "'"))
             work.execute(f"VACUUM INTO '{escaped}'")
@@ -329,6 +461,8 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
             if integrity != "ok":
                 raise sqlite3.DatabaseError(f"compacted database integrity check failed: {integrity}")
             _verify_critical_rows(check, expected_critical)
+            if _daily_summary_fingerprint(check) != expected_summaries:
+                raise sqlite3.DatabaseError("daily market learning summaries changed during compaction")
         finally:
             check.close()
 
@@ -375,6 +509,8 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
             if pending_check.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise sqlite3.DatabaseError("copied compacted database failed integrity check")
             _verify_critical_rows(pending_check, expected_critical)
+            if _daily_summary_fingerprint(pending_check) != expected_summaries:
+                raise sqlite3.DatabaseError("copied daily learning summaries failed verification")
         finally:
             pending_check.close()
         os.replace(recovered_pending, db_path)
@@ -386,6 +522,8 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
             if final_integrity != "ok":
                 raise sqlite3.DatabaseError("final database verification failed after compaction")
             _verify_critical_rows(final, expected_critical)
+            if _daily_summary_fingerprint(final) != expected_summaries:
+                raise sqlite3.DatabaseError("final daily learning summaries failed verification")
             final.execute("PRAGMA journal_mode=WAL")
         finally:
             final.close()
@@ -434,7 +572,7 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
 class StorageMonitor:
     """In-memory disk/write-failure gate that does not depend on SQLite writes."""
 
-    def __init__(self, db_path: Path, critical_percent: float = 95.0):
+    def __init__(self, db_path: Path, critical_percent: float = 90.0):
         self.db_path = db_path
         self.critical_percent = critical_percent
         self.entries_blocked = False
@@ -443,9 +581,14 @@ class StorageMonitor:
         self.last_report_log = 0.0
         self.last_maintenance = 0.0
         self.last_usage = volume_usage(db_path)
+        self.preventive_threshold = 75.0
+        self.collection_throttle_threshold = 85.0
+        self.critical_percent = min(90.0, float(critical_percent))
+        self.collection_throttled = self.last_usage["used_percent"] >= self.collection_throttle_threshold
 
     def observe(self) -> dict:
         self.last_usage = volume_usage(self.db_path)
+        self.collection_throttled = self.last_usage["used_percent"] >= self.collection_throttle_threshold
         self.entries_blocked = self.write_failed or self.last_usage["used_percent"] >= self.critical_percent
         now = time.monotonic()
         if self.entries_blocked and now - self.last_report_log >= 60:
@@ -456,8 +599,13 @@ class StorageMonitor:
                 "write_failed": self.write_failed}
 
     def note_write_success(self) -> None:
-        self.write_failed = False
-        self.observe()
+        """Only clear a disk-full latch after verified headroom is restored."""
+        usage = volume_usage(self.db_path)
+        self.last_usage = usage
+        self.collection_throttled = usage["used_percent"] >= self.collection_throttle_threshold
+        if usage["used_percent"] < self.collection_throttle_threshold:
+            self.write_failed = False
+        self.entries_blocked = self.write_failed or usage["used_percent"] >= self.critical_percent
 
     def note_write_failure(self, exc: BaseException) -> bool:
         message = str(exc).lower()
