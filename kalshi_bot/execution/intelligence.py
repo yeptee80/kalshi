@@ -364,24 +364,30 @@ def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, 
     # and minute buckets; exclude outcomes that disagree with the venue cache.
     shadow_rows = conn.execute(
         "SELECT t.ticker,t.side,t.fair_value,t.entry_price,t.created_at,t.market_result,"
-        "t.settled_at,m.result,m.status,m.close_time,m.expiration_time "
-        "FROM bot_shadow_trades t JOIN markets m ON m.ticker=t.ticker "
+        "t.settled_at,t.market_close_time,m.result AS cached_result,m.status AS cached_status,"
+        "m.close_time,m.expiration_time "
+        "FROM bot_shadow_trades t LEFT JOIN markets m ON m.ticker=t.ticker "
         "WHERE t.status='settled' AND lower(COALESCE(t.market_result,'')) IN ('yes','no') "
-        "AND lower(COALESCE(m.status,'')) IN ('closed','settled','finalized','determined','resolved') "
-        "AND lower(COALESCE(m.result,'')) IN ('yes','no') "
         "ORDER BY t.created_at,t.ticker,t.strategy,t.id"
     ).fetchall()
     for row in shadow_rows:
         ticker = str(row["ticker"] or "")
         if not ticker or ticker in seen:
             continue
-        result = str(row["result"] or "").lower()
-        market_result = str(row["market_result"] or "").lower()
+        result = str(row["market_result"] or "").lower()
+        cached_result = str(row["cached_result"] or "").lower()
+        cached_status = str(row["cached_status"] or "").lower()
         side = str(row["side"] or "").lower()
         created_at = str(row["created_at"] or "")
         settled_at = str(row["settled_at"] or "")
-        close_at = row["close_time"] or row["expiration_time"]
-        if (result not in ("yes", "no") or result != market_result
+        close_at = row["market_close_time"] or row["close_time"] or row["expiration_time"]
+        terminal_status = cached_status in ("closed", "settled", "finalized", "determined", "resolved")
+        cache_conflicts = terminal_status and cached_result in ("yes", "no") and cached_result != result
+        # The settlement worker marks a shadow row settled only after the
+        # venue returns a decisive result and terminal market status. Persisting
+        # that official close time lets the sample survive market-cache eviction.
+        # If a retained terminal cache record contradicts it, reject the sample.
+        if (result not in ("yes", "no") or cache_conflicts
                 or side not in ("yes", "no") or not created_at or not settled_at
                 or not close_at or created_at >= str(close_at) or created_at >= settled_at):
             continue
