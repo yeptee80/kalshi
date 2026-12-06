@@ -144,7 +144,13 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
 
 def record_feature_sample(conn: sqlite3.Connection, ticker: str, features: dict,
                           observed_at: str | None = None) -> None:
-    """Keep the first valid open-market observation per ticker for unbiased labels."""
+    """Keep one point-in-time row per ticker, refreshing it while still open.
+
+    Early discovery often happens before enough bars exist to calculate
+    indicators. Update only unresolved labels, and only when the current
+    observation has at least as much candle context. Once a result is attached,
+    the historical training row is immutable.
+    """
     # Learning may use a fresh, uncrossed two-sided quote even when its spread
     # or depth makes it unsuitable for a paper entry. Trading filters remain
     # unchanged; labels still come only from confirmed outcomes.
@@ -153,9 +159,29 @@ def record_feature_sample(conn: sqlite3.Connection, ticker: str, features: dict,
     stamp = observed_at or datetime.fromtimestamp(float(features["observed_at"]), UTC).isoformat()
     values = {name: features.get(name) for name in FEATURE_NAMES}
     values["__context"] = features.get("candlestick_context") or {}
+    context = values["__context"]
+    market_context = context.get("market") or {}
+    underlying_context = context.get("underlying") or {}
+    context_score = (
+        2 * len(market_context.get("timeframes_minutes") or [])
+        + 2 * len(underlying_context.get("timeframes_minutes") or [])
+        + sum(len(frame.get("patterns") or [])
+              for report in (market_context, underlying_context)
+              for frame in (report.get("by_timeframe") or {}).values())
+        + sum(features.get(name) is not None for name in (
+            "candle_rsi_14", "candle_macd_histogram", "candle_ma_trend_strength",
+            "spot_rsi_14", "spot_macd_histogram", "spot_ma_trend_strength",
+        ))
+    )
+    values["__context_score"] = context_score
     conn.execute(
-        "INSERT OR IGNORE INTO bot_market_feature_samples(ticker,observed_at,features_json,result,resolved_at) "
-        "VALUES(?,?,?,NULL,NULL)", (ticker, stamp, json.dumps(values, sort_keys=True)),
+        "INSERT INTO bot_market_feature_samples(ticker,observed_at,features_json,result,resolved_at) "
+        "VALUES(?,?,?,NULL,NULL) ON CONFLICT(ticker) DO UPDATE SET "
+        "observed_at=excluded.observed_at,features_json=excluded.features_json "
+        "WHERE bot_market_feature_samples.result IS NULL AND "
+        "COALESCE(json_extract(bot_market_feature_samples.features_json,'$.__context_score'),-1) "
+        "< json_extract(excluded.features_json,'$.__context_score')",
+        (ticker, stamp, json.dumps(values, sort_keys=True)),
     )
     conn.commit()
 

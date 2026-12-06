@@ -156,6 +156,25 @@ def test_cached_decisive_result_settles_without_live_lookup(tmp_path):
     assert conn.execute("SELECT COUNT(*) AS n FROM bot_settlements").fetchone()["n"] == 1
 
 
+@pytest.mark.parametrize("status", ["determined", "resolved", "closed"])
+def test_official_terminal_status_aliases_settle_once(tmp_path, status):
+    conn = _conn(tmp_path)
+    ticker = "KXZEC15M-26DEC061015-15"
+    state.apply_fill_to_position(conn, "paper", ticker, -0.51, 0.14, "paper")
+    client = FakeClient({ticker: {"status": status, "result": "no"}})
+
+    records = asyncio.run(settle.settle_open_positions(client, conn, "paper"))
+    repeated = asyncio.run(settle.settle_open_positions(client, conn, "paper"))
+
+    assert len(records) == 1
+    assert records[0].result == "no"
+    assert records[0].payout == pytest.approx(0.51)
+    assert records[0].realized_pnl == pytest.approx(0.0714)
+    assert repeated == []
+    assert state.get_positions(conn, "paper") == {}
+    assert conn.execute("SELECT COUNT(*) AS n FROM bot_settlements").fetchone()["n"] == 1
+
+
 def test_lookup_exception_preserves_open_position_for_retry(tmp_path):
     conn = _conn(tmp_path)
     ticker = "KXFOO-RETRY"

@@ -624,9 +624,20 @@ class ExecutionEngine:
                         log.info("adaptive market model activated after chronological validation: n=%d brier=%.4f baseline=%.4f",
                                  sample_count, result["candidate"]["validation_brier"], result["candidate"]["baseline_brier"])
                     elif result.get("status") == "rejected":
-                        log.info("adaptive market model candidate rejected; validated model preserved: n=%d", sample_count)
+                        candidate = result.get("candidate") or {}
+                        log.info(
+                            "adaptive market model candidate rejected; validated model preserved: "
+                            "n=%d reason=%s fresh_validation=%s brier=%s baseline=%s active_brier=%s",
+                            sample_count, result.get("rejection_reason", "candidate_failed_validation"),
+                            result.get("fresh_validation_count", candidate.get("validation_count")),
+                            candidate.get("validation_brier"), candidate.get("baseline_brier"),
+                            candidate.get("active_model_fresh_validation_brier"),
+                        )
                     else:
-                        log.info("adaptive market model is waiting for resolved data: n=%d", sample_count)
+                        log.info(
+                            "adaptive market model is waiting for resolved data: n=%d status=%s fresh_validation=%s",
+                            sample_count, result.get("status"), result.get("fresh_validation_count"),
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception:

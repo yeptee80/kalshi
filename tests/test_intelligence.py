@@ -44,14 +44,28 @@ def test_feature_samples_persist_and_get_labeled_once(tmp_path):
                 "momentum_3": 0.02, "momentum_10": 0.04,
                 "realized_volatility": 0.01, "reversal": 0.0}
     record_feature_sample(conn, "KXBTC15M-SAMPLE", features, "2026-12-01T00:00:00+00:00")
-    # Duplicate scans do not replace the original point-in-time sample.
+    # Equal-quality duplicate scans do not replace the original point-in-time sample.
     features["mid"] = 0.2
     record_feature_sample(conn, "KXBTC15M-SAMPLE", features, "2026-12-01T00:01:00+00:00")
     row = conn.execute("SELECT features_json FROM bot_market_feature_samples").fetchone()
     assert json.loads(row[0])["mid"] == 0.7
+    # A later observation can improve candle coverage while the label is
+    # unresolved; this remains one unique ticker sample.
+    features["candlestick_context"] = {
+        "market": {"timeframes_minutes": [1, 5], "by_timeframe": {}},
+        "underlying": {"timeframes_minutes": [1, 5, 15], "by_timeframe": {}},
+    }
+    record_feature_sample(conn, "KXBTC15M-SAMPLE", features, "2026-12-01T00:02:00+00:00")
+    row = conn.execute("SELECT observed_at,features_json FROM bot_market_feature_samples").fetchone()
+    assert row["observed_at"] == "2026-12-01T00:02:00+00:00"
+    assert json.loads(row["features_json"])["mid"] == 0.2
     assert resolve_feature_sample(conn, "KXBTC15M-SAMPLE", "yes") is True
     assert resolve_feature_sample(conn, "KXBTC15M-SAMPLE", "no") is False
+    # Resolved historical samples are immutable even if a later scan has more bars.
+    features["mid"] = 0.9
+    record_feature_sample(conn, "KXBTC15M-SAMPLE", features, "2026-12-01T00:03:00+00:00")
     assert conn.execute("SELECT result FROM bot_market_feature_samples").fetchone()[0] == "yes"
+    assert json.loads(conn.execute("SELECT features_json FROM bot_market_feature_samples").fetchone()[0])["mid"] == 0.2
     conn.close()
 
 

@@ -44,7 +44,11 @@ from kalshi_bot.execution.shadow import pending_shadow_tickers, settle_shadow_tr
 log = logging.getLogger("kalshi_bot.settle")
 
 DECISIVE = {"yes", "no", "void"}
-TERMINAL_STATUSES = {"settled", "finalized"}
+# Kalshi's public market API reports the official final state as
+# ``determined`` for many contracts (including the ZEC contract held by the
+# paper account). Only decisive outcomes are accepted below, so recognizing
+# these terminal aliases cannot settle an unresolved/void-unknown market.
+TERMINAL_STATUSES = {"settled", "finalized", "determined", "resolved", "closed"}
 SETTLEMENT_PROGRESS_KEY = "paper_settlement_progress"
 # Allow a public market-result lookup to clear the shared rate limiter and
 # complete its bounded HTTP retry window. Lookups are still concurrent and a
