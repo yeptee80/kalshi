@@ -141,6 +141,38 @@ def _delete_rows(conn: sqlite3.Connection, sql: str, args: tuple = ()) -> int:
     return max(0, int(cur.rowcount or 0))
 
 
+def compact_upcoming_payloads(conn: sqlite3.Connection, *, batch_size: int = 1000) -> dict:
+    """Shrink legacy watchlist JSON to the columns the watchlist actually uses."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bot_upcoming_markets'"
+    ).fetchone()
+    if not exists:
+        return {"rows_compacted": 0, "bytes_before": 0, "bytes_after": 0, "bytes_saved": 0}
+    compacted = before = after = 0
+    last_ticker = ""
+    while True:
+        rows = conn.execute(
+            "SELECT ticker,event_ticker,series_ticker,title,open_time,close_time,status,payload_json "
+            "FROM bot_upcoming_markets WHERE ticker>? AND length(COALESCE(payload_json,''))>512 "
+            "ORDER BY ticker LIMIT ?", (last_ticker, max(1, int(batch_size))),
+        ).fetchall()
+        if not rows:
+            break
+        for row in rows:
+            last_ticker = str(row["ticker"])
+            compact = json.dumps({key: row[key] for key in (
+                "ticker", "event_ticker", "series_ticker", "title", "open_time", "close_time", "status",
+            ) if row[key] is not None}, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+            old = str(row["payload_json"] or "")
+            before += len(old.encode("utf-8"))
+            after += len(compact.encode("utf-8"))
+            conn.execute("UPDATE bot_upcoming_markets SET payload_json=? WHERE ticker=?", (compact, last_ticker))
+            compacted += 1
+        conn.commit()
+    return {"rows_compacted": compacted, "bytes_before": before, "bytes_after": after,
+            "bytes_saved": max(0, before - after)}
+
+
 def compress_market_cache(conn: sqlite3.Connection, *, batch_size: int = 1000) -> dict:
     """Compress all legacy markets.raw payloads without dropping any fields.
 
@@ -246,7 +278,7 @@ def apply_retention(conn: sqlite3.Connection) -> dict:
                 candle_volume=MAX(bot_market_daily_summary.candle_volume,excluded.candle_volume),
                 candle_count=MAX(bot_market_daily_summary.candle_count,excluded.candle_count),
                 updated_at=excluded.updated_at
-        """, (int(time.time()) - 48 * 3600,
+        """, (int(time.time()) - 24 * 3600,
               dt.datetime.now(dt.UTC).isoformat()))
         conn.commit()
     if trades_exists:
@@ -263,27 +295,44 @@ def apply_retention(conn: sqlite3.Connection) -> dict:
                 trade_count=MAX(bot_market_daily_summary.trade_count,excluded.trade_count),
                 trade_volume=MAX(bot_market_daily_summary.trade_volume,excluded.trade_volume),
                 category=excluded.category,updated_at=excluded.updated_at
-        """, (dt.datetime.now(dt.UTC).isoformat(), _iso_days_ago(2)))
+        """, (dt.datetime.now(dt.UTC).isoformat(), _iso_days_ago(1)))
         conn.commit()
 
     # High-volume raw order book messages have no dependency from paper fills.
     run("orderbook_log:retention", "DELETE FROM orderbook_log WHERE recv_ts_ms < ?",
-        (int((time.time() - 24 * 3600) * 1000),))
-    run("trades:retention", "DELETE FROM trades WHERE created_time < ?", (_iso_days_ago(2),))
-    run("candles:age", "DELETE FROM candles WHERE end_ts < ?", (int(time.time()) - 48 * 3600,))
+        (int((time.time() - 12 * 3600) * 1000),))
+    run("trades:retention", "DELETE FROM trades WHERE created_time < ?", (_iso_days_ago(1),))
+    run("candles:age", "DELETE FROM candles WHERE end_ts < ?", (int(time.time()) - 24 * 3600,))
     run("bot_external_candles:age", "DELETE FROM bot_external_candles WHERE candle_ts < ?",
-        (int(time.time()) - 48 * 3600,))
+        (int(time.time()) - 24 * 3600,))
     run("bot_live_candles:age", "DELETE FROM bot_live_candles WHERE end_ts < ?",
-        (int(time.time()) - 48 * 3600,))
+        (int(time.time()) - 24 * 3600,))
     run("bot_sports_availability_snapshots:age",
         "DELETE FROM bot_sports_availability_snapshots WHERE observed_at < ?", (_iso_days_ago(7),))
     run("bot_sports_reference_snapshots:age",
         "DELETE FROM bot_sports_reference_snapshots WHERE observed_at < ?", (_iso_days_ago(7),))
     run("bot_external_markets:age", "DELETE FROM bot_external_markets WHERE observed_at < ?", (_iso_days_ago(7),))
     run("bot_kalshi_combo_markets:age", "DELETE FROM bot_kalshi_combo_markets WHERE updated_at < ?", (_iso_days_ago(7),))
-    run("bot_upcoming_markets:age",
-        "DELETE FROM bot_upcoming_markets WHERE last_seen_at < ? AND status NOT IN ('open','unopened')",
-        (_iso_days_ago(7),))
+    if "bot_upcoming_markets" in existing:
+        # Expired watchlist entries no longer need to survive merely because
+        # the venue left their status as unopened. Keep any row depended on by
+        # an open position/order, pending shadow label, or unresolved feature.
+        upcoming_dependencies = [
+            "NOT EXISTS (SELECT 1 FROM bot_positions p WHERE p.ticker=u.ticker AND p.mode='paper' AND p.contracts!=0)",
+        ]
+        if "bot_resting_orders" in existing:
+            upcoming_dependencies.append("NOT EXISTS (SELECT 1 FROM bot_resting_orders o WHERE o.ticker=u.ticker)")
+        if "bot_shadow_trades" in existing:
+            upcoming_dependencies.append("NOT EXISTS (SELECT 1 FROM bot_shadow_trades s WHERE s.ticker=u.ticker AND s.status='pending')")
+        if "bot_market_feature_samples" in existing:
+            upcoming_dependencies.append("NOT EXISTS (SELECT 1 FROM bot_market_feature_samples f WHERE f.ticker=u.ticker AND f.result IS NULL)")
+        removed["bot_upcoming_markets:age"] = _delete_rows(conn, """
+            DELETE FROM bot_upcoming_markets AS u WHERE (
+                u.last_seen_at < ? AND u.status NOT IN ('open','active','unopened','initialized','pending')
+                OR COALESCE(NULLIF(u.close_time,''),NULLIF(u.open_time,'')) < ?
+            ) AND """ + " AND ".join(upcoming_dependencies),
+            (_iso_days_ago(7), _iso_days_ago(1)))
+        conn.commit()
     if "bot_upcoming_markets" in existing and "markets" in existing:
         dependency_checks = [
             "NOT EXISTS (SELECT 1 FROM bot_positions p WHERE p.ticker=u.ticker AND p.mode='paper' AND p.contracts!=0)",
@@ -334,7 +383,7 @@ def apply_retention(conn: sqlite3.Connection) -> dict:
         clauses = [
             "lower(COALESCE(m.status,'')) IN ('closed','settled','finalized','determined','resolved')",
             "lower(COALESCE(m.result,'')) IN ('yes','no','void')",
-            "COALESCE(m.expiration_time,m.close_time,m.fetched_at) < ?",
+            "COALESCE(NULLIF(m.expiration_time,''),NULLIF(m.close_time,''),NULLIF(m.fetched_at,'')) < ?",
             "NOT EXISTS (SELECT 1 FROM bot_positions p WHERE p.ticker=m.ticker AND p.mode='paper' AND p.contracts!=0)",
         ]
         args = [_iso_days_ago(1)]
@@ -346,6 +395,23 @@ def apply_retention(conn: sqlite3.Connection) -> dict:
             clauses.append("NOT EXISTS (SELECT 1 FROM bot_market_feature_samples f WHERE f.ticker=m.ticker AND f.result IS NULL)")
         removed["markets:stale_unreferenced"] = _delete_rows(
             conn, "DELETE FROM markets AS m WHERE " + " AND ".join(clauses), tuple(args))
+        conn.commit()
+        # Some terminal/expired catalog rows never receive a final result.
+        # Retain them for seven days, then discard the cache only when no
+        # accounting, pending-learning, or execution state still depends on it.
+        old_unneeded = [
+            "COALESCE(m.expiration_time,m.close_time,m.fetched_at) < ?",
+            "NOT EXISTS (SELECT 1 FROM bot_positions p WHERE p.ticker=m.ticker AND p.mode='paper' AND p.contracts!=0)",
+        ]
+        if "bot_resting_orders" in existing:
+            old_unneeded.append("NOT EXISTS (SELECT 1 FROM bot_resting_orders o WHERE o.ticker=m.ticker)")
+        if "bot_shadow_trades" in existing:
+            old_unneeded.append("NOT EXISTS (SELECT 1 FROM bot_shadow_trades s WHERE s.ticker=m.ticker AND s.status='pending')")
+        if "bot_market_feature_samples" in existing:
+            old_unneeded.append("NOT EXISTS (SELECT 1 FROM bot_market_feature_samples f WHERE f.ticker=m.ticker AND f.result IS NULL)")
+        removed["markets:expired_unneeded"] = _delete_rows(
+            conn, "DELETE FROM markets AS m WHERE " + " AND ".join(old_unneeded),
+            (_iso_days_ago(7),))
         conn.commit()
 
     # Collapse duplicate sports snapshots within a 15-minute interval, keeping
@@ -488,6 +554,15 @@ def _persist_verified_archive(archive: Path, backup_dir: Path) -> Path:
     return persistent
 
 
+def _rotate_verified_archives(backup_dir: Path, keep: Path) -> None:
+    """Keep one durable verified database snapshot after its replacement verifies."""
+    for pattern in ("kalshi-pre-maintenance-*.sqlite3.gz",
+                    "kalshi-daily-maintenance-*.sqlite3.gz"):
+        for previous in backup_dir.glob(pattern):
+            if previous != keep:
+                previous.unlink(missing_ok=True)
+
+
 def daily_maintenance(db_path: Path) -> dict:
     """Verify a backup, then apply daily retention and checkpoint the live DB."""
     if not db_path.exists():
@@ -497,10 +572,16 @@ def daily_maintenance(db_path: Path) -> dict:
     conn.row_factory = sqlite3.Row
     try:
         removed = apply_retention(conn)
+        upcoming_compaction = compact_upcoming_payloads(conn)
         check = conn.execute("PRAGMA integrity_check").fetchone()[0]
         if check != "ok":
             raise sqlite3.DatabaseError(f"database integrity check failed after retention: {check}")
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        freelist_before = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+        vacuum_mode = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0])
+        if vacuum_mode == 2 and freelist_before:
+            conn.execute(f"PRAGMA incremental_vacuum({freelist_before})")
+        freelist_after = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
     except Exception:
         # Keep the verified archive in /tmp so an operator can recover it if
         # daily maintenance fails after any cache deletion has committed.
@@ -509,6 +590,7 @@ def daily_maintenance(db_path: Path) -> dict:
         conn.close()
 
     backup_location = "temporary_only"
+    persistent = None
     usage = volume_usage(db_path)
     if usage["free_bytes"] > archive.stat().st_size + int(usage["total_bytes"] * 0.10):
         backup_dir = db_path.parent / "backups"
@@ -517,11 +599,8 @@ def daily_maintenance(db_path: Path) -> dict:
             backup_location = str(persistent)
         except OSError:
             backup_location = "temporary_only"
-        # Keep a single compressed daily snapshot; the new verified copy is
-        # durable before older copies are removed.
-        for previous in backup_dir.glob("kalshi-daily-maintenance-*.sqlite3.gz"):
-            if previous != persistent:
-                previous.unlink(missing_ok=True)
+        if persistent is not None:
+            _rotate_verified_archives(backup_dir, persistent)
         archive.unlink(missing_ok=True)
     for previous in Path(tempfile.gettempdir()).glob("kalshi-daily-maintenance-*.sqlite3.gz"):
         if previous != archive:
@@ -531,6 +610,9 @@ def daily_maintenance(db_path: Path) -> dict:
         "status": "maintained", "database_bytes_backed_up": backed_up_bytes,
         "backup_archive_bytes": archive.stat().st_size if archive.exists() else 0,
         "backup_location": backup_location, "removed": removed,
+        "upcoming_payloads_compacted": upcoming_compaction,
+        "vacuum_mode": vacuum_mode, "freelist_pages_before": freelist_before,
+        "freelist_pages_after": freelist_after,
         "usage_after": volume_usage(db_path),
     }
 
@@ -575,7 +657,9 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
         log.warning("storage audit before maintenance: usage=%s files=%s sqlite=%s",
                     usage_before, file_inventory(db_path), before)
         inventory_failed = bool(before.get("inventory_error"))
-        if not force and not inventory_failed and usage_before["used_percent"] < 75.0:
+        auto_vacuum_mode = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0])
+        if (not force and not inventory_failed and usage_before["used_percent"] < 75.0
+                and auto_vacuum_mode == 2):
             conn.close()
             conn = None
             return {"status": "healthy", "usage_before": usage_before, "database_before": before}
@@ -619,11 +703,15 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
             except sqlite3.Error:
                 pass
             removed = apply_retention(work)
+            upcoming_compaction = compact_upcoming_payloads(work)
             market_compression = compress_market_cache(work)
             work.commit()
             after_prune = database_inventory(work, backup_db)
             _verify_critical_rows(work, expected_critical)
             expected_summaries = _daily_summary_fingerprint(work)
+            # VACUUM INTO carries this setting into the replacement database;
+            # later routine retention can then return freed pages to the file.
+            work.execute("PRAGMA auto_vacuum=INCREMENTAL")
             escaped = str(backup_db.with_name(f"kalshi-compacted-{int(time.time())}.sqlite3")).replace("'", "''")
             candidate = Path(escaped.replace("''", "'"))
             work.execute(f"VACUUM INTO '{escaped}'")
@@ -635,6 +723,8 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
             integrity = check.execute("PRAGMA integrity_check").fetchone()[0]
             if integrity != "ok":
                 raise sqlite3.DatabaseError(f"compacted database integrity check failed: {integrity}")
+            if int(check.execute("PRAGMA auto_vacuum").fetchone()[0]) != 2:
+                raise sqlite3.DatabaseError("compacted database did not enable incremental auto-vacuum")
             _verify_critical_rows(check, expected_critical)
             if _daily_summary_fingerprint(check) != expected_summaries:
                 raise sqlite3.DatabaseError("daily market learning summaries changed during compaction")
@@ -696,6 +786,8 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
             final_integrity = final.execute("PRAGMA integrity_check").fetchone()[0]
             if final_integrity != "ok":
                 raise sqlite3.DatabaseError("final database verification failed after compaction")
+            if int(final.execute("PRAGMA auto_vacuum").fetchone()[0]) != 2:
+                raise sqlite3.DatabaseError("final database lost incremental auto-vacuum mode")
             _verify_critical_rows(final, expected_critical)
             if _daily_summary_fingerprint(final) != expected_summaries:
                 raise sqlite3.DatabaseError("final daily learning summaries failed verification")
@@ -713,6 +805,7 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
             try:
                 persistent = _persist_verified_archive(archive, backup_dir)
                 archive_status = str(persistent)
+                _rotate_verified_archives(backup_dir, persistent)
             except OSError as exc:
                 log.error("could not retain verified recovery archive on Railway volume (%s); keeping ephemeral backup", type(exc).__name__)
         usage_after = volume_usage(db_path)
@@ -728,6 +821,7 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
             "database_after_prune": after_prune, "database_after": after,
             "files_after": file_inventory(db_path), "removed": removed,
             "market_cache_compression": market_compression,
+            "upcoming_payloads_compacted": upcoming_compaction,
             "temporary_files_removed": temp_removed,
             "backup_bytes": backed_up_bytes, "backup_archive_bytes": archive.stat().st_size,
             "backup_location": archive_status,
@@ -761,8 +855,25 @@ class StorageMonitor:
         self.last_usage = volume_usage(db_path)
         self.preventive_threshold = 75.0
         self.collection_throttle_threshold = 85.0
+        self.pressure_interval_seconds = 30 * 60
+        self.throttled_interval_seconds = 15 * 60
+        self.critical_interval_seconds = 5 * 60
         self.critical_percent = min(90.0, float(critical_percent))
         self.collection_throttled = self.last_usage["used_percent"] >= self.collection_throttle_threshold
+
+    def maintenance_due(self, now: float | None = None) -> tuple[bool, bool]:
+        """Return (pressure_due, daily_due) using shorter intervals at high use."""
+        now = time.monotonic() if now is None else float(now)
+        usage = float(self.last_usage["used_percent"])
+        interval = (self.critical_interval_seconds if usage >= self.critical_percent
+                    else self.throttled_interval_seconds if usage >= self.collection_throttle_threshold
+                    else self.pressure_interval_seconds)
+        pressure_due = (
+            usage >= self.preventive_threshold
+            and now - self.last_pressure_maintenance >= interval
+        )
+        daily_due = now - self.last_maintenance >= 24 * 3600
+        return pressure_due, daily_due
 
     def observe(self) -> dict:
         self.last_usage = volume_usage(self.db_path)

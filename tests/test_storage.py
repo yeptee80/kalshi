@@ -8,7 +8,7 @@ from pathlib import Path
 from kalshi_bot.execution import state
 from kalshi_bot.data.store import decode_market_payload, encode_market_payload
 from kalshi_bot.storage import (
-    apply_retention, compress_market_cache, daily_maintenance, database_inventory,
+    apply_retention, compact_upcoming_payloads, compress_market_cache, daily_maintenance, database_inventory,
     startup_recovery,
 )
 
@@ -121,7 +121,8 @@ def test_market_cache_requires_confirmed_settlement_and_no_open_dependency(tmp_p
 
     removed = apply_retention(conn)
     remaining = {row[0] for row in conn.execute("SELECT ticker FROM markets")}
-    assert remaining == {"KX-UNSETTLED", "KX-OPENPOS"}
+    assert remaining == {"KX-OPENPOS"}
+    assert removed["markets:expired_unneeded"] == 1
     assert removed["bot_upcoming_markets:settled_cache"] == 1
     assert conn.execute("SELECT COUNT(*) FROM bot_upcoming_markets WHERE ticker='KX-OPENPOS'").fetchone()[0] == 1
     assert conn.execute("SELECT COUNT(*) FROM bot_positions").fetchone()[0] == 1
@@ -138,6 +139,9 @@ def test_storage_monitor_thresholds_and_disk_full_latch(tmp_path: Path, monkeypa
     usages.update(used_percent=85.0, used_bytes=850)
     assert monitor.observe()["entries_blocked"] is False
     assert monitor.collection_throttled is True
+    monitor.last_usage = dict(usages)
+    monitor.last_pressure_maintenance = 0.0
+    assert monitor.maintenance_due(now=30 * 60)[0] is True
     usages.update(used_percent=90.0, used_bytes=900)
     assert monitor.observe()["entries_blocked"] is True
     full = sqlite3.OperationalError("database or disk is full")
@@ -146,6 +150,47 @@ def test_storage_monitor_thresholds_and_disk_full_latch(tmp_path: Path, monkeypa
     monitor.note_write_success()
     assert monitor.observe()["entries_blocked"] is False
     assert monitor.write_failed is False
+
+
+def test_upcoming_watchlist_payload_is_compact_and_unchanged_rows_are_throttled(tmp_path: Path):
+    conn = state.connect(tmp_path / "upcoming.db")
+    market = {
+        "ticker": "KXBTC15M-UPCOMING", "event_ticker": "EV1",
+        "series_ticker": "KXBTC15M", "title": "Bitcoin 15m",
+        "open_time": "2026-12-07T00:00:00Z", "close_time": "2026-12-07T00:15:00Z",
+        "status": "unopened", "category": "Crypto", "huge_unused_blob": "x" * 100_000,
+    }
+    first = "2026-12-06T00:00:00+00:00"
+    assert state.record_upcoming_market(conn, market, first) is True
+    before = conn.total_changes
+    assert state.record_upcoming_market(conn, market, "2026-12-06T00:05:00+00:00") is False
+    assert conn.total_changes == before
+    payload = conn.execute("SELECT payload_json FROM bot_upcoming_markets").fetchone()[0]
+    assert "huge_unused_blob" not in payload
+    assert len(payload) < 500
+    assert state.record_upcoming_market(
+        conn, {**market, "status": "open"}, "2026-12-06T00:06:00+00:00",
+    ) is False
+    assert conn.execute("SELECT status FROM bot_upcoming_markets").fetchone()[0] == "open"
+    conn.close()
+
+
+def test_legacy_upcoming_payloads_compact_without_changing_indexed_watchlist(tmp_path: Path):
+    conn = state.connect(tmp_path / "legacy-upcoming.db")
+    payload = json.dumps({"ticker": "KXOLD", "unneeded": "x" * 5000})
+    conn.execute(
+        "INSERT INTO bot_upcoming_markets(ticker,event_ticker,series_ticker,title,open_time,close_time,status,first_seen_at,last_seen_at,payload_json) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        ("KXOLD", "EV", "SER", "title", "2030-01-01", "2030-01-02", "unopened", "2026-01-01", "2026-01-01", payload),
+    )
+    conn.commit()
+    report = compact_upcoming_payloads(conn)
+    assert report["rows_compacted"] == 1
+    assert report["bytes_saved"] > 4000
+    row = conn.execute("SELECT ticker,title,status,payload_json FROM bot_upcoming_markets").fetchone()
+    assert tuple(row[:3]) == ("KXOLD", "title", "unopened")
+    assert "unneeded" not in row["payload_json"]
+    conn.close()
 
 
 def test_sqlite_connections_bound_lock_wait_and_wal_growth(tmp_path: Path):
@@ -234,6 +279,7 @@ def test_startup_recovery_backs_up_compacts_and_preserves_ledger(tmp_path: Path)
     try:
         assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert check.execute("SELECT amount FROM bot_cash_ledger").fetchone()[0] == -4.25
+        assert check.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
         assert decode_market_payload(check.execute(
             "SELECT raw FROM markets WHERE ticker='KXTEST'").fetchone()[0]) == market_payload
     finally:

@@ -244,7 +244,14 @@ def upsert_market(
             open_interest=excluded.open_interest,
             liquidity=excluded.liquidity,
             raw=excluded.raw,
-            fetched_at=datetime('now')""",
+            fetched_at=datetime('now')
+        WHERE markets.raw IS NOT excluded.raw
+           OR markets.status IS NOT excluded.status
+           OR markets.result IS NOT excluded.result
+           OR markets.last_price IS NOT excluded.last_price
+           OR markets.volume IS NOT excluded.volume
+           OR markets.open_interest IS NOT excluded.open_interest
+           OR markets.liquidity IS NOT excluded.liquidity""",
         (
             m["ticker"],
             m.get("event_ticker"),

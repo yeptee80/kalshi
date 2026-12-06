@@ -1067,16 +1067,37 @@ def record_upcoming_market(conn: sqlite3.Connection, market: dict, observed_at: 
     first_seen = conn.execute(
         "SELECT 1 FROM bot_upcoming_markets WHERE ticker=?", (ticker,),
     ).fetchone() is None
+    # The upcoming list is a watchlist, not a full-fidelity market archive.
+    # Keep only fields used by the scanner/UI and write an unchanged row at
+    # most once per hour while still persisting meaningful state transitions.
+    compact_payload = json.dumps({
+        key: market.get(key) for key in (
+            "ticker", "event_ticker", "series_ticker", "title", "subtitle",
+            "open_time", "close_time", "status", "category",
+        ) if market.get(key) is not None
+    }, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    observed_dt = dt.datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+    if observed_dt.tzinfo is None:
+        observed_dt = observed_dt.replace(tzinfo=dt.UTC)
+    stale_seen_before = (observed_dt - dt.timedelta(hours=1)).isoformat()
     conn.execute(
         "INSERT INTO bot_upcoming_markets(ticker,event_ticker,series_ticker,title,open_time,close_time,status,first_seen_at,last_seen_at,opened_at,payload_json) "
         "VALUES(?,?,?,?,?,?,?,?,?,NULL,?) ON CONFLICT(ticker) DO UPDATE SET "
         "event_ticker=excluded.event_ticker,series_ticker=excluded.series_ticker,title=excluded.title,"
         "open_time=excluded.open_time,close_time=excluded.close_time,status=excluded.status,"
-        "last_seen_at=excluded.last_seen_at,payload_json=excluded.payload_json",
+        "last_seen_at=excluded.last_seen_at,payload_json=excluded.payload_json "
+        "WHERE bot_upcoming_markets.event_ticker IS NOT excluded.event_ticker "
+        "OR bot_upcoming_markets.series_ticker IS NOT excluded.series_ticker "
+        "OR bot_upcoming_markets.title IS NOT excluded.title "
+        "OR bot_upcoming_markets.open_time IS NOT excluded.open_time "
+        "OR bot_upcoming_markets.close_time IS NOT excluded.close_time "
+        "OR bot_upcoming_markets.status IS NOT excluded.status "
+        "OR bot_upcoming_markets.payload_json IS NOT excluded.payload_json "
+        "OR bot_upcoming_markets.last_seen_at < ?",
         (ticker, market.get("event_ticker"), market.get("series_ticker"),
          str(market.get("title") or market.get("subtitle") or ""), market.get("open_time"),
          market.get("close_time"), str(market.get("status") or "unopened"), observed_at,
-         observed_at, json.dumps(market, separators=(",", ":"))),
+         observed_at, compact_payload, stale_seen_before),
     )
     conn.commit()
     return first_seen

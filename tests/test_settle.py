@@ -27,6 +27,26 @@ def _seed_no_position(conn, ticker="KXHIGHCHI-26JUL07-T81"):
     state.apply_fill_to_position(conn, "paper", ticker, -25.0, 0.03, "tail_seller")
 
 
+def test_market_cache_upsert_skips_identical_payload_writes(tmp_path):
+    conn = _conn(tmp_path)
+    market = {
+        "ticker": "KXCACHE-SAME", "status": "open", "result": None,
+        "title": "Cached market", "last_price_dollars": "0.50",
+        "volume_fp": "100", "open_interest_fp": "10",
+    }
+    upsert_market(conn, market, "KXCACHE")
+    conn.commit()
+    before = conn.total_changes
+    upsert_market(conn, market, "KXCACHE")
+    conn.commit()
+    assert conn.total_changes == before
+    changed = {**market, "last_price_dollars": "0.51"}
+    upsert_market(conn, changed, "KXCACHE")
+    conn.commit()
+    assert conn.total_changes > before
+    conn.close()
+
+
 def test_no_result_wins_no_position(tmp_path):
     conn = _conn(tmp_path)
     _seed_no_position(conn)

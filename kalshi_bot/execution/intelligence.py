@@ -19,7 +19,8 @@ from kalshi_bot.execution.util import Book
 
 FEATURE_NAMES = ("mid", "spread", "depth_imbalance", "microprice_delta",
                  "momentum_3", "momentum_10", "realized_volatility", "reversal",
-                 "volume_log", "liquidity_log", "spot_threshold_distance_pct")
+                 "volume_log", "liquidity_log", "spot_threshold_distance_pct",
+                 "strategy_probability")
 MODEL_MIN_SAMPLES = 100
 MODEL_MIN_VALIDATION = 20
 
@@ -72,7 +73,11 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
         reasons.append("stale_market_candles")
     # Entries require an internally valid live two-sided quote. Candle data is
     # useful context but is not required for non-candle strategies.
-    entry_allowed = both_sides and not crossed and bid_depth >= 1 and ask_depth >= 1 and spread <= 0.20
+    observation_allowed = (
+        both_sides and not crossed and 0.0 <= float(bid) <= 1.0
+        and 0.0 <= float(ask) <= 1.0 and float(bid) <= float(ask)
+    )
+    entry_allowed = observation_allowed and bid_depth >= 1 and ask_depth >= 1 and spread <= 0.20
     values = {
         "mid": mid,
         "spread": spread,
@@ -86,6 +91,7 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
         "liquidity_log": math.log1p(liquidity),
         "spot_threshold_distance_pct": ((spot - threshold) / threshold
                                          if spot is not None and threshold else None),
+        "strategy_probability": None,
     }
     return {
         **values,
@@ -96,6 +102,7 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
         "ask_depth_top5": ask_depth,
         "spot_price": spot,
         "quality": "reliable" if entry_allowed else "unreliable",
+        "observation_allowed": observation_allowed,
         "entry_allowed": entry_allowed,
         "rejection_reasons": reasons,
     }
@@ -104,7 +111,10 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
 def record_feature_sample(conn: sqlite3.Connection, ticker: str, features: dict,
                           observed_at: str | None = None) -> None:
     """Keep the first valid open-market observation per ticker for unbiased labels."""
-    if not features.get("entry_allowed"):
+    # Learning may use a fresh, uncrossed two-sided quote even when its spread
+    # or depth makes it unsuitable for a paper entry. Trading filters remain
+    # unchanged; labels still come only from confirmed outcomes.
+    if not features.get("observation_allowed", features.get("entry_allowed")):
         return
     stamp = observed_at or datetime.fromtimestamp(float(features["observed_at"]), UTC).isoformat()
     values = {name: features.get(name) for name in FEATURE_NAMES}
@@ -134,7 +144,7 @@ def _vector(payload: str | dict) -> list[float]:
                 "microprice_delta": 0.0, "momentum_3": 0.0,
                 "momentum_10": 0.0, "realized_volatility": 0.0, "reversal": 0.0,
                 "volume_log": 0.0, "liquidity_log": 0.0,
-                "spot_threshold_distance_pct": 0.0}
+                "spot_threshold_distance_pct": 0.0, "strategy_probability": 0.5}
     out = []
     for key in FEATURE_NAMES:
         value = row.get(key)
@@ -253,10 +263,18 @@ def train_candidate(samples: list[tuple[str, str, str]], active: dict | None = N
 def predict_yes(model: dict | None, features: dict) -> float | None:
     if not model or not model.get("validated"):
         return None
-    values = _vector(features)
+    # Keep previously validated models readable when new optional features are
+    # added. Older models carry their original feature-name list and weights.
+    names = model.get("feature_names") or FEATURE_NAMES
+    values = _vector({name: features.get(name) for name in names})
+    size = min(len(values), len(model.get("means", [])), len(model.get("scales", [])),
+               len(model.get("weights", [])))
+    if size == 0:
+        return None
     norm = [(values[i] - float(model["means"][i])) / float(model["scales"][i])
-            for i in range(len(values))]
-    return _sigmoid(float(model["bias"]) + sum(float(w) * x for w, x in zip(model["weights"], norm)))
+            for i in range(size)]
+    return _sigmoid(float(model["bias"]) + sum(float(model["weights"][i]) * norm[i]
+                                                for i in range(size)))
 
 
 def fit_from_database(conn: sqlite3.Connection, active: dict | None = None) -> dict:
@@ -264,24 +282,29 @@ def fit_from_database(conn: sqlite3.Connection, active: dict | None = None) -> d
 
 
 def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
-    """Return observed feature samples plus exact, verified legacy settlements.
+    """Return observed features plus settlement/prediction outcomes verified by Kalshi.
 
-    Legacy rows have no stored order-book features, so only their ledger-derived
-    YES price is populated; the classifier's fixed missing-value defaults are
-    used for other dimensions. No historical price or result is inferred.
+    Settlements supply ledger-derived YES basis. Older signal records can also
+    contribute one point-in-time strategy probability per ticker, but only
+    when the Kalshi cache has a confirmed terminal result and the recorded
+    signal predates market close. No historical price or result is inferred.
     """
     samples = []
     seen = set()
     rows = conn.execute(
         "SELECT ticker,resolved_at,features_json,result FROM bot_market_feature_samples "
-        "WHERE result IN ('yes','no') ORDER BY resolved_at,ticker"
+        "ORDER BY observed_at,ticker"
     ).fetchall()
     for row in rows:
+        ticker = str(row["ticker"] or "")
+        if ticker:
+            seen.add(ticker)
+        if row["result"] not in ("yes", "no"):
+            continue
         try:
             features = json.loads(row["features_json"])
             features["__result"] = row["result"]
             samples.append((row["ticker"], row["resolved_at"] or "", json.dumps(features)))
-            seen.add(str(row["ticker"]))
         except (TypeError, ValueError, json.JSONDecodeError):
             continue
     settlements = conn.execute(
@@ -308,6 +331,33 @@ def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, 
             samples.append((ticker, str(row["ts"] or ""), json.dumps(features)))
             seen.add(ticker)
         except (TypeError, ValueError, ZeroDivisionError):
+            continue
+    # Recover valid pre-upgrade prediction samples from bot_signals without
+    # duplicating a ticker already represented by an observation or trade.
+    signal_rows = conn.execute(
+        "SELECT s.ticker,s.ts,s.fair_value,m.result,m.status,m.close_time,m.expiration_time "
+        "FROM bot_signals s JOIN markets m ON m.ticker=s.ticker "
+        "WHERE lower(COALESCE(m.status,'')) IN ('closed','settled','finalized','determined','resolved') "
+        "AND lower(COALESCE(m.result,'')) IN ('yes','no') "
+        "AND s.fair_value > 0 AND s.fair_value < 1 "
+        "ORDER BY s.ts,s.id"
+    ).fetchall()
+    for row in signal_rows:
+        ticker = str(row["ticker"] or "")
+        if not ticker or ticker in seen:
+            continue
+        close_at = row["close_time"] or row["expiration_time"]
+        signal_at = str(row["ts"] or "")
+        # Exclude malformed or post-close signals to prevent label leakage.
+        if not close_at or not signal_at or signal_at >= str(close_at):
+            continue
+        try:
+            features = {name: None for name in FEATURE_NAMES}
+            features["strategy_probability"] = float(row["fair_value"])
+            features["__result"] = str(row["result"]).lower()
+            samples.append((ticker, str(close_at), json.dumps(features)))
+            seen.add(ticker)
+        except (TypeError, ValueError):
             continue
     samples.sort(key=lambda item: (item[1], item[0]))
     return samples

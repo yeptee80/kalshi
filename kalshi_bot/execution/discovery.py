@@ -270,7 +270,27 @@ class IncrementalMarketDiscovery:
             # At 85% volume use fresh pages in-memory for discovery/trading but
             # stop rewriting bulky raw market JSON until cleanup restores room.
             if not (self.storage_monitor and self.storage_monitor.collection_throttled):
-                upsert_market(self.conn, market, market["series_ticker"])
+                stored = self.conn.execute(
+                    "SELECT status,result,fetched_at FROM markets WHERE ticker=?", (ticker,),
+                ).fetchone()
+                persist_due = stored is None
+                if stored is not None:
+                    # Preserve status/result changes immediately; otherwise
+                    # refresh the persisted cache at most every 15 minutes.
+                    stale_before = (dt.datetime.now(dt.UTC) - dt.timedelta(minutes=15)).strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    )
+                    persist_due = (
+                        str(stored["status"] or "") != str(market.get("status") or "")
+                        or str(stored["result"] or "") != str(market.get("result") or "")
+                        or not stored["fetched_at"]
+                        or str(stored["fetched_at"]) < stale_before
+                    )
+                if persist_due:
+                    upsert_market(self.conn, market, market["series_ticker"])
+                    counts["market_cache_persisted"] += 1
+                else:
+                    counts["market_cache_write_skipped_unchanged"] += 1
         self.conn.commit()
         return counts
 

@@ -55,6 +55,23 @@ def test_feature_samples_persist_and_get_labeled_once(tmp_path):
     conn.close()
 
 
+def test_fresh_wide_spread_quote_is_learned_without_becoming_tradable(tmp_path):
+    conn = state.connect(tmp_path / "wide-observation.db")
+    book = parse_orderbook({"orderbook_fp": {
+        "yes_dollars": [["0.35", "20"]],
+        "no_dollars": [["0.35", "20"]],
+    }})
+    features = extract_market_features(book, [], observed_at=1200)
+    assert features["observation_allowed"] is True
+    assert features["entry_allowed"] is False
+    record_feature_sample(conn, "KXWIDE-1", features, "2026-12-01T00:00:00+00:00")
+    row = conn.execute("SELECT features_json,result FROM bot_market_feature_samples").fetchone()
+    assert row is not None and row["result"] is None
+    assert round(json.loads(row["features_json"])["spread"], 2) == 0.30
+    assert resolve_feature_sample(conn, "KXWIDE-1", "yes") is True
+    conn.close()
+
+
 def test_verified_legacy_settlements_seed_training_without_changing_ledger(tmp_path):
     conn = state.connect(tmp_path / "legacy-training.db")
     conn.execute(
@@ -78,6 +95,42 @@ def test_verified_legacy_settlements_seed_training_without_changing_ledger(tmp_p
     assert by_ticker["KXLEGACY-NO"]["__result"] == "no"
     assert conn.execute("SELECT COUNT(*) FROM bot_settlements").fetchone()[0] == before
     conn.close()
+
+
+def test_historical_signal_learning_requires_official_result_and_preclose_signal(tmp_path):
+    from kalshi_bot.data.collector import upsert_market
+
+    conn = state.connect(tmp_path / "signal-learning.db")
+    markets = [
+        ("KXHIST-VALID", "settled", "yes", "2026-12-02T12:00:00+00:00"),
+        ("KXHIST-POSTCLOSE", "settled", "no", "2026-12-02T12:00:00+00:00"),
+        ("KXHIST-NORESULT", "open", None, "2026-12-12T12:00:00+00:00"),
+    ]
+    for ticker, status, result, close_time in markets:
+        upsert_market(conn, {"ticker": ticker, "status": status, "result": result,
+                             "close_time": close_time}, "KXHIST")
+    state.record_signal(conn, "test", "KXHIST-VALID", "yes", 1, 0.73, 0.7, "test", False,
+                        "2026-12-02T11:00:00+00:00")
+    state.record_signal(conn, "test", "KXHIST-POSTCLOSE", "yes", 1, 0.91, 0.9, "test", False,
+                        "2026-12-02T13:00:00+00:00")
+    state.record_signal(conn, "test", "KXHIST-NORESULT", "yes", 1, 0.66, 0.6, "test", False,
+                        "2026-12-01T11:00:00+00:00")
+    samples = training_samples_from_database(conn)
+    assert len(samples) == 1
+    assert samples[0][0] == "KXHIST-VALID"
+    features = json.loads(samples[0][2])
+    assert features["strategy_probability"] == 0.73
+    assert features["__result"] == "yes"
+    assert len(training_samples_from_database(conn)) == 1
+    conn.close()
+
+
+def test_older_validated_models_remain_predictable_after_feature_addition():
+    old_names = FEATURE_NAMES[:-1]
+    model = {"validated": True, "feature_names": list(old_names),
+             "means": [0.0] * len(old_names), "scales": [1.0] * len(old_names),
+             "weights": [0.0] * len(old_names), "bias": 1.0}
+    assert predict_yes(model, {"mid": 0.5, "strategy_probability": 0.99}) > 0.5
 
 
 def test_model_activates_only_after_chronological_validation_and_predicts():

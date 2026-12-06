@@ -335,11 +335,8 @@ class ExecutionEngine:
             try:
                 metrics = self.storage_monitor.observe()
                 now = time.monotonic()
-                preventive_due = (
-                    metrics["used_percent"] >= self.storage_monitor.preventive_threshold
-                    and now - self.storage_monitor.last_pressure_maintenance >= 6 * 3600
-                )
-                daily_due = now - self.storage_monitor.last_maintenance >= 24 * 3600
+                self.storage_monitor.last_usage = metrics
+                preventive_due, daily_due = self.storage_monitor.maintenance_due(now)
                 if preventive_due or daily_due:
                     self.storage_monitor.last_maintenance = now
                     if preventive_due:
@@ -352,7 +349,14 @@ class ExecutionEngine:
                     except sqlite3.Error as exc:
                         self.storage_monitor.last_maintenance = time.monotonic() - 23 * 3600
                         if preventive_due:
-                            self.storage_monitor.last_pressure_maintenance = time.monotonic() - 5 * 3600
+                            retry_interval = (
+                                self.storage_monitor.critical_interval_seconds
+                                if metrics["used_percent"] >= self.storage_monitor.critical_percent
+                                else self.storage_monitor.throttled_interval_seconds
+                                if metrics["used_percent"] >= self.storage_monitor.collection_throttle_threshold
+                                else self.storage_monitor.pressure_interval_seconds
+                            )
+                            self.storage_monitor.last_pressure_maintenance = time.monotonic() - max(0, retry_interval - 60)
                         if self.storage_monitor.note_write_failure(exc):
                             pass
                         else:
@@ -361,7 +365,14 @@ class ExecutionEngine:
                     except OSError as exc:
                         self.storage_monitor.last_maintenance = time.monotonic() - 23 * 3600
                         if preventive_due:
-                            self.storage_monitor.last_pressure_maintenance = time.monotonic() - 5 * 3600
+                            retry_interval = (
+                                self.storage_monitor.critical_interval_seconds
+                                if metrics["used_percent"] >= self.storage_monitor.critical_percent
+                                else self.storage_monitor.throttled_interval_seconds
+                                if metrics["used_percent"] >= self.storage_monitor.collection_throttle_threshold
+                                else self.storage_monitor.pressure_interval_seconds
+                            )
+                            self.storage_monitor.last_pressure_maintenance = time.monotonic() - max(0, retry_interval - 60)
                         if self.storage_monitor.note_write_failure(exc):
                             pass
                         else:
@@ -786,7 +797,7 @@ class ExecutionEngine:
         cycle_started = asyncio.get_running_loop().time()
         self.risk.begin_cycle()
         now = dt.datetime.now(dt.UTC)
-        book_budget_seconds = 20.0
+        book_budget_seconds = 30.0
 
         state.set_status(
             self.conn, "last_heartbeat", now_iso()
@@ -830,7 +841,7 @@ class ExecutionEngine:
         positions = state.get_positions(self.conn, "paper")
         resting = state.load_resting_orders(self.conn)
         required_tickers = set(positions) | {str(row.get("ticker")) for row in resting if row.get("ticker")}
-        markets = self.discovery.cycle_batch(required_tickers, limit=40)
+        markets = self.discovery.cycle_batch(required_tickers, limit=60)
         markets = list({m["ticker"]: m for m in markets if m.get("ticker")}.values())
         market_counts = Counter(
             m.get("_paper_market_type", "other") for m in markets
@@ -1204,7 +1215,11 @@ class ExecutionEngine:
                 for sig in signals:
                     n_signals += 1
                     independent_strategy_fair_value = min(0.99, max(0.01, float(sig.fair_value)))
-                    model_probability = features.get("active_model_yes_probability")
+                    model_probability = predict_yes(
+                        active_model,
+                        {**features, "strategy_probability": independent_strategy_fair_value},
+                    )
+                    features["active_model_yes_probability"] = model_probability
                     if model_probability is not None:
                         sig.fair_value = min(0.99, max(0.01,
                             0.80 * float(sig.fair_value) + 0.20 * float(model_probability)))
