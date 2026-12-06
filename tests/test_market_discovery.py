@@ -104,6 +104,37 @@ def test_incremental_discovery_keeps_all_categories_and_premarket_rows(tmp_path)
     conn.close()
 
 
+def test_incremental_discovery_bounds_large_in_memory_cache_and_preserves_positions(tmp_path):
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "bounded-discovery.db")
+
+    class Client:
+        pass
+
+    discovery = IncrementalMarketDiscovery(Client(), conn)
+    discovery.MAX_MARKET_CACHE = 3
+    discovery.market_cache = {
+        "KXGENERAL-1": {"ticker": "KXGENERAL-1", "_paper_market_type": "general"},
+        "KXBTC15M-1": {"ticker": "KXBTC15M-1", "_paper_market_type": "15_minute"},
+        "KXSPORTS-1": {"ticker": "KXSPORTS-1", "_paper_market_type": "moneyline"},
+        "KXGENERAL-2": {"ticker": "KXGENERAL-2", "_paper_market_type": "general"},
+    }
+    now = __import__("time").time()
+    discovery._seen_at = {ticker: now - i for i, ticker in enumerate(discovery.market_cache)}
+    conn.execute(
+        "INSERT INTO bot_positions(ticker,mode,contracts,avg_price,strategy,updated_at) VALUES(?,?,?,?,?,?)",
+        ("KXGENERAL-1", "paper", 1, .5, "test", dt.datetime.now(dt.UTC).isoformat()),
+    )
+    conn.commit()
+    discovery._prune()
+    assert len(discovery.market_cache) == 3
+    assert "KXGENERAL-1" in discovery.market_cache
+    assert "KXBTC15M-1" in discovery.market_cache
+    assert discovery.report["cache_evicted_over_limit"] == 1
+    conn.close()
+
+
 @pytest.mark.asyncio
 async def test_catalog_attribute_error_does_not_block_btc_eth_priority_scans(tmp_path):
     conn = state.connect(tmp_path / "catalog-error.db")

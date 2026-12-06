@@ -51,7 +51,20 @@ def _market_page(response, lane: str) -> tuple[list, str | None]:
     return markets, cursor
 
 
+def _safe_volume(market: dict) -> float:
+    try:
+        value = float(market.get("volume_fp") or market.get("volume") or 0.0)
+        return value if value >= 0 else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 class IncrementalMarketDiscovery:
+    # API pages may expose six figures of simultaneously open long-dated
+    # contracts. Keeping every decoded object in RAM is unnecessary: pages
+    # continue rotating and position tickers are loaded independently.
+    MAX_MARKET_CACHE = 20_000
+
     def __init__(
         self, client, conn, *, short_batch: int = 8, sports_batch: int = 8,
         additional_series: list[str] | None = None, storage_monitor=None,
@@ -441,6 +454,43 @@ class IncrementalMarketDiscovery:
             if (close_ts is not None and close_ts <= int(now)) or age > 6 * 60 * 60:
                 self.market_cache.pop(ticker, None)
                 self._seen_at.pop(ticker, None)
+        evicted = 0
+        if len(self.market_cache) > self.MAX_MARKET_CACHE:
+            protected = set()
+            try:
+                protected.update(str(row[0]) for row in self.conn.execute(
+                    "SELECT ticker FROM bot_positions WHERE mode='paper' AND contracts!=0"
+                ).fetchall())
+                if self.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bot_resting_orders'"
+                ).fetchone():
+                    protected.update(str(row[0]) for row in self.conn.execute(
+                        "SELECT ticker FROM bot_resting_orders"
+                    ).fetchall())
+            except Exception:
+                # Existing positions are still returned by cycle_batch from
+                # durable state even if cache pruning cannot read this helper.
+                pass
+
+            def priority(item):
+                ticker, market = item
+                kind = str(market.get("_paper_market_type") or "")
+                return (
+                    0 if ticker in protected else 1,
+                    0 if kind == "15_minute" else 1,
+                    0 if market.get("_paper_newly_opened") else 1,
+                    -self._seen_at.get(ticker, 0.0),
+                    -_safe_volume(market),
+                )
+
+            keep = {ticker for ticker, _ in sorted(self.market_cache.items(), key=priority)
+                    [:self.MAX_MARKET_CACHE]}
+            for ticker in tuple(self.market_cache):
+                if ticker not in keep:
+                    self.market_cache.pop(ticker, None)
+                    self._seen_at.pop(ticker, None)
+                    evicted += 1
+        self.report["cache_evicted_over_limit"] = evicted
         self.report["cache_markets"] = len(self.market_cache)
 
     async def run(self, stop_event: asyncio.Event) -> None:
