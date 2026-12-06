@@ -44,12 +44,17 @@ def adaptive_exit_thresholds(
     learned_giveback: float = PROFIT_TRAIL, *, trend_strength: float = 0.0,
     reversal_pressure: float = 0.0, liquidity_factor: float = 1.0,
 ) -> dict:
-    """Scale trailing protection to upside, trend, reversal, liquidity, and expiry."""
+    """Keep the 20-cent activation fixed; adapt trailing giveback to conditions.
+
+    A limited remaining payout must not silently lower the activation threshold.
+    Positions that cannot reach it still retain independent loss protection and
+    fee-aware early exits when live momentum weakens.
+    """
     entry_price = min(0.999, max(0.001, float(entry_price)))
     entry_fee = taker_fee(entry_price, 1.0)
     near_certain_exit_fee = taker_fee(0.99, 1.0)
     upside = max(0.0, 1.0 - entry_price - entry_fee - near_certain_exit_fee)
-    activation = min(float(learned_activation), max(0.01, upside * 0.50))
+    activation = max(0.01, float(learned_activation))
     changes = [abs(float(b) - float(a)) for a, b in zip(
         recent_net_per_contract, recent_net_per_contract[1:]
     )]
@@ -64,14 +69,11 @@ def adaptive_exit_thresholds(
         giveback = min(0.12, giveback * (1.0 + 0.30 * trend_strength))
     if reversal_pressure >= 0.35:
         giveback = max(0.01, giveback * (1.0 - 0.50 * reversal_pressure))
-        activation = min(activation, max(0.05, float(learned_activation) *
-                                        (1.0 - 0.35 * reversal_pressure)))
     if liquidity_factor < 0.50:
         giveback = max(0.01, giveback - 0.02 * (0.50 - liquidity_factor))
     if upside > 0:
         giveback = min(giveback, max(0.01, upside * 0.35))
     if remaining_seconds is not None and remaining_seconds <= 45:
-        activation = min(activation, 0.02)
         giveback = min(giveback, 0.02)
     return {
         "activation_net_per_contract": activation,
