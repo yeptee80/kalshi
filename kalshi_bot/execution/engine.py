@@ -18,6 +18,7 @@ import math
 import re
 import signal as _signal
 import sqlite3
+import time
 import httpx
 from collections import Counter
 from statistics import median, pstdev
@@ -25,7 +26,7 @@ from statistics import median, pstdev
 from kalshi_bot.api.client import PROD_BASE, KalshiClient
 from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.backtest.runner import load_context
-from kalshi_bot.config import Settings, get_settings
+from kalshi_bot.config import DB_PATH, Settings, get_settings
 from kalshi_bot.data.external.sports_reference import update_market_references
 from kalshi_bot.data.external.market_sources import refresh_public_market_sources
 from kalshi_bot.data.store import dollars
@@ -34,6 +35,7 @@ from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
 from kalshi_bot.execution.paper import PaperExecutor
 from kalshi_bot.execution.risk import RiskManager
 from kalshi_bot.execution import settle
+from kalshi_bot import storage
 from kalshi_bot.execution.intelligence import (
     extract_market_features, market_feature_report,
     predict_yes, record_feature_sample, resolve_feature_sample,
@@ -233,6 +235,8 @@ class ExecutionEngine:
         }
         self._position_monitor_cursor = 0
         self._last_settlement_log_signature = None
+        self.storage_monitor = storage.StorageMonitor(DB_PATH)
+        self._last_position_status_write = 0.0
 
     def request_stop(self) -> None:
         self._stop.set()
@@ -266,12 +270,16 @@ class ExecutionEngine:
         monitor_task = asyncio.create_task(self._fast_position_monitor(), name="paper-position-monitor")
         learning_task = asyncio.create_task(self._background_model_training(), name="paper-model-training")
         settlement_task = asyncio.create_task(self._settlement_monitor(), name="paper-settlement-monitor")
+        storage_task = asyncio.create_task(self._storage_monitor(), name="paper-storage-monitor")
         try:
             while not self._stop.is_set():
+                disk_full = False
                 try:
                     await self.cycle()
-                except Exception:
-                    log.exception("cycle failed")
+                except Exception as exc:
+                    disk_full = self.storage_monitor.note_write_failure(exc)
+                    if not disk_full:
+                        log.exception("cycle failed")
 
                 if (
                     deadline is not None
@@ -284,12 +292,12 @@ class ExecutionEngine:
                 ):
                     await asyncio.wait_for(
                         self._stop.wait(),
-                        timeout=self.interval,
+                        timeout=max(self.interval, 30.0) if disk_full else self.interval,
                     )
         finally:
-            for task in (discovery_task, monitor_task, learning_task, settlement_task):
+            for task in (discovery_task, monitor_task, learning_task, settlement_task, storage_task):
                 task.cancel()
-            for task in (discovery_task, monitor_task, learning_task, settlement_task):
+            for task in (discovery_task, monitor_task, learning_task, settlement_task, storage_task):
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
             state.set_status(
@@ -305,12 +313,46 @@ class ExecutionEngine:
                 await self.monitor_positions_once()
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
                 self.position_monitor_stats["errors"] += 1
-                log.exception("fast paper-position monitor failed; next poll will retry")
+                if self.storage_monitor.note_write_failure(exc):
+                    pass
+                elif isinstance(exc, sqlite3.OperationalError):
+                    log.error("fast paper-position monitor database error (%s); next poll will retry", type(exc).__name__)
+                else:
+                    log.exception("fast paper-position monitor failed; next poll will retry")
             elapsed = asyncio.get_running_loop().time() - started
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=max(0.1, self.position_monitor_interval - elapsed))
+
+    async def _storage_monitor(self) -> None:
+        """Watch volume pressure and prune stale raw data before it reaches full."""
+        while not self._stop.is_set():
+            try:
+                metrics = self.storage_monitor.observe()
+                now = time.monotonic()
+                if metrics["used_percent"] >= 75 and now - self.storage_monitor.last_maintenance >= 300:
+                    self.storage_monitor.last_maintenance = now
+                    removed = storage.apply_retention(self.conn)
+                    self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    self.conn.commit()
+                    log.warning("storage preventive retention at %.2f%% volume use: %s",
+                                metrics["used_percent"], removed)
+                    self.storage_monitor.note_write_success()
+                if now - self.storage_monitor.last_report_log >= 300:
+                    state.set_status(self.conn, "storage_usage", json.dumps(metrics, sort_keys=True))
+                    self.storage_monitor.last_report_log = now
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if self.storage_monitor.note_write_failure(exc):
+                    pass
+                elif isinstance(exc, sqlite3.OperationalError):
+                    log.error("storage monitor database error (%s); will retry in 30 seconds", type(exc).__name__)
+                else:
+                    log.exception("storage monitor failed; will retry in 30 seconds")
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=30)
 
     async def _settlement_monitor(self) -> None:
         """Settle expired paper positions independently of catalog and trade cycles."""
@@ -380,7 +422,9 @@ class ExecutionEngine:
         self.position_monitor_stats["last_poll_at"] = now_iso()
         self.position_monitor_stats["last_position_count"] = len(tickers)
         if not tickers:
-            state.set_status(self.conn, "paper_position_monitor", json.dumps(self.position_monitor_stats, sort_keys=True))
+            if time.monotonic() - self._last_position_status_write >= 30:
+                state.set_status(self.conn, "paper_position_monitor", json.dumps(self.position_monitor_stats, sort_keys=True))
+                self._last_position_status_write = time.monotonic()
             return dict(self.position_monitor_stats)
         start = self._position_monitor_cursor % len(tickers)
         rotated = tickers[start:] + tickers[:start]
@@ -423,7 +467,9 @@ class ExecutionEngine:
         self.position_monitor_stats["last_closed_positions"] = [row.get("ticker") for row in closed]
         self.position_monitor_stats["poll_interval_seconds"] = self.position_monitor_interval
         self.position_monitor_stats["api_limiter_minimum_request_interval_seconds"] = getattr(self.client, "_min_interval", None)
-        state.set_status(self.conn, "paper_position_monitor", json.dumps(self.position_monitor_stats, sort_keys=True))
+        if time.monotonic() - self._last_position_status_write >= 30 or closed:
+            state.set_status(self.conn, "paper_position_monitor", json.dumps(self.position_monitor_stats, sort_keys=True))
+            self._last_position_status_write = time.monotonic()
         if closed:
             log.info("fast paper-position monitor closed %d position(s): %s", len(closed), [row["ticker"] for row in closed])
         return dict(self.position_monitor_stats)
@@ -1169,7 +1215,10 @@ class ExecutionEngine:
             fill = None
             decision_contracts = sig.contracts
 
-            if (
+            if self.storage_monitor.observe()["entries_blocked"]:
+                reason = "storage protection active; new paper entries paused"
+
+            elif (
                 killed
                 or self.risk.kill_switch_on()
             ):
@@ -1499,6 +1548,9 @@ def build(
             "paper trading only"
         )
 
+    # Perform an offline disk/table audit before normal state initialization.
+    # On a full volume, this verifies a backup before pruning raw caches.
+    storage.startup_recovery(DB_PATH)
     conn = state.connect()
 
     # Public market data only. No API credentials.
