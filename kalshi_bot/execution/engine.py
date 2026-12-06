@@ -345,38 +345,25 @@ class ExecutionEngine:
                         maintenance = await asyncio.to_thread(storage.daily_maintenance, DB_PATH)
                         log.warning("daily storage maintenance at %.2f%% volume use: %s",
                                     metrics["used_percent"], maintenance)
+                        self.storage_monitor.note_maintenance_success()
                         self.storage_monitor.note_write_success()
                     except sqlite3.Error as exc:
-                        self.storage_monitor.last_maintenance = time.monotonic() - 23 * 3600
-                        if preventive_due:
-                            retry_interval = (
-                                self.storage_monitor.critical_interval_seconds
-                                if metrics["used_percent"] >= self.storage_monitor.critical_percent
-                                else self.storage_monitor.throttled_interval_seconds
-                                if metrics["used_percent"] >= self.storage_monitor.collection_throttle_threshold
-                                else self.storage_monitor.pressure_interval_seconds
-                            )
-                            self.storage_monitor.last_pressure_maintenance = time.monotonic() - max(0, retry_interval - 60)
+                        self.storage_monitor.note_maintenance_failure()
+                        self.storage_monitor.last_maintenance = time.monotonic()
+                        self.storage_monitor.last_pressure_maintenance = time.monotonic()
                         if self.storage_monitor.note_write_failure(exc):
                             pass
                         else:
-                            log.error("daily storage maintenance database error (%s); will retry next day",
+                            log.error("storage maintenance failed (%s); retries paused for 24 hours",
                                       type(exc).__name__)
                     except OSError as exc:
-                        self.storage_monitor.last_maintenance = time.monotonic() - 23 * 3600
-                        if preventive_due:
-                            retry_interval = (
-                                self.storage_monitor.critical_interval_seconds
-                                if metrics["used_percent"] >= self.storage_monitor.critical_percent
-                                else self.storage_monitor.throttled_interval_seconds
-                                if metrics["used_percent"] >= self.storage_monitor.collection_throttle_threshold
-                                else self.storage_monitor.pressure_interval_seconds
-                            )
-                            self.storage_monitor.last_pressure_maintenance = time.monotonic() - max(0, retry_interval - 60)
+                        self.storage_monitor.note_maintenance_failure()
+                        self.storage_monitor.last_maintenance = time.monotonic()
+                        self.storage_monitor.last_pressure_maintenance = time.monotonic()
                         if self.storage_monitor.note_write_failure(exc):
                             pass
                         else:
-                            log.error("daily storage backup/maintenance failed (%s); retrying within an hour",
+                            log.error("storage maintenance failed (%s); retries paused for 24 hours",
                                       type(exc).__name__)
                 if now - self.storage_monitor.last_report_log >= 300:
                     state.set_status(self.conn, "storage_usage", json.dumps(metrics, sort_keys=True))
@@ -1597,9 +1584,10 @@ def build(
             "paper trading only"
         )
 
-    # Perform an offline disk/table audit before normal state initialization.
-    # On a full volume, this verifies a backup before pruning raw caches.
-    storage.startup_recovery(DB_PATH)
+    # Startup is read-only until database integrity, paper accounting, and
+    # minimum free-space checks pass. Replacement/compaction is an explicit
+    # offline operation and is never run as part of an automatic restart.
+    storage.startup_health_check(DB_PATH)
     conn = state.connect()
 
     # Public market data only. No API credentials.

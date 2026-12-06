@@ -10,7 +10,7 @@ from kalshi_bot.execution import state
 from kalshi_bot.data.store import decode_market_payload, encode_market_payload
 from kalshi_bot.storage import (
     MARKET_CACHE_LIMIT, apply_retention, compact_upcoming_payloads, compress_market_cache, daily_maintenance, database_inventory,
-    startup_recovery,
+    startup_health_check, startup_recovery, StorageMonitor,
 )
 
 
@@ -220,7 +220,7 @@ def test_storage_monitor_thresholds_and_disk_full_latch(tmp_path: Path, monkeypa
     assert monitor.collection_throttled is True
     monitor.last_usage = dict(usages)
     monitor.last_pressure_maintenance = 0.0
-    assert monitor.maintenance_due(now=30 * 60)[0] is True
+    assert monitor.maintenance_due(now=30 * 60) == (False, False)
     usages.update(used_percent=90.0, used_bytes=900)
     assert monitor.observe()["entries_blocked"] is True
     full = sqlite3.OperationalError("database or disk is full")
@@ -363,6 +363,54 @@ def test_startup_recovery_backs_up_compacts_and_preserves_ledger(tmp_path: Path)
             "SELECT raw FROM markets WHERE ticker='KXTEST'").fetchone()[0]) == market_payload
     finally:
         check.close()
+
+
+def test_startup_health_check_is_read_only_and_reconciles_cash(tmp_path: Path):
+    db_path = tmp_path / "health" / "kalshi.db"
+    db_path.parent.mkdir()
+    conn = state.connect(db_path)
+    state.set_status(conn, "paper_cash_baseline", "1000.00000000")
+    conn.execute(
+        "INSERT INTO bot_cash_ledger(ts,mode,ticker,kind,amount) VALUES(?,?,?,?,?)",
+        (dt.datetime.now(dt.UTC).isoformat(), "paper", "KXHEALTH", "paper_fill", -1.01),
+    )
+    conn.execute(
+        "INSERT INTO bot_fills(ts,mode,strategy,ticker,side,contracts,price,fee,order_id) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (dt.datetime.now(dt.UTC).isoformat(), "paper", "test", "KXHEALTH", "yes", 1, 1.0, .01, "health-1"),
+    )
+    conn.commit()
+    before_status = conn.execute("SELECT COUNT(*) FROM bot_status").fetchone()[0]
+    conn.close()
+    before_bytes = db_path.stat().st_size
+
+    report = startup_health_check(db_path)
+
+    assert report["integrity"] == "ok"
+    assert report["cash_flow_reconciled"] is True
+    assert report["paper_cash"] == 998.99
+    assert report["counts"]["bot_fills"] == 1
+    check = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        assert check.execute("SELECT COUNT(*) FROM bot_status").fetchone()[0] == before_status
+        assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        check.close()
+    assert db_path.stat().st_size == before_bytes
+
+
+def test_storage_monitor_disables_automatic_compaction_by_default(tmp_path: Path):
+    monitor = StorageMonitor(tmp_path / "not-created.db")
+    assert monitor.maintenance_due(now=10**9) == (False, False)
+
+
+def test_startup_health_check_refuses_missing_database(tmp_path: Path):
+    try:
+        startup_health_check(tmp_path / "missing.db")
+    except sqlite3.DatabaseError as exc:
+        assert "refusing to create an empty database" in str(exc)
+    else:
+        raise AssertionError("missing database must fail startup closed")
 
 
 def test_startup_recovers_malformed_interrupted_swap_from_verified_volume_backup(tmp_path: Path):

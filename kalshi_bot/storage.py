@@ -7,7 +7,6 @@ are intentionally outside the retention policy.
 from __future__ import annotations
 
 import datetime as dt
-import errno
 import gzip
 import hashlib
 import json
@@ -36,6 +35,7 @@ CRITICAL_TABLES = {
 # catalog page adds no durable trading value once the small set of active and
 # historically referenced tickers is retained.
 MARKET_CACHE_LIMIT = 20_000
+MIN_STARTUP_FREE_BYTES = 512 * 1024 * 1024
 
 
 def _iso_days_ago(days: int) -> str:
@@ -533,8 +533,12 @@ def _backup_to_temp(
     source_bytes = db_bytes + (wal_path.stat().st_size if wal_path.exists() else 0)
     temp_root = Path(tempfile.gettempdir())
     free_bytes = shutil.disk_usage(temp_root).free
-    if free_bytes < max(64 * 1024 * 1024, int(db_bytes * 1.2)):
-        raise OSError(f"insufficient temporary space for verified database backup ({free_bytes} free, {db_bytes} database)")
+    required_temp_bytes = max(64 * 1024 * 1024, int(db_bytes * 2.5))
+    if free_bytes < required_temp_bytes:
+        raise OSError(
+            f"insufficient temporary space for offline database maintenance "
+            f"({free_bytes} free, {required_temp_bytes} required for a {db_bytes}-byte database)"
+        )
     stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%S") + f"-{time.time_ns() % 1_000_000_000:09d}"
     raw = temp_root / f"kalshi-{label}-{stamp}.sqlite3"
     archive = temp_root / f"kalshi-{label}-{stamp}.sqlite3.gz"
@@ -779,6 +783,89 @@ def _daily_summary_fingerprint(conn: sqlite3.Connection) -> tuple[int, str]:
     return count, digest.hexdigest()
 
 
+def startup_health_check(db_path: Path, *, min_free_bytes: int = MIN_STARTUP_FREE_BYTES) -> dict:
+    """Read-only startup gate. Never restores, prunes, compacts, or creates a DB."""
+    if not db_path.is_file():
+        raise sqlite3.DatabaseError(
+            f"paper database is missing at {db_path}; refusing to create an empty database during recovery"
+        )
+
+    usage = volume_usage(db_path)
+    if int(usage["free_bytes"]) < int(min_free_bytes):
+        raise OSError(
+            f"insufficient free storage for paper trading startup "
+            f"({usage['free_bytes']} bytes free; require {min_free_bytes})"
+        )
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            raise sqlite3.DatabaseError(f"database integrity check failed at startup: {integrity}")
+        tables = {str(row[0]) for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+        required = {"bot_cash_ledger", "bot_fills", "bot_settlements", "bot_positions",
+                    "bot_trade_outcomes", "bot_shadow_trades", "bot_equity", "bot_status"}
+        missing = sorted(required - tables)
+        if missing:
+            raise sqlite3.DatabaseError("paper database is missing critical tables: " + ", ".join(missing))
+
+        baseline_row = conn.execute(
+            "SELECT value FROM bot_status WHERE key='paper_cash_baseline'"
+        ).fetchone()
+        if baseline_row:
+            baseline = float(baseline_row["value"])
+        else:
+            latest = conn.execute(
+                "SELECT ts,cash FROM bot_equity WHERE mode='paper' ORDER BY ts DESC,rowid DESC LIMIT 1"
+            ).fetchone()
+            if latest:
+                included = conn.execute(
+                    "SELECT COALESCE(SUM(amount),0) FROM bot_cash_ledger "
+                    "WHERE mode='paper' AND ts<=?", (latest["ts"],),
+                ).fetchone()[0]
+                baseline = float(latest["cash"]) - float(included or 0)
+            else:
+                baseline = 1000.0
+        ledger_flow = float(conn.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM bot_cash_ledger WHERE mode='paper'"
+        ).fetchone()[0] or 0)
+        cash = baseline + ledger_flow
+
+        # Import locally to avoid a module cycle. This routine only reads rows;
+        # it does not create a baseline or write reconciliation adjustments.
+        from kalshi_bot.execution.state import paper_accounting_diagnostics
+        accounting = paper_accounting_diagnostics(conn, cash, marks={})
+        cash_flow = accounting["cash_flow_reconciliation"]
+        if not cash_flow["ok"]:
+            raise sqlite3.DatabaseError(
+                "paper cash ledger does not reconcile with fills and settlements; refusing startup"
+            )
+        counts = {
+            table: int(conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
+            for table in ("bot_cash_ledger", "bot_fills", "bot_settlements", "bot_positions",
+                          "bot_trade_outcomes", "bot_shadow_trades", "bot_market_feature_samples")
+            if table in tables
+        }
+        report = {
+            "status": "healthy", "integrity": integrity,
+            "usage": usage, "database_bytes": db_path.stat().st_size,
+            "required_free_bytes": int(min_free_bytes), "paper_cash": cash,
+            "paper_equity": accounting["equity"],
+            "cash_reconciliation_difference": accounting["cash_reconciliation_difference"],
+            "cash_flow_reconciled": bool(cash_flow["ok"]),
+            "cash_flow_mismatch_count": len(cash_flow["mismatches"]),
+            "counts": counts,
+        }
+    finally:
+        conn.close()
+
+    log.warning("read-only startup database health check passed: %s", report)
+    return report
+
+
 def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
     """Audit and recover a high-usage volume before regular engine writes."""
     recovered_pending = db_path.with_name(db_path.name + ".recovered.tmp")
@@ -904,35 +991,21 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
                 dst.flush()
                 os.fsync(dst.fileno())
 
+        required_swap_space = candidate.stat().st_size + 64 * 1024 * 1024
+        available_swap_space = shutil.disk_usage(db_path.parent).free
+        if available_swap_space < required_swap_space:
+            raise OSError(
+                f"insufficient volume space for verified atomic replacement "
+                f"({available_swap_space} free, {required_swap_space} required); "
+                "the current database was left untouched"
+            )
         try:
             copy_and_sync(candidate, recovered_pending)
-        except OSError as exc:
+        except OSError:
+            # Never unlink the source database to make room. Keep it intact and
+            # abort so maintenance can be retried later with enough volume space.
             recovered_pending.unlink(missing_ok=True)
-            if exc.errno != errno.ENOSPC:
-                raise
-            # At a full volume, a second full-sized database may not fit.
-            # The source database and all required paper history have already
-            # been copied, integrity-checked, and fingerprinted in /tmp.
-            # Free only the original SQLite files, then write the smaller,
-            # verified compacted candidate. If that fails, restore the exact
-            # pre-maintenance backup before raising.
-            log.warning("volume has no room for an atomic database copy; using verified backup for space-recovery swap")
-            for sidecar in (Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm")):
-                sidecar.unlink(missing_ok=True)
-            db_path.unlink(missing_ok=True)
-            try:
-                copy_and_sync(candidate, recovered_pending)
-            except Exception:
-                recovered_pending.unlink(missing_ok=True)
-                copy_and_sync(backup_db, db_path)
-                restored = sqlite3.connect(db_path)
-                try:
-                    if restored.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                        raise sqlite3.DatabaseError("failed to restore verified pre-maintenance database")
-                    _verify_critical_rows(restored, expected_critical)
-                finally:
-                    restored.close()
-                raise
+            raise
         pending_check = sqlite3.connect(recovered_pending)
         try:
             if pending_check.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
@@ -1031,6 +1104,8 @@ class StorageMonitor:
         self.last_report_log = 0.0
         self.last_maintenance = time.monotonic()
         self.last_pressure_maintenance = 0.0
+        self.maintenance_retry_after = 0.0
+        self.maintenance_enabled = False
         self.last_usage = volume_usage(db_path)
         self.preventive_threshold = 75.0
         self.collection_throttle_threshold = 85.0
@@ -1043,6 +1118,8 @@ class StorageMonitor:
     def maintenance_due(self, now: float | None = None) -> tuple[bool, bool]:
         """Return (pressure_due, daily_due) using shorter intervals at high use."""
         now = time.monotonic() if now is None else float(now)
+        if not self.maintenance_enabled or now < self.maintenance_retry_after:
+            return False, False
         usage = float(self.last_usage["used_percent"])
         interval = (self.critical_interval_seconds if usage >= self.critical_percent
                     else self.throttled_interval_seconds if usage >= self.collection_throttle_threshold
@@ -1053,6 +1130,13 @@ class StorageMonitor:
         )
         daily_due = now - self.last_maintenance >= 24 * 3600
         return pressure_due, daily_due
+
+    def note_maintenance_failure(self) -> None:
+        """Pause automatic maintenance attempts for 24 hours after a failure."""
+        self.maintenance_retry_after = time.monotonic() + 24 * 3600
+
+    def note_maintenance_success(self) -> None:
+        self.maintenance_retry_after = 0.0
 
     def observe(self) -> dict:
         self.last_usage = volume_usage(self.db_path)
