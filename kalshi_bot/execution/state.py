@@ -441,7 +441,7 @@ def paper_accounting_diagnostics(
     expected_fills: dict[str, dict[str, float]] = {}
     for row in fill_rows:
         ticker = str(row["ticker"])
-        is_exit = str(row["strategy"] or "").endswith("_trailing_exit")
+        is_exit = str(row["strategy"] or "").endswith("_exit")
         bucket = "trailing_exit" if is_exit else "paper_fill"
         amount = (float(row["contracts"]) * float(row["price"]) - float(row["fee"])) if is_exit else -(float(row["contracts"]) * float(row["price"]) + float(row["fee"]))
         expected_fills.setdefault(ticker, {}).setdefault(bucket, 0.0)
