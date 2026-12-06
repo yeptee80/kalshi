@@ -140,6 +140,46 @@ def test_database_inventory_read_failure_is_reported_without_blocking_recovery(t
     assert db_path.read_bytes() == b"preserve me"
 
 
+def test_startup_backup_falls_back_to_verified_offline_wal_copy(tmp_path: Path, monkeypatch):
+    import kalshi_bot.storage as storage
+
+    db_path = tmp_path / "offline-copy.db"
+    conn = state.connect(db_path)
+    conn.execute(
+        "INSERT INTO bot_cash_ledger(ts,mode,ticker,kind,amount) VALUES(?,?,?,?,?)",
+        (dt.datetime.now(dt.UTC).isoformat(), "paper", "KXTEST", "entry", -2.5),
+    )
+    conn.commit()
+    conn.close()
+
+    real_connect = sqlite3.connect
+
+    class BrokenOnlineBackup:
+        def backup(self, _target):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        def close(self):
+            pass
+
+    def connect(database, *args, **kwargs):
+        if isinstance(database, str) and "mode=ro" in database:
+            return BrokenOnlineBackup()
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(storage.sqlite3, "connect", connect)
+    backup_db, archive, backup_bytes = storage._backup_to_temp(
+        db_path, allow_raw_copy_fallback=True
+    )
+    check = real_connect(backup_db)
+    try:
+        assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert check.execute("SELECT amount FROM bot_cash_ledger").fetchone()[0] == -2.5
+    finally:
+        check.close()
+    assert archive.exists()
+    assert backup_bytes >= db_path.stat().st_size
+
+
 def test_startup_recovery_backs_up_compacts_and_preserves_ledger(tmp_path: Path):
     db_path = tmp_path / "data" / "kalshi.db"
     db_path.parent.mkdir()

@@ -346,9 +346,14 @@ def apply_retention(conn: sqlite3.Connection) -> dict:
     return removed
 
 
-def _backup_to_temp(db_path: Path, *, label: str = "pre-maintenance") -> tuple[Path, Path, int]:
+def _backup_to_temp(
+    db_path: Path, *, label: str = "pre-maintenance", allow_raw_copy_fallback: bool = False
+) -> tuple[Path, Path, int]:
     """Create and integrity-check a compressed pre-maintenance SQLite backup."""
     db_bytes = db_path.stat().st_size
+    wal_path = Path(str(db_path) + "-wal")
+    shm_path = Path(str(db_path) + "-shm")
+    source_bytes = db_bytes + (wal_path.stat().st_size if wal_path.exists() else 0)
     temp_root = Path(tempfile.gettempdir())
     free_bytes = shutil.disk_usage(temp_root).free
     if free_bytes < max(64 * 1024 * 1024, int(db_bytes * 1.2)):
@@ -356,22 +361,63 @@ def _backup_to_temp(db_path: Path, *, label: str = "pre-maintenance") -> tuple[P
     stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%S") + f"-{time.time_ns() % 1_000_000_000:09d}"
     raw = temp_root / f"kalshi-{label}-{stamp}.sqlite3"
     archive = temp_root / f"kalshi-{label}-{stamp}.sqlite3.gz"
-    source = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
-    target = sqlite3.connect(raw, timeout=30)
     try:
-        source.backup(target)
-        integrity = target.execute("PRAGMA integrity_check").fetchone()[0]
-        if integrity != "ok":
-            raise sqlite3.DatabaseError(f"pre-maintenance backup integrity check failed: {integrity}")
-    finally:
-        target.close()
-        source.close()
+        source = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+        target = sqlite3.connect(raw, timeout=30)
+        try:
+            source.backup(target)
+            integrity = target.execute("PRAGMA integrity_check").fetchone()[0]
+            if integrity != "ok":
+                raise sqlite3.DatabaseError(f"pre-maintenance backup integrity check failed: {integrity}")
+        finally:
+            target.close()
+            source.close()
+    except (sqlite3.Error, OSError):
+        raw.unlink(missing_ok=True)
+        if not allow_raw_copy_fallback:
+            raise
+        # Startup recovery runs before engine workers and with the old deployment
+        # stopped. If SQLite's online backup fails against a full volume, first
+        # take a byte-for-byte snapshot of the DB and WAL, then validate/recover
+        # only that copy on the container's temporary filesystem. Never use
+        # this snapshot method while daily-maintenance writers may be active.
+        free_bytes = shutil.disk_usage(temp_root).free
+        if free_bytes < source_bytes + max(64 * 1024 * 1024, int(db_bytes * 0.2)):
+            raise OSError(
+                f"insufficient temporary space for offline database snapshot "
+                f"({free_bytes} free, {source_bytes} database plus WAL)"
+            )
+        try:
+            shutil.copy2(db_path, raw)
+            if wal_path.exists():
+                shutil.copy2(wal_path, Path(str(raw) + "-wal"))
+            if shm_path.exists():
+                shutil.copy2(shm_path, Path(str(raw) + "-shm"))
+            snapshot = sqlite3.connect(raw, timeout=30)
+            try:
+                integrity = snapshot.execute("PRAGMA integrity_check").fetchone()[0]
+                if integrity != "ok":
+                    raise sqlite3.DatabaseError(f"offline database snapshot integrity check failed: {integrity}")
+                snapshot.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                snapshot.execute("PRAGMA journal_mode=DELETE")
+                final_integrity = snapshot.execute("PRAGMA integrity_check").fetchone()[0]
+                if final_integrity != "ok":
+                    raise sqlite3.DatabaseError(
+                        f"offline database snapshot failed post-recovery integrity check: {final_integrity}"
+                    )
+            finally:
+                snapshot.close()
+        except Exception:
+            raw.unlink(missing_ok=True)
+            Path(str(raw) + "-wal").unlink(missing_ok=True)
+            Path(str(raw) + "-shm").unlink(missing_ok=True)
+            raise
     try:
         with raw.open("rb") as reader, gzip.open(archive, "wb", compresslevel=3) as writer:
             shutil.copyfileobj(reader, writer, length=4 * 1024 * 1024)
         # The SQLite backup was integrity-checked before compression; reading
-        # the complete gzip stream verifies its CRC without allocating a
-        # second uncompressed database copy.
+        # the complete gzip stream verifies its CRC without allocating another
+        # uncompressed database copy.
         with gzip.open(archive, "rb") as reader:
             while reader.read(4 * 1024 * 1024):
                 pass
@@ -491,7 +537,7 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
             conn = None
             return {"status": "healthy", "usage_before": usage_before, "database_before": before}
         # Never perform destructive retention without a verified pre-maintenance copy.
-        backup_db, archive, backed_up_bytes = _backup_to_temp(db_path)
+        backup_db, archive, backed_up_bytes = _backup_to_temp(\n            db_path, allow_raw_copy_fallback=True\n        )
         backup_check = sqlite3.connect(backup_db)
         backup_check.row_factory = sqlite3.Row
         try:
