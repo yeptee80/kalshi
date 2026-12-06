@@ -21,7 +21,7 @@ import sqlite3
 from collections import Counter
 
 from kalshi_bot.api.client import KalshiClient
-from kalshi_bot.data.store import connect, dollars
+from kalshi_bot.data.store import connect, dollars, encode_market_payload
 from kalshi_bot.execution import state
 
 
@@ -279,7 +279,7 @@ def upsert_market(
                 if m.get("liquidity_dollars")
                 else m.get("liquidity")
             ),
-            json.dumps(m),
+            encode_market_payload(m),
         ),
     )
 

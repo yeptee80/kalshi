@@ -24,6 +24,7 @@ from kalshi_bot.data.collector import (
     sports_market_kind,
     upsert_market,
 )
+from kalshi_bot.data.store import decode_market_payload
 from kalshi_bot.execution import state
 
 log = logging.getLogger("kalshi_bot.discovery")
@@ -139,7 +140,7 @@ class IncrementalMarketDiscovery:
         loaded = 0
         for row in rows:
             try:
-                market = json.loads(row["raw"] or "{}")
+                market = decode_market_payload(row["raw"])
                 ticker = str(market.get("ticker") or "")
                 if not ticker:
                     continue
@@ -520,7 +521,7 @@ class IncrementalMarketDiscovery:
             if market is None:
                 row = self.conn.execute("SELECT raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
                 try:
-                    market = json.loads(row["raw"]) if row and row["raw"] else {"ticker": ticker}
+                    market = decode_market_payload(row["raw"]) if row and row["raw"] else {"ticker": ticker}
                 except (TypeError, ValueError):
                     market = {"ticker": ticker}
                 market["_paper_position_only"] = True

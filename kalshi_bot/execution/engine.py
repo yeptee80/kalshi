@@ -29,7 +29,7 @@ from kalshi_bot.backtest.runner import load_context
 from kalshi_bot.config import DB_PATH, Settings, get_settings
 from kalshi_bot.data.external.sports_reference import update_market_references
 from kalshi_bot.data.external.market_sources import refresh_public_market_sources
-from kalshi_bot.data.store import dollars
+from kalshi_bot.data.store import decode_market_payload, dollars
 from kalshi_bot.execution import state
 from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
 from kalshi_bot.execution.paper import PaperExecutor
@@ -560,7 +560,7 @@ class ExecutionEngine:
         for ticker in {str(row["ticker"]) for row in outcomes}:
             market_row = self.conn.execute("SELECT raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
             try:
-                market_payload = json.loads(market_row["raw"] or "{}") if market_row else {}
+                market_payload = decode_market_payload(market_row["raw"]) if market_row else {}
             except (TypeError, ValueError, json.JSONDecodeError):
                 market_payload = {}
             market_categories[ticker] = str(

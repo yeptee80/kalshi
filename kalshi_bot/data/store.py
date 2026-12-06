@@ -5,7 +5,9 @@ All prices are stored as floats in dollars (0.0–1.0 per contract).
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import zlib
 from pathlib import Path
 
 from kalshi_bot.config import DB_PATH
@@ -83,6 +85,34 @@ CREATE TABLE IF NOT EXISTS collector_state (
     value TEXT
 );
 """
+
+_MARKET_RAW_MAGIC = b"KXZ1:"
+
+
+def encode_market_payload(payload: dict) -> bytes:
+    """Store the full public market payload compactly without losing fields."""
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return _MARKET_RAW_MAGIC + zlib.compress(raw, level=3)
+
+
+def decode_market_payload(value) -> dict:
+    """Decode current compressed and legacy plain-text market cache rows."""
+    if value is None:
+        return {}
+    if isinstance(value, memoryview):
+        value = value.tobytes()
+    if isinstance(value, bytes):
+        if value.startswith(_MARKET_RAW_MAGIC):
+            value = zlib.decompress(value[len(_MARKET_RAW_MAGIC):])
+        value = value.decode("utf-8")
+    payload = json.loads(value or "{}")
+    return payload if isinstance(payload, dict) else {}
+
+
+def is_compressed_market_payload(value) -> bool:
+    if isinstance(value, memoryview):
+        value = value.tobytes()
+    return isinstance(value, bytes) and value.startswith(_MARKET_RAW_MAGIC)
 
 
 def connect(db_path: Path | None = None) -> sqlite3.Connection:

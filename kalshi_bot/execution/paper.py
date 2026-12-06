@@ -24,6 +24,7 @@ from statistics import pstdev
 
 from kalshi_bot.api.client import KalshiClient
 from kalshi_bot.backtest.fees import maker_fee, taker_fee
+from kalshi_bot.data.store import decode_market_payload
 from kalshi_bot.execution import state
 from kalshi_bot.execution.util import Book, now_iso, parse_orderbook
 from kalshi_bot.strategies.base import Signal
@@ -131,7 +132,7 @@ class PaperExecutor:
         if not row:
             return "unknown", ticker
         try:
-            market = json.loads(row["raw"] or "{}")
+            market = decode_market_payload(row["raw"])
         except (TypeError, ValueError, json.JSONDecodeError):
             market = {}
         category = market.get("_paper_category") or market.get("category") or "unknown"
@@ -144,7 +145,7 @@ class PaperExecutor:
         close_time = row["close_time"]
         if not close_time:
             try:
-                payload = json.loads(row["raw"] or "{}")
+                payload = decode_market_payload(row["raw"])
                 close_time = payload.get("close_time") if isinstance(payload, dict) else None
             except (TypeError, ValueError, json.JSONDecodeError):
                 return None

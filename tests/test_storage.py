@@ -1,11 +1,41 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import sqlite3
 from pathlib import Path
 
 from kalshi_bot.execution import state
-from kalshi_bot.storage import apply_retention, daily_maintenance, database_inventory, startup_recovery
+from kalshi_bot.data.store import decode_market_payload, encode_market_payload
+from kalshi_bot.storage import (
+    apply_retention, compress_market_cache, daily_maintenance, database_inventory,
+    startup_recovery,
+)
+
+
+def test_market_payload_compression_preserves_full_payload_and_is_idempotent(tmp_path: Path):
+    conn = state.connect(tmp_path / "market-compression.db")
+    payload = {
+        "ticker": "KXBTC15M-TEST",
+        "title": "Bitcoin above threshold",
+        "close_time": "2030-01-01T00:15:00Z",
+        "category": "Crypto",
+        "long_rules": "settlement rules " * 500,
+        "nested": {"provider": "kalshi", "price": "0.92"},
+    }
+    conn.execute("INSERT INTO markets(ticker,status,raw) VALUES(?,?,?)",
+                 (payload["ticker"], "open", json.dumps(payload)))
+    conn.commit()
+
+    report = compress_market_cache(conn, batch_size=1)
+    stored = conn.execute("SELECT raw FROM markets WHERE ticker=?", (payload["ticker"],)).fetchone()[0]
+    assert report["rows_compressed"] == 1
+    assert report["raw_bytes_saved"] > 0
+    assert decode_market_payload(stored) == payload
+    assert compress_market_cache(conn, batch_size=1)["rows_compressed"] == 0
+    assert decode_market_payload(encode_market_payload(payload)) == payload
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    conn.close()
 
 
 def test_retention_preserves_paper_accounting_and_learning(tmp_path: Path):
@@ -188,6 +218,9 @@ def test_startup_recovery_backs_up_compacts_and_preserves_ledger(tmp_path: Path)
                  (dt.datetime.now(dt.UTC).isoformat(), "paper", "KXTEST", "entry", -4.25))
     conn.execute("INSERT INTO bot_fills(ts,mode,strategy,ticker,side,contracts,price,fee,order_id) VALUES(?,?,?,?,?,?,?,?,?)",
                  (dt.datetime.now(dt.UTC).isoformat(), "paper", "test", "KXTEST", "yes", 5, 0.85, 0.05, "f1"))
+    market_payload = {"ticker": "KXTEST", "status": "open", "rules": "market details " * 200}
+    conn.execute("INSERT INTO markets(ticker,status,raw) VALUES(?,?,?)",
+                 ("KXTEST", "open", json.dumps(market_payload)))
     conn.commit()
     conn.close()
 
@@ -201,6 +234,8 @@ def test_startup_recovery_backs_up_compacts_and_preserves_ledger(tmp_path: Path)
     try:
         assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert check.execute("SELECT amount FROM bot_cash_ledger").fetchone()[0] == -4.25
+        assert decode_market_payload(check.execute(
+            "SELECT raw FROM markets WHERE ticker='KXTEST'").fetchone()[0]) == market_payload
     finally:
         check.close()
 

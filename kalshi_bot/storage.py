@@ -19,6 +19,12 @@ import tempfile
 import time
 from pathlib import Path
 
+from kalshi_bot.data.store import (
+    decode_market_payload,
+    encode_market_payload,
+    is_compressed_market_payload,
+)
+
 log = logging.getLogger("kalshi_bot.storage")
 
 CRITICAL_TABLES = {
@@ -133,6 +139,43 @@ def _accounting_fingerprint(conn: sqlite3.Connection) -> dict:
 def _delete_rows(conn: sqlite3.Connection, sql: str, args: tuple = ()) -> int:
     cur = conn.execute(sql, args)
     return max(0, int(cur.rowcount or 0))
+
+
+def compress_market_cache(conn: sqlite3.Connection, *, batch_size: int = 1000) -> dict:
+    """Compress all legacy markets.raw payloads without dropping any fields.
+
+    This runs only on the verified offline startup-recovery copy, before
+    VACUUM. Bounded batches keep memory low if the market catalog is large.
+    """
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='markets'").fetchone():
+        return {"rows_compressed": 0, "raw_bytes_before": 0, "raw_bytes_after": 0, "raw_bytes_saved": 0}
+    last_rowid = 0
+    rows = before_bytes = after_bytes = 0
+    while True:
+        batch = conn.execute(
+            "SELECT rowid,raw FROM markets WHERE raw IS NOT NULL AND rowid>? ORDER BY rowid LIMIT ?",
+            (last_rowid, max(1, int(batch_size))),
+        ).fetchall()
+        if not batch:
+            break
+        for row in batch:
+            last_rowid = int(row["rowid"])
+            raw = row["raw"]
+            if is_compressed_market_payload(raw):
+                continue
+            encoded = encode_market_payload(decode_market_payload(raw))
+            old_size = len(raw) if isinstance(raw, (bytes, bytearray, memoryview)) else len(str(raw).encode("utf-8"))
+            before_bytes += old_size
+            after_bytes += len(encoded)
+            conn.execute("UPDATE markets SET raw=? WHERE rowid=?", (encoded, last_rowid))
+            rows += 1
+        conn.commit()
+    return {
+        "rows_compressed": rows,
+        "raw_bytes_before": before_bytes,
+        "raw_bytes_after": after_bytes,
+        "raw_bytes_saved": max(0, before_bytes - after_bytes),
+    }
 
 
 def apply_retention(conn: sqlite3.Connection) -> dict:
@@ -576,6 +619,7 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
             except sqlite3.Error:
                 pass
             removed = apply_retention(work)
+            market_compression = compress_market_cache(work)
             work.commit()
             after_prune = database_inventory(work, backup_db)
             _verify_critical_rows(work, expected_critical)
@@ -683,6 +727,7 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
             "usage_after": usage_after, "database_before": before,
             "database_after_prune": after_prune, "database_after": after,
             "files_after": file_inventory(db_path), "removed": removed,
+            "market_cache_compression": market_compression,
             "temporary_files_removed": temp_removed,
             "backup_bytes": backed_up_bytes, "backup_archive_bytes": archive.stat().st_size,
             "backup_location": archive_status,

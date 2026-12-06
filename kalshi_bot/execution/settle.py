@@ -35,6 +35,7 @@ import time
 from dataclasses import dataclass
 
 from kalshi_bot.api.client import PROD_BASE, KalshiClient
+from kalshi_bot.data.store import decode_market_payload
 from kalshi_bot.execution import state
 from kalshi_bot.execution.external_validation import validate_resolved_market
 from kalshi_bot.execution.intelligence import resolve_feature_sample
@@ -112,7 +113,7 @@ def _market_priority(conn: sqlite3.Connection, ticker: str, now_ts: float) -> tu
         close_time = row["close_time"]
         if not close_time:
             try:
-                payload = json.loads(row["raw"] or "{}")
+                payload = decode_market_payload(row["raw"])
                 if isinstance(payload, dict):
                     close_time = payload.get("close_time")
                     status = str(payload.get("status") or status).lower()
@@ -139,7 +140,7 @@ def _cached_decisive_market(conn: sqlite3.Connection, ticker: str) -> dict | Non
     if row is None:
         return None
     try:
-        market = json.loads(row["raw"] or "{}")
+        market = decode_market_payload(row["raw"])
     except (TypeError, ValueError, json.JSONDecodeError):
         market = {}
     if not isinstance(market, dict):
@@ -183,7 +184,7 @@ def _log_settlement_hold(conn: sqlite3.Connection, position: dict, ticker: str, 
     fees = float(position.get("entry_fee_remaining") or 0.0)
     market = conn.execute("SELECT title,raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
     try:
-        market_payload = json.loads(market["raw"] or "{}") if market else {}
+        market_payload = decode_market_payload(market["raw"]) if market else {}
     except (TypeError, ValueError, json.JSONDecodeError):
         market_payload = {}
     category = str(market_payload.get("_paper_category") or market_payload.get("category") or "unknown")
@@ -462,7 +463,7 @@ async def settle_open_positions(
             current_contract_value = 0.0 if qty > 0 else 1.0
         market_row = conn.execute("SELECT title,raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
         try:
-            market_payload = json.loads(market_row["raw"] or "{}") if market_row else {}
+            market_payload = decode_market_payload(market_row["raw"]) if market_row else {}
         except (TypeError, ValueError, json.JSONDecodeError):
             market_payload = {}
         category = str(market_payload.get("_paper_category") or market_payload.get("category") or "unknown")

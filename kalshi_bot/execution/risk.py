@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.config import Settings
+from kalshi_bot.data.store import decode_market_payload
 from kalshi_bot.execution import state
 from kalshi_bot.execution.util import today_utc
 from kalshi_bot.strategies.base import Signal
@@ -225,7 +226,7 @@ class RiskManager:
             (ticker,),
         ).fetchone()
         try:
-            market = json.loads(row["raw"] or "{}") if row else {}
+            market = decode_market_payload(row["raw"]) if row else {}
         except (TypeError, ValueError, json.JSONDecodeError):
             market = {}
         if row is None and not ticker.upper().startswith(("KXBTC", "KXETH")):
