@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import gzip
 import json
 import sqlite3
 from pathlib import Path
@@ -282,6 +283,45 @@ def test_startup_recovery_backs_up_compacts_and_preserves_ledger(tmp_path: Path)
         assert check.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
         assert decode_market_payload(check.execute(
             "SELECT raw FROM markets WHERE ticker='KXTEST'").fetchone()[0]) == market_payload
+    finally:
+        check.close()
+
+
+def test_startup_recovers_malformed_interrupted_swap_from_verified_volume_backup(tmp_path: Path):
+    data_dir = tmp_path / "swap-recovery"
+    backups = data_dir / "backups"
+    backups.mkdir(parents=True)
+    db_path = data_dir / "kalshi.db"
+    source = data_dir / "verified-source.sqlite3"
+    conn = state.connect(source)
+    conn.execute(
+        "INSERT INTO bot_cash_ledger(ts,mode,ticker,kind,amount) VALUES(?,?,?,?,?)",
+        (dt.datetime.now(dt.UTC).isoformat(), "paper", "KXRECOVER", "settlement", 7.25),
+    )
+    conn.execute(
+        "INSERT INTO bot_fills(ts,mode,strategy,ticker,side,contracts,price,fee,order_id) VALUES(?,?,?,?,?,?,?,?,?)",
+        (dt.datetime.now(dt.UTC).isoformat(), "paper", "test", "KXRECOVER", "yes", 1, .4, .01, "restore-fill"),
+    )
+    conn.execute(
+        "INSERT INTO bot_settlements(ts,mode,strategy,ticker,contracts,result,payout,cost_basis,realized_pnl) VALUES(?,?,?,?,?,?,?,?,?)",
+        (dt.datetime.now(dt.UTC).isoformat(), "paper", "test", "KXRECOVER", 1, "yes", 1, .4, .6),
+    )
+    conn.commit()
+    conn.close()
+    archive = backups / "kalshi-pre-maintenance-known-good.sqlite3.gz"
+    with source.open("rb") as reader, gzip.open(archive, "wb", compresslevel=3) as writer:
+        writer.write(reader.read())
+    source.unlink()
+    db_path.with_name(db_path.name + ".recovered.tmp").write_bytes(b"truncated interrupted swap")
+
+    report = startup_recovery(db_path)
+    assert report["status"] == "recovered"
+    check = sqlite3.connect(db_path)
+    try:
+        assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert check.execute("SELECT amount FROM bot_cash_ledger WHERE ticker='KXRECOVER'").fetchone()[0] == 7.25
+        assert check.execute("SELECT COUNT(*) FROM bot_fills WHERE order_id='restore-fill'").fetchone()[0] == 1
+        assert check.execute("SELECT COUNT(*) FROM bot_settlements WHERE ticker='KXRECOVER'").fetchone()[0] == 1
     finally:
         check.close()
 

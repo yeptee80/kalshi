@@ -563,6 +563,82 @@ def _rotate_verified_archives(backup_dir: Path, keep: Path) -> None:
                 previous.unlink(missing_ok=True)
 
 
+def _restore_from_verified_volume_archive(db_path: Path, recovered_pending: Path) -> dict | None:
+    """Restore an interrupted swap from a complete, integrity-checked volume archive.
+
+    A process can be stopped after the original database has been removed for
+    an ENOSPC swap but before the verified replacement finishes copying. Never
+    accept the partial swap file in that case; validate a durable gzip backup
+    first, then replace only the corrupt temporary candidate.
+    """
+    backup_dir = db_path.parent / "backups"
+    candidates = sorted(
+        [*backup_dir.glob("kalshi-pre-maintenance-*.sqlite3.gz"),
+         *backup_dir.glob("kalshi-daily-maintenance-*.sqlite3.gz"),
+         *backup_dir.glob("kalshi-pre-maintenance-*.sqlite3.gz.partial"),
+         *backup_dir.glob("kalshi-daily-maintenance-*.sqlite3.gz.partial")],
+        key=lambda path: path.stat().st_mtime if path.exists() else 0,
+        reverse=True,
+    )
+    for archive in candidates:
+        restored = Path(tempfile.gettempdir()) / f"kalshi-restore-{time.time_ns()}.sqlite3"
+        try:
+            with gzip.open(archive, "rb") as src, restored.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=4 * 1024 * 1024)
+                dst.flush()
+                os.fsync(dst.fileno())
+            check = sqlite3.connect(restored, timeout=30)
+            try:
+                integrity = check.execute("PRAGMA integrity_check").fetchone()[0]
+                if integrity != "ok":
+                    raise sqlite3.DatabaseError(f"volume recovery archive integrity check failed: {integrity}")
+                tables = {row[0] for row in check.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )}
+                if not {"bot_cash_ledger", "bot_fills", "bot_settlements"}.issubset(tables):
+                    raise sqlite3.DatabaseError("recovery archive is missing critical paper-accounting tables")
+                ledger_count = int(check.execute("SELECT COUNT(*) FROM bot_cash_ledger").fetchone()[0])
+                fill_count = int(check.execute("SELECT COUNT(*) FROM bot_fills").fetchone()[0])
+                settlement_count = int(check.execute("SELECT COUNT(*) FROM bot_settlements").fetchone()[0])
+            finally:
+                check.close()
+
+            restored_bytes = restored.stat().st_size
+            # Only discard the malformed interrupted candidate after a durable
+            # archive has been fully decompressed and passed SQLite checks.
+            recovered_pending.unlink(missing_ok=True)
+            for suffix in ("-wal", "-shm"):
+                Path(str(recovered_pending) + suffix).unlink(missing_ok=True)
+            free = shutil.disk_usage(db_path.parent).free
+            if free < restored_bytes + 32 * 1024 * 1024:
+                raise OSError(
+                    f"insufficient volume space to restore verified archive "
+                    f"({free} free, {restored_bytes} database)"
+                )
+            staged = db_path.with_name(db_path.name + ".restore.tmp")
+            with restored.open("rb") as src, staged.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=4 * 1024 * 1024)
+                dst.flush()
+                os.fsync(dst.fileno())
+            final_check = sqlite3.connect(staged, timeout=30)
+            try:
+                if final_check.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise sqlite3.DatabaseError("restored volume copy failed integrity check")
+            finally:
+                final_check.close()
+            os.replace(staged, db_path)
+            result = {"archive": str(archive), "restored_bytes": restored_bytes,
+                      "cash_ledger_rows": ledger_count, "fill_rows": fill_count,
+                      "settlement_rows": settlement_count}
+            log.warning("restored interrupted database swap from verified volume backup: %s", result)
+            return result
+        except (OSError, EOFError, gzip.BadGzipFile, sqlite3.Error) as exc:
+            log.error("volume recovery archive rejected: %s (%s)", archive.name, type(exc).__name__)
+        finally:
+            restored.unlink(missing_ok=True)
+    return None
+
+
 def daily_maintenance(db_path: Path) -> dict:
     """Verify a backup, then apply daily retention and checkpoint the live DB."""
     if not db_path.exists():
@@ -636,17 +712,32 @@ def _daily_summary_fingerprint(conn: sqlite3.Connection) -> tuple[int, str]:
 def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
     """Audit and recover a high-usage volume before regular engine writes."""
     recovered_pending = db_path.with_name(db_path.name + ".recovered.tmp")
-    if not db_path.exists() and recovered_pending.exists():
-        candidate_check = sqlite3.connect(recovered_pending)
-        try:
-            integrity = candidate_check.execute("PRAGMA integrity_check").fetchone()[0]
-            if integrity == "ok":
+    if not db_path.exists():
+        pending_valid = False
+        if recovered_pending.exists():
+            candidate_check = sqlite3.connect(recovered_pending)
+            integrity_error = None
+            try:
+                integrity = candidate_check.execute("PRAGMA integrity_check").fetchone()[0]
+                pending_valid = integrity == "ok"
+            except sqlite3.Error as exc:
+                integrity_error = type(exc).__name__
+            finally:
+                candidate_check.close()
+            if pending_valid:
                 os.replace(recovered_pending, db_path)
                 log.warning("restored fully verified database from interrupted storage swap")
             else:
-                raise sqlite3.DatabaseError("interrupted storage swap file failed integrity check")
-        finally:
-            candidate_check.close()
+                log.error("interrupted storage swap candidate failed integrity check (%s); checking durable backups",
+                          integrity_error or "integrity_check")
+        if not pending_valid:
+            backup_dir = db_path.parent / "backups"
+            has_archives = any(backup_dir.glob("kalshi-*-maintenance-*.sqlite3.gz*"))
+            restore = _restore_from_verified_volume_archive(db_path, recovered_pending)
+            if restore is None and (recovered_pending.exists() or has_archives):
+                raise sqlite3.DatabaseError(
+                    "database is missing or interrupted and no verified volume backup could be restored"
+                )
     if not db_path.exists():
         return {"status": "new_database", "used_percent": volume_usage(db_path)["used_percent"]}
     usage_before = volume_usage(db_path)
