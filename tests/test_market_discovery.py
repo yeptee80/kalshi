@@ -361,3 +361,37 @@ def test_catalog_pagination_cursors_survive_discovery_restart(tmp_path):
     assert restarted._short_offset == 3
     assert restarted._sports_offset == 2
     conn.close()
+
+
+def test_durable_market_catalog_stops_new_raw_cache_writes_at_capacity(tmp_path):
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "durable-market-cap.db")
+
+    class Client:
+        pass
+
+    discovery = IncrementalMarketDiscovery(Client(), conn)
+    discovery.MAX_DURABLE_MARKET_CACHE = 2
+
+    first = market("KXBTC15M-CAP-1") | {"series_ticker": "KXBTC15M"}
+    second = market("KXETH15M-CAP-2") | {"series_ticker": "KXETH15M"}
+    third = market("KXWEATHER-CAP-3") | {"series_ticker": "KXWEATHER"}
+
+    assert discovery._ingest([first, second])["market_cache_persisted"] == 2
+    counts = discovery._ingest([third])
+    assert counts["market_cache_write_skipped_capacity"] == 1
+    assert third["ticker"] in discovery.market_cache
+    assert conn.execute("SELECT COUNT(*) FROM markets").fetchone()[0] == 2
+    assert conn.execute(
+        "SELECT 1 FROM markets WHERE ticker=?", (third["ticker"],)
+    ).fetchone() is None
+
+    # Existing rows still persist meaningful final result/status changes.
+    updated_first = {**first, "result": "yes"}
+    assert discovery._ingest([updated_first])["market_cache_persisted"] == 1
+    assert conn.execute(
+        "SELECT result FROM markets WHERE ticker=?", (first["ticker"],)
+    ).fetchone()[0] == "yes"
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    conn.close()
