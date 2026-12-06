@@ -286,3 +286,39 @@ def test_validated_model_changes_paper_entry_probability(monkeypatch, tmp_path):
         conn.close()
 
     asyncio.run(run_cycle())
+
+def test_verified_shadow_learning_survives_market_cache_eviction_without_leakage(tmp_path):
+    import datetime as dt
+    from kalshi_bot.execution.shadow import record_shadow_signal, settle_shadow_trades
+    from kalshi_bot.strategies.base import Signal
+
+    conn = state.connect(tmp_path / "shadow-cache-eviction.db")
+    close_time = "2026-12-02T12:00:00+00:00"
+    before_close = dt.datetime.fromisoformat("2026-12-02T11:00:00+00:00")
+    after_close = dt.datetime.fromisoformat("2026-12-02T12:30:00+00:00")
+
+    # This ticker deliberately has no markets-cache row: the durable catalog
+    # is capped, while the in-memory discovery feed continues to rotate.
+    for strategy, observed_at, price in (
+        ("valid-preclose", before_close, 0.70),
+        ("rejected-postclose", after_close, 0.90),
+    ):
+        signal = Signal("KXCACHE-EVICTED", "yes", 1, 0.73, strategy=strategy)
+        record_shadow_signal(conn, signal, price, observed_at=observed_at)
+    assert conn.execute("SELECT COUNT(*) FROM markets WHERE ticker='KXCACHE-EVICTED'").fetchone()[0] == 0
+    assert settle_shadow_trades(
+        conn, "KXCACHE-EVICTED", "yes", market_close_time=close_time
+    ) == 2
+
+    missing_close = Signal("KXMISSING-CLOSE", "no", 1, 0.62, strategy="no-official-close")
+    record_shadow_signal(conn, missing_close, 0.40, observed_at=before_close)
+    assert settle_shadow_trades(conn, "KXMISSING-CLOSE", "no") == 1
+
+    samples = training_samples_from_database(conn)
+    assert [ticker for ticker, _, _ in samples] == ["KXCACHE-EVICTED"]
+    features = json.loads(samples[0][2])
+    assert features["mid"] == 0.70
+    assert features["strategy_probability"] == 0.73
+    assert features["__result"] == "yes"
+    assert samples[0][1] == close_time
+    conn.close()
