@@ -297,14 +297,16 @@ def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, 
     ).fetchall()
     for row in rows:
         ticker = str(row["ticker"] or "")
-        if ticker:
-            seen.add(ticker)
-        if row["result"] not in ("yes", "no"):
+        if not ticker or row["result"] not in ("yes", "no") or not row["resolved_at"]:
             continue
         try:
             features = json.loads(row["features_json"])
             features["__result"] = row["result"]
-            samples.append((row["ticker"], row["resolved_at"] or "", json.dumps(features)))
+            samples.append((ticker, row["resolved_at"], json.dumps(features)))
+            # Only a valid, resolved feature observation owns this ticker.
+            # An unresolved observation must not block a later verified
+            # settlement/shadow label from supplying its first training sample.
+            seen.add(ticker)
         except (TypeError, ValueError, json.JSONDecodeError):
             continue
     settlements = conn.execute(
