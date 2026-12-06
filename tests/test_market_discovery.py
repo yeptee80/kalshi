@@ -135,6 +135,31 @@ def test_incremental_discovery_bounds_large_in_memory_cache_and_preserves_positi
     conn.close()
 
 
+def test_incremental_discovery_keeps_routine_market_refreshes_in_memory(tmp_path):
+    from kalshi_bot.data.store import decode_market_payload
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "memory-market-refresh.db")
+
+    class Client:
+        pass
+
+    discovery = IncrementalMarketDiscovery(Client(), conn)
+    original = market("KXBTC15M-FRESH")
+    assert discovery._ingest([original])["market_cache_persisted"] == 1
+    persisted = conn.execute("SELECT raw FROM markets WHERE ticker=?", (original["ticker"],)).fetchone()[0]
+    updated = {**original, "title": "Fresh in-memory quote metadata"}
+    counts = discovery._ingest([updated])
+    assert counts["market_cache_write_skipped_unchanged"] == 1
+    assert decode_market_payload(conn.execute(
+        "SELECT raw FROM markets WHERE ticker=?", (original["ticker"],),
+    ).fetchone()[0]) == decode_market_payload(persisted)
+    assert discovery.market_cache[original["ticker"]]["title"] == "Fresh in-memory quote metadata"
+    changed_result = {**updated, "result": "no"}
+    assert discovery._ingest([changed_result])["market_cache_persisted"] == 1
+    conn.close()
+
+
 @pytest.mark.asyncio
 async def test_catalog_attribute_error_does_not_block_btc_eth_priority_scans(tmp_path):
     conn = state.connect(tmp_path / "catalog-error.db")

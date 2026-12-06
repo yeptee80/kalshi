@@ -289,8 +289,9 @@ class IncrementalMarketDiscovery:
                 persist_due = stored is None
                 if stored is not None:
                     # Preserve status/result changes immediately; otherwise
-                    # refresh the persisted cache at most every 15 minutes.
-                    stale_before = (dt.datetime.now(dt.UTC) - dt.timedelta(minutes=15)).strftime(
+                    # market pages stay fresh in memory and disk cache refreshes
+                    # at most every six hours to avoid quote-churn writes.
+                    stale_before = (dt.datetime.now(dt.UTC) - dt.timedelta(hours=6)).strftime(
                         "%Y-%m-%d %H:%M:%S"
                     )
                     persist_due = (
