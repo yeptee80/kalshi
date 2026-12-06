@@ -125,6 +125,59 @@ def test_historical_signal_learning_requires_official_result_and_preclose_signal
     conn.close()
 
 
+def test_verified_shadow_outcomes_seed_unique_preclose_training_samples(tmp_path):
+    import datetime as dt
+    from kalshi_bot.data.collector import upsert_market
+    from kalshi_bot.execution.shadow import record_shadow_signal, settle_shadow_trades
+    from kalshi_bot.strategies.base import Signal
+
+    conn = state.connect(tmp_path / "shadow-training.db")
+    upsert_market(conn, {"ticker": "KXSHADOW-YES", "status": "settled", "result": "yes",
+                         "close_time": "2026-12-02T12:00:00+00:00"}, "KXSHADOW")
+    before_close = dt.datetime.fromisoformat("2026-12-02T11:00:00+00:00")
+    after_close = dt.datetime.fromisoformat("2026-12-02T12:30:00+00:00")
+    first = Signal("KXSHADOW-YES", "yes", 1, 0.73, strategy="shadow-a")
+    duplicate = Signal("KXSHADOW-YES", "yes", 1, 0.91, strategy="shadow-b")
+    assert record_shadow_signal(conn, first, 0.70, observed_at=before_close)
+    assert record_shadow_signal(conn, duplicate, 0.90, observed_at=after_close)
+    assert settle_shadow_trades(conn, "KXSHADOW-YES", "yes") == 2
+    conn.execute("UPDATE bot_shadow_trades SET settled_at=? WHERE ticker=?",
+                 ("2026-12-02T13:00:00+00:00", "KXSHADOW-YES"))
+    conn.commit()
+
+    samples = training_samples_from_database(conn)
+    assert len(samples) == 1
+    ticker, _, raw = samples[0]
+    features = json.loads(raw)
+    assert ticker == "KXSHADOW-YES"
+    assert features["mid"] == 0.70
+    assert features["strategy_probability"] == 0.73
+    assert features["__result"] == "yes"
+    assert len(training_samples_from_database(conn)) == 1
+    conn.close()
+
+
+def test_shadow_training_rejects_result_mismatch_and_missing_entry_price(tmp_path):
+    import datetime as dt
+    from kalshi_bot.data.collector import upsert_market
+    from kalshi_bot.execution.shadow import record_shadow_signal, settle_shadow_trades
+    from kalshi_bot.strategies.base import Signal
+
+    conn = state.connect(tmp_path / "shadow-training-filter.db")
+    for ticker, result in (("KXSHADOW-MISMATCH", "yes"), ("KXSHADOW-NOPRICE", "yes")):
+        upsert_market(conn, {"ticker": ticker, "status": "settled", "result": "no",
+                             "close_time": "2026-12-02T12:00:00+00:00"}, "KXSHADOW")
+        signal = Signal(ticker, "yes", 1, 0.73, strategy="shadow-filter")
+        record_shadow_signal(conn, signal, 0.70 if ticker.endswith("MISMATCH") else None,
+                             observed_at=dt.datetime.fromisoformat("2026-12-02T11:00:00+00:00"))
+        settle_shadow_trades(conn, ticker, result)
+        conn.execute("UPDATE bot_shadow_trades SET settled_at=? WHERE ticker=?",
+                     ("2026-12-02T13:00:00+00:00", ticker))
+    conn.commit()
+    assert training_samples_from_database(conn) == []
+    conn.close()
+
+
 def test_older_validated_models_remain_predictable_after_feature_addition():
     old_names = FEATURE_NAMES[:-1]
     model = {"validated": True, "feature_names": list(old_names),
