@@ -37,7 +37,7 @@ from kalshi_bot.execution.risk import RiskManager
 from kalshi_bot.execution import settle
 from kalshi_bot import storage
 from kalshi_bot.execution.intelligence import (
-    extract_market_features, market_feature_report,
+    extract_market_features, market_feature_report, market_supports_learning_observation,
     predict_yes, record_feature_sample, resolve_feature_sample,
     training_samples_from_database,
 )
@@ -1160,7 +1160,7 @@ class ExecutionEngine:
                 candlestick_coverage[f"underlying_{frame}m"] += 1
             for pattern in candle_market.get("patterns") or []:
                 candlestick_pattern_counts[pattern] += 1
-            if str(market.get("status") or "").lower() == "open":
+            if market_supports_learning_observation(market):
                 record_feature_sample(self.conn, ticker, features, now.isoformat())
             resolved_result = str(market.get("result") or "").lower()
             if resolved_result in ("yes", "no", "void"):
