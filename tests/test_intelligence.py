@@ -293,6 +293,13 @@ def test_verified_shadow_learning_survives_market_cache_eviction_without_leakage
     from kalshi_bot.strategies.base import Signal
 
     conn = state.connect(tmp_path / "shadow-cache-eviction.db")
+    # An unresolved point-in-time observation must not consume this ticker's
+    # one training label before a verified settlement becomes available.
+    record_feature_sample(
+        conn, "KXCACHE-EVICTED",
+        {"observation_allowed": True, "observed_at": 1796215200.0, "mid": 0.42},
+        "2026-12-02T10:00:00+00:00",
+    )
     close_time = "2026-12-02T12:00:00+00:00"
     before_close = dt.datetime.fromisoformat("2026-12-02T11:00:00+00:00")
     after_close = dt.datetime.fromisoformat("2026-12-02T12:30:00+00:00")
