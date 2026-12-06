@@ -28,6 +28,17 @@ FEATURE_NAMES = ("mid", "spread", "depth_imbalance", "microprice_delta",
                  "spot_macd_histogram", "spot_ma_trend_strength")
 MODEL_MIN_SAMPLES = 100
 MODEL_MIN_VALIDATION = 20
+LIVE_OBSERVATION_STATUSES = frozenset({"active", "open"})
+
+
+def market_supports_learning_observation(market: dict) -> bool:
+    """Kalshi labels tradable markets as either ``active`` or ``open``.
+
+    The paper market cache preserves the API's status verbatim. Accept both
+    live aliases so candle and quote observations are actually persisted for
+    markets that can later receive an official result.
+    """
+    return str(market.get("status") or "").strip().lower() in LIVE_OBSERVATION_STATUSES
 
 
 def _clamp(value: float, low: float, high: float) -> float:
