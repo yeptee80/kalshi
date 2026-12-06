@@ -32,6 +32,11 @@ CRITICAL_TABLES = {
     "bot_trade_outcomes", "bot_shadow_trades", "bot_equity",
 }
 
+# Market discovery is refreshed continuously from the venue. Persisting every
+# catalog page adds no durable trading value once the small set of active and
+# historically referenced tickers is retained.
+MARKET_CACHE_LIMIT = 20_000
+
 
 def _iso_days_ago(days: int) -> str:
     return (dt.datetime.now(dt.UTC) - dt.timedelta(days=days)).isoformat()
@@ -139,6 +144,54 @@ def _accounting_fingerprint(conn: sqlite3.Connection) -> dict:
 def _delete_rows(conn: sqlite3.Connection, sql: str, args: tuple = ()) -> int:
     cur = conn.execute(sql, args)
     return max(0, int(cur.rowcount or 0))
+
+
+def _prune_market_cache(conn: sqlite3.Connection, existing: set[str], *, keep: int = MARKET_CACHE_LIMIT) -> int:
+    """Bound disposable market metadata while protecting paper and learning dependencies."""
+    if "markets" not in existing:
+        return 0
+    protected_queries = {
+        "bot_positions": "SELECT ticker FROM bot_positions WHERE mode='paper' AND contracts!=0",
+        "bot_resting_orders": "SELECT ticker FROM bot_resting_orders",
+        # These tables are durable histories; retaining their small set of
+        # market descriptions supports category and trade-analysis reports.
+        "bot_fills": "SELECT ticker FROM bot_fills",
+        "bot_settlements": "SELECT ticker FROM bot_settlements",
+        "bot_trade_outcomes": "SELECT ticker FROM bot_trade_outcomes",
+        "bot_shadow_trades": "SELECT ticker FROM bot_shadow_trades",
+        "bot_signals": "SELECT ticker FROM bot_signals",
+        "bot_market_feature_samples": "SELECT ticker FROM bot_market_feature_samples",
+        "bot_external_signal_validation": "SELECT ticker FROM bot_external_signal_validation",
+    }
+    protected: set[str] = set()
+    for table, query in protected_queries.items():
+        if table in existing:
+            protected.update(str(row[0]) for row in conn.execute(query).fetchall() if row[0])
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS market_cache_protected (ticker TEXT PRIMARY KEY)")
+    conn.execute("DELETE FROM market_cache_protected")
+    conn.executemany("INSERT OR IGNORE INTO market_cache_protected(ticker) VALUES(?)",
+                     ((ticker,) for ticker in protected))
+    # Prune in bounded transactions so even a legacy cache with hundreds of
+    # thousands of rows cannot create a second volume-sized WAL file.
+    removed = 0
+    while True:
+        rows = conn.execute(
+            "SELECT ticker FROM markets WHERE ticker NOT IN ("
+            "SELECT ticker FROM markets ORDER BY "
+            "CASE WHEN upper(COALESCE(series_ticker,'')) LIKE '%15M' THEN 0 ELSE 1 END, "
+            "COALESCE(fetched_at,'') DESC, COALESCE(volume,0) DESC, ticker LIMIT ?) "
+            "AND NOT EXISTS (SELECT 1 FROM market_cache_protected p WHERE p.ticker=markets.ticker) "
+            "ORDER BY COALESCE(fetched_at,'') ASC LIMIT 500",
+            (max(1, int(keep)),),
+        ).fetchall()
+        if not rows:
+            break
+        tickers = [str(row[0]) for row in rows]
+        placeholders = ",".join("?" for _ in tickers)
+        removed += _delete_rows(conn, f"DELETE FROM markets WHERE ticker IN ({placeholders})", tuple(tickers))
+        conn.commit()
+    conn.execute("DROP TABLE market_cache_protected")
+    return removed
 
 
 def compact_upcoming_payloads(conn: sqlite3.Connection, *, batch_size: int = 1000) -> dict:
@@ -413,6 +466,7 @@ def apply_retention(conn: sqlite3.Connection) -> dict:
             conn, "DELETE FROM markets AS m WHERE " + " AND ".join(old_unneeded),
             (_iso_days_ago(7),))
         conn.commit()
+        removed["markets:cache_limit"] = _prune_market_cache(conn, existing)
 
     # Collapse duplicate sports snapshots within a 15-minute interval, keeping
     # the newest observation for each ticker/source or provider/sport/event.
@@ -557,7 +611,9 @@ def _persist_verified_archive(archive: Path, backup_dir: Path) -> Path:
 def _rotate_verified_archives(backup_dir: Path, keep: Path) -> None:
     """Keep one durable verified database snapshot after its replacement verifies."""
     for pattern in ("kalshi-pre-maintenance-*.sqlite3.gz",
-                    "kalshi-daily-maintenance-*.sqlite3.gz"):
+                    "kalshi-daily-maintenance-*.sqlite3.gz",
+                    "kalshi-pre-maintenance-*.sqlite3.gz.partial",
+                    "kalshi-daily-maintenance-*.sqlite3.gz.partial"):
         for previous in backup_dir.glob(pattern):
             if previous != keep:
                 previous.unlink(missing_ok=True)
@@ -712,6 +768,7 @@ def _daily_summary_fingerprint(conn: sqlite3.Connection) -> tuple[int, str]:
 def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
     """Audit and recover a high-usage volume before regular engine writes."""
     recovered_pending = db_path.with_name(db_path.name + ".recovered.tmp")
+    durable_recovery_archive: Path | None = None
     if not db_path.exists():
         pending_valid = False
         if recovered_pending.exists():
@@ -734,6 +791,8 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
             backup_dir = db_path.parent / "backups"
             has_archives = any(backup_dir.glob("kalshi-*-maintenance-*.sqlite3.gz*"))
             restore = _restore_from_verified_volume_archive(db_path, recovered_pending)
+            if restore is not None:
+                durable_recovery_archive = Path(str(restore["archive"]))
             if restore is None and (recovered_pending.exists() or has_archives):
                 raise sqlite3.DatabaseError(
                     "database is missing or interrupted and no verified volume backup could be restored"
@@ -899,6 +958,21 @@ def startup_recovery(db_path: Path, *, force: bool = False) -> dict:
                 _rotate_verified_archives(backup_dir, persistent)
             except OSError as exc:
                 log.error("could not retain verified recovery archive on Railway volume (%s); keeping ephemeral backup", type(exc).__name__)
+        # If the source archive was the verified recovery copy and the new
+        # backup cannot fit, promote that recovery copy out of its interrupted
+        # .partial name, then rotate older copies only after the final database
+        # has passed integrity and accounting fingerprints.
+        if archive_status == "temporary_only" and durable_recovery_archive is not None:
+            backup_dir = db_path.parent / "backups"
+            durable_recovery_archive = durable_recovery_archive.resolve()
+            if durable_recovery_archive.exists() and durable_recovery_archive.parent.resolve() == backup_dir.resolve():
+                durable_keep = durable_recovery_archive
+                if durable_keep.name.endswith(".gz.partial"):
+                    promoted = durable_keep.with_name(durable_keep.name.removesuffix(".partial"))
+                    os.replace(durable_keep, promoted)
+                    durable_keep = promoted
+                _rotate_verified_archives(backup_dir, durable_keep)
+                archive_status = str(durable_keep)
         usage_after = volume_usage(db_path)
         final_conn = sqlite3.connect(db_path)
         try:

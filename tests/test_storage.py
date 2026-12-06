@@ -9,7 +9,7 @@ from pathlib import Path
 from kalshi_bot.execution import state
 from kalshi_bot.data.store import decode_market_payload, encode_market_payload
 from kalshi_bot.storage import (
-    apply_retention, compact_upcoming_payloads, compress_market_cache, daily_maintenance, database_inventory,
+    MARKET_CACHE_LIMIT, apply_retention, compact_upcoming_payloads, compress_market_cache, daily_maintenance, database_inventory,
     startup_recovery,
 )
 
@@ -128,6 +128,63 @@ def test_market_cache_requires_confirmed_settlement_and_no_open_dependency(tmp_p
     assert conn.execute("SELECT COUNT(*) FROM bot_upcoming_markets WHERE ticker='KX-OPENPOS'").fetchone()[0] == 1
     assert conn.execute("SELECT COUNT(*) FROM bot_positions").fetchone()[0] == 1
     conn.close()
+
+
+def test_market_cache_limit_keeps_15m_and_all_accounting_or_learning_dependencies(tmp_path: Path):
+    conn = state.connect(tmp_path / "cache-limit.db")
+    now = dt.datetime.now(dt.UTC).isoformat()
+    for index in range(12):
+        series = "KXBTC15M" if index in {8, 9, 10, 11} else "KXOTHER"
+        conn.execute(
+            "INSERT INTO markets(ticker,series_ticker,status,fetched_at,volume) VALUES(?,?,?,?,?)",
+            (f"KX-CACHE-{index:02d}", series, "open", now, float(index)),
+        )
+    conn.execute(
+        "INSERT INTO bot_fills(ts,mode,strategy,ticker,side,contracts,price,fee,order_id) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (now, "paper", "test", "KX-CACHE-00", "yes", 1, .4, .01, "keep-history"),
+    )
+    conn.execute(
+        "INSERT INTO bot_positions(ticker,mode,contracts,avg_price,strategy,updated_at) VALUES(?,?,?,?,?,?)",
+        ("KX-CACHE-01", "paper", 1, .4, "test", now),
+    )
+    conn.execute(
+        "INSERT INTO bot_market_feature_samples(ticker,observed_at,result,features_json) VALUES(?,?,?,?)",
+        ("KX-CACHE-02", now, None, "{}"),
+    )
+    conn.commit()
+
+    from kalshi_bot.storage import _prune_market_cache
+
+    existing = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    removed = _prune_market_cache(conn, existing, keep=3)
+    remaining = {row[0] for row in conn.execute("SELECT ticker FROM markets")}
+    assert removed == 6
+    assert {"KX-CACHE-00", "KX-CACHE-01", "KX-CACHE-02"}.issubset(remaining)
+    # The 15-minute lanes outrank otherwise newer/higher-volume cache rows.
+    assert {"KX-CACHE-09", "KX-CACHE-10", "KX-CACHE-11"}.issubset(remaining)
+    assert len(remaining) == 6  # three cache rows plus three protected references
+    assert MARKET_CACHE_LIMIT == 20_000
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    conn.close()
+
+
+def test_verified_recovery_archive_rotation_keeps_only_selected_backup(tmp_path: Path):
+    from kalshi_bot.storage import _rotate_verified_archives
+
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    keep = backup_dir / "kalshi-pre-maintenance-current.sqlite3.gz"
+    older = backup_dir / "kalshi-pre-maintenance-older.sqlite3.gz"
+    interrupted = backup_dir / "kalshi-daily-maintenance-interrupted.sqlite3.gz.partial"
+    for path in (keep, older, interrupted):
+        path.write_bytes(b"archive")
+
+    _rotate_verified_archives(backup_dir, keep)
+
+    assert keep.exists()
+    assert not older.exists()
+    assert not interrupted.exists()
 
 
 def test_storage_monitor_thresholds_and_disk_full_latch(tmp_path: Path, monkeypatch):
