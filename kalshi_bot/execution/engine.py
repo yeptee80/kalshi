@@ -1695,6 +1695,32 @@ class ExecutionEngine:
         competition_report = self.competition.run(
             states, books, ctx, self.strategies, active_model,
         )
+        competition_scores = competition_report.get("leaderboard", {})
+        competition_activity = competition_report.get("engines", {})
+        compact_competition = {}
+        for engine_name in ("original_champion", "adaptive_intelligence", "technical_quant", "master_brain"):
+            score = competition_scores.get(engine_name, {})
+            activity = competition_activity.get(engine_name, {})
+            compact_competition[engine_name] = {
+                "equity": score.get("equity"),
+                "realized_net": score.get("realized_net"),
+                "fees": score.get("fees_paid"),
+                "closed": score.get("closed_trades"),
+                "wins": score.get("wins"),
+                "losses": score.get("losses"),
+                "open": score.get("open_positions"),
+                "signals": activity.get("signals"),
+                "entries": activity.get("entries"),
+                "rejected": activity.get("rejected"),
+                "settled_predictions": score.get("settled_predictions"),
+            }
+        log.info(
+            "PAPER COMPETITION paper_only=%s master_status=%s validated_strategies=%d engines=%s",
+            bool(competition_report.get("paper_only")),
+            competition_report.get("master_status", "unknown"),
+            len(competition_report.get("master_validated_strategies", [])),
+            compact_competition,
+        )
 
         feature_coverage = market_feature_report(self.conn)
         shadow_research = shadow_research_report(self.conn)
