@@ -385,3 +385,29 @@ def test_verified_shadow_learning_survives_market_cache_eviction_without_leakage
     assert features["__result"] == "yes"
     assert samples[0][1] == close_time
     conn.close()
+
+
+
+def test_models_use_event_grouped_holdout_and_keep_river_in_shadow():
+    samples = []
+    for event_index in range(120):
+        event_ticker = f"KXEVENT-{event_index:03d}"
+        timestamp = f"2026-{1 + event_index // 28:02d}-{1 + (event_index % 28):02d}T12:00:00+00:00"
+        for market_offset in range(2):
+            probability = 0.20 + ((event_index + market_offset) % 7) * 0.10
+            features = {
+                "mid": 0.5, "strategy_probability": probability,
+                "spread": 0.02, "depth_imbalance": probability - 0.5,
+                "__event_ticker": event_ticker,
+                "__result": "yes" if probability >= 0.5 else "no",
+            }
+            samples.append((f"{event_ticker}-{market_offset}", timestamp,
+                            json.dumps(features)))
+    result = train_candidate(samples)
+    assert result["split"]["event_group_overlap"] == 0
+    assert result["split"]["training_event_groups"] > 0
+    assert result["split"]["validation_event_groups"] > 0
+    assert result["river_shadow"]["adopted"] is False
+    assert result["river_shadow"]["status"] in {"shadow_only", "shadow_pass"}
+    assert result["river_shadow"]["validation_count"] == result["fresh_validation_count"]
+    assert result["challengers"]

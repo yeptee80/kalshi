@@ -28,6 +28,7 @@ FEATURE_NAMES = ("mid", "spread", "depth_imbalance", "microprice_delta",
                  "spot_macd_histogram", "spot_ma_trend_strength")
 MODEL_MIN_SAMPLES = 100
 MODEL_MIN_VALIDATION = 20
+RIVER_MIN_SAMPLES = 200
 LIVE_OBSERVATION_STATUSES = frozenset({"active", "open"})
 
 
@@ -161,7 +162,8 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
 
 
 def record_feature_sample(conn: sqlite3.Connection, ticker: str, features: dict,
-                          observed_at: str | None = None) -> None:
+                          observed_at: str | None = None,
+                          event_ticker: str | None = None) -> None:
     """Keep one point-in-time row per ticker, refreshing it while still open.
 
     Early discovery often happens before enough bars exist to calculate
@@ -177,6 +179,8 @@ def record_feature_sample(conn: sqlite3.Connection, ticker: str, features: dict,
     stamp = observed_at or datetime.fromtimestamp(float(features["observed_at"]), UTC).isoformat()
     values = {name: features.get(name) for name in FEATURE_NAMES}
     values["__context"] = features.get("candlestick_context") or {}
+    if event_ticker:
+        values["__event_ticker"] = str(event_ticker)
     context = values["__context"]
     market_context = context.get("market") or {}
     underlying_context = context.get("underlying") or {}
@@ -246,18 +250,24 @@ def _sigmoid(value: float) -> float:
 
 
 def _fit_logistic(train: list[tuple[list[float], int]],
-                  validation: list[tuple[list[float], int]], *, sample_count: int) -> dict | None:
+                  validation: list[tuple[list[float], int]], *, sample_count: int,
+                  feature_names: tuple[str, ...] = FEATURE_NAMES) -> dict | None:
+    """Fit a small regularized logistic model on a chronological training block."""
     if len(train) < MODEL_MIN_SAMPLES - MODEL_MIN_VALIDATION or len(validation) < MODEL_MIN_VALIDATION:
         return None
-    means = [sum(row[0][i] for row in train) / len(train) for i in range(len(FEATURE_NAMES))]
+    positions = [FEATURE_NAMES.index(name) for name in feature_names]
+    def select(vector):
+        return [vector[index] for index in positions]
+    train_x = [select(row[0]) for row in train]
+    means = [sum(row[i] for row in train_x) / len(train_x) for i in range(len(positions))]
     scales = []
     for i, mean in enumerate(means):
-        variance = sum((row[0][i] - mean) ** 2 for row in train) / len(train)
+        variance = sum((row[i] - mean) ** 2 for row in train_x) / len(train_x)
         scales.append(max(math.sqrt(variance), 1e-6))
     def norm(x):
         return [(x[i] - means[i]) / scales[i] for i in range(len(x))]
-    x_train = [norm(row[0]) for row in train]
-    weights = [0.0] * len(FEATURE_NAMES)
+    x_train = [norm(x) for x in train_x]
+    weights = [0.0] * len(positions)
     bias = 0.0
     rate, l2 = 0.08, 0.02
     for _ in range(500):
@@ -272,78 +282,217 @@ def _fit_logistic(train: list[tuple[list[float], int]],
         bias -= rate * gb / n
         weights = [w - rate * (grad[i] / n + l2 * w) for i, w in enumerate(weights)]
     def predict(row):
-        x = norm(row[0])
+        x = norm(select(row[0]))
         return _sigmoid(bias + sum(w * v for w, v in zip(weights, x)))
     predictions = [predict(row) for row in validation]
     brier = sum((p - row[1]) ** 2 for p, row in zip(predictions, validation)) / len(validation)
     baseline = sum((0.5 - row[1]) ** 2 for row in validation) / len(validation)
     accuracy = sum((p >= 0.5) == bool(row[1]) for p, row in zip(predictions, validation)) / len(validation)
-    baseline_accuracy = max(sum(row[1] for row in validation), len(validation) - sum(row[1] for row in validation)) / len(validation)
-    # Activate only on a chronological holdout that beats both naive baselines.
+    baseline_accuracy = max(sum(row[1] for row in validation),
+                            len(validation) - sum(row[1] for row in validation)) / len(validation)
+    mid_index = FEATURE_NAMES.index("mid")
+    market_brier = sum((min(1.0, max(0.0, row[0][mid_index])) - row[1]) ** 2
+                       for row in validation) / len(validation)
     validated = brier <= baseline - 0.005 and accuracy >= baseline_accuracy
     return {
-        "version": 1,
-        "feature_names": list(FEATURE_NAMES),
-        "means": means,
-        "scales": scales,
-        "weights": weights,
-        "bias": bias,
-        "sample_count": sample_count,
-        "train_count": len(train),
-        "validation_count": len(validation),
-        "validation_brier": brier,
-        "baseline_brier": baseline,
-        "validation_accuracy": accuracy,
-        "baseline_accuracy": baseline_accuracy,
-        "validated": validated,
+        "version": 2, "model_name": "regularized_logistic",
+        "feature_names": list(feature_names), "means": means, "scales": scales,
+        "weights": weights, "bias": bias, "sample_count": sample_count,
+        "train_count": len(train), "validation_count": len(validation),
+        "validation_brier": brier, "baseline_brier": baseline,
+        "market_implied_brier": market_brier, "validation_accuracy": accuracy,
+        "baseline_accuracy": baseline_accuracy, "validated": validated,
         "trained_at": datetime.now(UTC).isoformat(),
     }
 
 
+def _calibration_report(predictions: list[float], labels: list[int], bins: int = 10) -> dict:
+    """Return reliability-bin counts, expected calibration error, and Brier score."""
+    if not predictions or len(predictions) != len(labels):
+        return {"sample_count": 0, "ece": None, "brier": None, "bins": []}
+    grouped = [[] for _ in range(bins)]
+    for probability, label in zip(predictions, labels):
+        index = min(bins - 1, max(0, int(float(probability) * bins)))
+        grouped[index].append((float(probability), int(label)))
+    report, ece = [], 0.0
+    for index, values in enumerate(grouped):
+        if not values:
+            continue
+        predicted = sum(p for p, _ in values) / len(values)
+        observed = sum(y for _, y in values) / len(values)
+        ece += len(values) / len(predictions) * abs(predicted - observed)
+        report.append({"lower": index / bins, "upper": (index + 1) / bins,
+                       "count": len(values), "predicted": predicted, "observed": observed})
+    brier = sum((p - y) ** 2 for p, y in zip(predictions, labels)) / len(labels)
+    return {"sample_count": len(labels), "ece": ece, "brier": brier, "bins": report}
+
+
+def _river_shadow_validation(train_rows: list[tuple], validation_rows: list[tuple],
+                              active_brier: float | None = None) -> dict:
+    """Replay verified outcomes with River ARF; predict before learning each holdout label."""
+    sample_count = len(train_rows) + len(validation_rows)
+    if sample_count < RIVER_MIN_SAMPLES or len(validation_rows) < MODEL_MIN_VALIDATION:
+        return {"status": "insufficient_sample", "sample_count": sample_count,
+                "minimum_samples": RIVER_MIN_SAMPLES, "adopted": False}
+    try:
+        from river import drift, forest
+    except ImportError as exc:
+        return {"status": "unavailable", "reason": type(exc).__name__,
+                "sample_count": sample_count, "adopted": False}
+    model = forest.ARFClassifier(
+        n_models=3, max_features="sqrt", max_depth=8, grace_period=50,
+        max_size=8.0, stop_mem_management=True, seed=7,
+    )
+    def to_features(row):
+        return {name: float(value) for name, value in zip(FEATURE_NAMES, row[3])}
+    for row in train_rows:
+        model.learn_one(to_features(row), int(row[4]))
+    detector = drift.ADWIN(delta=0.002)
+    predictions, labels = [], []
+    drift_detected = False
+    for row in validation_rows:
+        probabilities = model.predict_proba_one(to_features(row)) or {}
+        probability = min(1.0, max(0.0, float(probabilities.get(1, probabilities.get("1", 0.5)))))
+        label = int(row[4])
+        predictions.append(probability)
+        labels.append(label)
+        detector.update((probability - label) ** 2)
+        drift_detected = drift_detected or bool(detector.drift_detected)
+        # Reveal each official result only after its prediction has been scored.
+        model.learn_one(to_features(row), label)
+    calibration = _calibration_report(predictions, labels)
+    mid_index = FEATURE_NAMES.index("mid")
+    market_brier = sum((min(1.0, max(0.0, row[3][mid_index])) - label) ** 2
+                       for row, label in zip(validation_rows, labels)) / len(labels)
+    passed = (calibration["brier"] is not None and calibration["brier"] <= market_brier - 0.005
+              and (active_brier is None or calibration["brier"] <= active_brier - 0.005))
+    return {"status": "shadow_pass" if passed else "shadow_only",
+            "sample_count": sample_count, "training_count": len(train_rows),
+            "validation_count": len(validation_rows), "validation_brier": calibration["brier"],
+            "active_model_brier": active_brier, "market_implied_brier": market_brier,
+            "calibration": calibration, "drift_detected": drift_detected, "adopted": False}
+
+
+def _split_event_groups(rows: list[tuple], active_validation_end: str | None = None):
+    """Split by whole event and time; discard events straddling the time boundary."""
+    groups: dict[str, list[tuple]] = {}
+    for row in rows:
+        groups.setdefault(row[2], []).append(row)
+    empty = {"training_event_groups": 0, "validation_event_groups": 0,
+             "excluded_straddling_event_groups": 0, "event_group_overlap": 0}
+    if not groups:
+        return [], [], empty
+    if active_validation_end:
+        boundary = str(active_validation_end)
+    else:
+        times = sorted({row[0] for row in rows})
+        if len(times) < 2:
+            return [], [], {**empty, "excluded_straddling_event_groups": len(groups)}
+        boundary = times[min(len(times) - 1, max(1, int(len(times) * 0.70)))]
+    train_groups, validation_groups, excluded = [], [], 0
+    for group_rows in groups.values():
+        earliest = min(row[0] for row in group_rows)
+        latest = max(row[0] for row in group_rows)
+        is_train = latest <= boundary if active_validation_end else latest < boundary
+        is_validation = earliest > boundary if active_validation_end else earliest >= boundary
+        if is_train:
+            train_groups.append(group_rows)
+        elif is_validation:
+            validation_groups.append(group_rows)
+        else:
+            excluded += 1
+    train_rows = sorted((row for group in train_groups for row in group), key=lambda row: (row[0], row[1]))
+    validation_rows = sorted((row for group in validation_groups for row in group), key=lambda row: (row[0], row[1]))
+    overlap = len({row[2] for row in train_rows} & {row[2] for row in validation_rows})
+    return train_rows, validation_rows, {
+        "training_event_groups": len(train_groups), "validation_event_groups": len(validation_groups),
+        "excluded_straddling_event_groups": excluded, "event_group_overlap": overlap,
+        "boundary": boundary,
+    }
+
+
 def train_candidate(samples: list[tuple[str, str, str]], active: dict | None = None) -> dict:
-    """Train on resolved, unique markets ordered by resolution time."""
-    rows = []
+    """Compare compact/full logistic models and a River ARF challenger on grouped holdouts."""
+    rows, seen_tickers = [], set()
     for ticker, resolved_at, raw in samples:
         try:
             values = json.loads(raw)
-            label = 1 if values.pop("__result") == "yes" else 0
-            rows.append((resolved_at, ticker, (_vector(values), label)))
+            result = str(values.pop("__result", "")).lower()
+            if result not in ("yes", "no") or not ticker or ticker in seen_tickers:
+                continue
+            seen_tickers.add(ticker)
+            event = str(values.get("__event_ticker") or ticker)
+            rows.append((str(resolved_at), str(ticker), event, _vector(values),
+                         1 if result == "yes" else 0))
         except (TypeError, ValueError, KeyError, json.JSONDecodeError):
             continue
     rows.sort(key=lambda row: (row[0], row[1]))
-    if active and active.get("validated") and active.get("validation_latest_timestamp"):
-        previous_validation_end = str(active["validation_latest_timestamp"])
-        train_rows = [row for row in rows if row[0] <= previous_validation_end]
-        validation_rows = [row for row in rows if row[0] > previous_validation_end]
-        if len(validation_rows) < MODEL_MIN_VALIDATION:
-            return {"status": "insufficient_fresh_validation", "sample_count": len(rows),
-                    "fresh_validation_count": len(validation_rows), "active_model_preserved": True}
-    else:
-        split = int(len(rows) * 0.70)
-        train_rows, validation_rows = rows[:split], rows[split:]
-    candidate = _fit_logistic(
-        [row[2] for row in train_rows], [row[2] for row in validation_rows],
-        sample_count=len(rows),
+    previous_end = (str(active["validation_latest_timestamp"])
+                    if active and active.get("validated") and active.get("validation_latest_timestamp")
+                    else None)
+    train_rows, validation_rows, split_report = _split_event_groups(rows, previous_end)
+    if len(validation_rows) < MODEL_MIN_VALIDATION:
+        return {"status": "insufficient_fresh_validation" if previous_end else "insufficient_data",
+                "sample_count": len(rows), "fresh_validation_count": len(validation_rows),
+                "split": split_report, "active_model_preserved": bool(active)}
+    train = [(row[3], row[4]) for row in train_rows]
+    validation = [(row[3], row[4]) for row in validation_rows]
+    compact_features = (
+        "mid", "spread", "depth_imbalance", "strategy_probability", "momentum_3",
+        "realized_volatility", "spot_threshold_distance_pct", "candle_rsi_14",
+        "candle_macd_histogram",
     )
-    if candidate is None:
-        return {"status": "insufficient_data", "sample_count": len(rows), "active_model_preserved": bool(active)}
-    candidate["training_latest_timestamp"] = train_rows[-1][0] if train_rows else None
-    candidate["validation_latest_timestamp"] = validation_rows[-1][0] if validation_rows else None
-    previous_brier = (active or {}).get("validation_brier")
-    candidate["previous_model_validation_brier"] = previous_brier
+    candidates = []
+    for name, feature_names in (("full_logistic", FEATURE_NAMES),
+                                ("compact_logistic", compact_features)):
+        model = _fit_logistic(train, validation, sample_count=len(rows), feature_names=feature_names)
+        if not model:
+            continue
+        model["model_name"] = name
+        model["training_latest_timestamp"] = train_rows[-1][0] if train_rows else None
+        model["validation_latest_timestamp"] = max(row[0] for row in validation_rows)
+        model["training_event_groups"] = split_report["training_event_groups"]
+        model["validation_event_groups"] = split_report["validation_event_groups"]
+        mapped = [{feature: value for feature, value in zip(FEATURE_NAMES, row[3])]
+                  for row in validation_rows]
+        predictions = [predict_yes(model, item) or 0.5 for item in mapped]
+        model["calibration"] = _calibration_report(predictions, [row[4] for row in validation_rows])
+        candidates.append(model)
+    if not candidates:
+        return {"status": "insufficient_data", "sample_count": len(rows),
+                "split": split_report, "active_model_preserved": bool(active)}
+    active_brier = None
     if active and active.get("validated"):
-        active_predictions = [predict_yes(active, {name: value for name, value in zip(FEATURE_NAMES, row[2][0])})
-                              for row in validation_rows]
-        active_brier = sum((float(p) - row[2][1]) ** 2
-                           for p, row in zip(active_predictions, validation_rows)) / len(validation_rows)
-        candidate["active_model_fresh_validation_brier"] = active_brier
-        if candidate["validation_brier"] > active_brier - 0.005:
-            return {"status": "rejected", "candidate": candidate,
-                    "active_model_preserved": True, "rejection_reason": "did_not_beat_active_model_on_fresh_holdout"}
-    if active and active.get("validated") and not candidate["validated"]:
-        return {"status": "rejected", "candidate": candidate, "active_model_preserved": True}
-    return {"status": "activated" if candidate["validated"] else "rejected",
-            "candidate": candidate, "active_model_preserved": bool(active and not candidate["validated"])}
+        active_predictions = [
+            predict_yes(active, {name: value for name, value in zip(FEATURE_NAMES, row[3])}) or 0.5
+            for row in validation_rows
+        ]
+        active_brier = sum((float(p) - row[4]) ** 2 for p, row in zip(active_predictions, validation_rows)) / len(validation_rows)
+    for model in candidates:
+        model["active_model_fresh_validation_brier"] = active_brier
+        model["previous_model_validation_brier"] = (active or {}).get("validation_brier")
+        if active_brier is not None:
+            model["validated"] = bool(model["validated"] and model["validation_brier"] <= active_brier - 0.005)
+    passing = [item for item in candidates if item["validated"]]
+    candidate = min(passing or candidates, key=lambda item: item["validation_brier"])
+    river_shadow = _river_shadow_validation(train_rows, validation_rows, active_brier)
+    summaries = [
+        {key: model.get(key) for key in ("model_name", "validated", "train_count",
+         "validation_count", "validation_brier", "baseline_brier", "market_implied_brier",
+         "validation_accuracy", "calibration")}
+        for model in candidates
+    ]
+    summaries.append({"model_name": "river_adaptive_random_forest", **{
+        key: river_shadow.get(key) for key in ("status", "validation_brier",
+         "market_implied_brier", "active_model_brier", "calibration", "drift_detected", "adopted")
+    }})
+    common = {"candidate": candidate, "challengers": summaries, "river_shadow": river_shadow,
+              "split": split_report, "sample_count": len(rows),
+              "fresh_validation_count": len(validation_rows)}
+    if not candidate["validated"]:
+        return {"status": "rejected", **common, "active_model_preserved": bool(active),
+                "rejection_reason": "candidate_failed_baseline_or_active_model_validation"}
+    return {"status": "activated", **common, "active_model_preserved": False}
 
 
 def predict_yes(model: dict | None, features: dict) -> float | None:
@@ -352,7 +501,8 @@ def predict_yes(model: dict | None, features: dict) -> float | None:
     # Keep previously validated models readable when new optional features are
     # added. Older models carry their original feature-name list and weights.
     names = model.get("feature_names") or FEATURE_NAMES
-    values = _vector({name: features.get(name) for name in names})
+    all_values = _vector(features)
+    values = [all_values[FEATURE_NAMES.index(name)] for name in names if name in FEATURE_NAMES]
     size = min(len(values), len(model.get("means", [])), len(model.get("scales", [])),
                len(model.get("weights", [])))
     if size == 0:
@@ -377,6 +527,16 @@ def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, 
     """
     samples = []
     seen = set()
+    try:
+        event_groups = {
+            str(row["ticker"]): str(row["event_ticker"])
+            for row in conn.execute(
+                "SELECT ticker,event_ticker FROM markets "
+                "WHERE event_ticker IS NOT NULL AND event_ticker<>''"
+            ).fetchall()
+        }
+    except sqlite3.OperationalError:
+        event_groups = {}
     rows = conn.execute(
         "SELECT ticker,resolved_at,features_json,result FROM bot_market_feature_samples "
         "ORDER BY observed_at,ticker"
@@ -505,6 +665,17 @@ def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, 
             seen.add(ticker)
         except (TypeError, ValueError):
             continue
+    enriched = []
+    for ticker, resolved_at, raw in samples:
+        try:
+            payload = json.loads(raw)
+            event_ticker = payload.get("__event_ticker") or event_groups.get(ticker)
+            if event_ticker:
+                payload["__event_ticker"] = str(event_ticker)
+            enriched.append((ticker, resolved_at, json.dumps(payload, sort_keys=True)))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            enriched.append((ticker, resolved_at, raw))
+    samples = enriched
     samples.sort(key=lambda item: (item[1], item[0]))
     return samples
 

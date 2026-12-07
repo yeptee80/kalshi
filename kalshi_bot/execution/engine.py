@@ -39,7 +39,7 @@ from kalshi_bot import storage
 from kalshi_bot.execution.intelligence import (
     extract_market_features, market_feature_report, market_supports_learning_observation,
     predict_yes, record_feature_sample, resolve_feature_sample,
-    training_samples_from_database,
+    training_samples_from_database, MODEL_MIN_SAMPLES,
 )
 from kalshi_bot.execution.shadow import (
     observe_shadow_quotes,
@@ -643,7 +643,9 @@ class ExecutionEngine:
                 existing_samples = training_samples_from_database(self.conn)
                 sample_count = len(existing_samples)
                 last_count = int(state.get_status(self.conn, "adaptive_model_last_sample_count", "-1") or -1)
-                if sample_count > last_count:
+                if (sample_count >= MODEL_MIN_SAMPLES and sample_count > last_count
+                        and (last_count < MODEL_MIN_SAMPLES
+                             or sample_count - last_count >= 25)):
                     # SQLite reads stay on the event-loop thread; only the pure
                     # CPU fit moves to the worker thread.
                     from kalshi_bot.execution.intelligence import train_candidate
@@ -1184,7 +1186,8 @@ class ExecutionEngine:
             for pattern in candle_market.get("patterns") or []:
                 candlestick_pattern_counts[pattern] += 1
             if market_supports_learning_observation(market):
-                record_feature_sample(self.conn, ticker, features, now.isoformat())
+                record_feature_sample(self.conn, ticker, features, now.isoformat(),
+                                      event_ticker=market.get("event_ticker"))
             resolved_result = str(market.get("result") or "").lower()
             if resolved_result in ("yes", "no", "void"):
                 resolve_feature_sample(self.conn, ticker, resolved_result)

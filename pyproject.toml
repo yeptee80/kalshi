@@ -12,6 +12,7 @@ dependencies = [
     "uvicorn>=0.30",
     "pandas>=2.2",
     "numpy>=1.26",
+    "river>=0.27,<0.28",
     "websockets>=12",
 ]
 
