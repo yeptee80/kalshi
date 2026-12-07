@@ -27,6 +27,10 @@ CRYPTO_URLS = {
     "binance_us": "https://api.binance.us/api/v3/klines",
 }
 POLYMARKET_MARKETS_URL = "https://gamma-api.polymarket.com/markets"
+CANDLE_BOOTSTRAP_HOURS = 10
+CANDLE_BOOTSTRAP_MINIMUM_BUCKETS = 2
+CANDLE_BOOTSTRAP_MINUTES_PER_BUCKET = 180
+CANDLE_BOOTSTRAP_RETRY_SECONDS = 900
 
 
 def _iso(ts: int | float) -> str:
@@ -60,8 +64,9 @@ def _normalize_candle(source: str, asset: str, row: Any) -> dict[str, Any] | Non
 
 async def fetch_crypto_candles(
     source: str, asset: str, *, client: httpx.AsyncClient | None = None,
+    lookback_minutes: int = 6,
 ) -> list[dict[str, Any]]:
-    """Fetch the most recent 1-minute candles from one named exchange."""
+    """Fetch recent 1-minute candles, optionally backfilling a bounded window."""
     asset = asset.upper()
     if source not in CRYPTO_URLS or asset not in CRYPTO_PRODUCTS:
         raise ValueError("Unsupported exchange or crypto asset")
@@ -69,16 +74,22 @@ async def fetch_crypto_candles(
     own_client = client is None
     client = client or httpx.AsyncClient(timeout=12, trust_env=False)
     now = int(dt.datetime.now(dt.UTC).timestamp())
+    lookback_minutes = max(1, min(int(lookback_minutes), 1000))
+    start = now - lookback_minutes * 60
     try:
         if source == "coinbase":
             response = await client.get(
                 CRYPTO_URLS[source].format(symbol=symbol),
-                params={"start": now - 360, "end": now, "granularity": "ONE_MINUTE"},
+                params={"start": start, "end": now, "granularity": "ONE_MINUTE",
+                        "limit": min(300, lookback_minutes + 2)},
             )
             response.raise_for_status()
             rows = response.json().get("candles") or []
         elif source == "kraken":
-            response = await client.get(CRYPTO_URLS[source], params={"pair": symbol, "interval": 1})
+            response = await client.get(
+                CRYPTO_URLS[source],
+                params={"pair": symbol, "interval": 1, "since": start},
+            )
             response.raise_for_status()
             data = response.json()
             if data.get("error"):
@@ -88,17 +99,34 @@ async def fetch_crypto_candles(
             rows = result.get(key, []) if key else []
         else:
             response = await client.get(
-                CRYPTO_URLS[source], params={"symbol": symbol, "interval": "1m", "limit": 6},
+                CRYPTO_URLS[source],
+                params={"symbol": symbol, "interval": "1m",
+                        "startTime": start * 1000, "endTime": now * 1000,
+                        "limit": min(1000, lookback_minutes + 2)},
             )
             response.raise_for_status()
             rows = response.json()
         normalized = [c for row in rows if (c := _normalize_candle(source, asset, row))]
-        cutoff = now - 180
+        cutoff = start - 60
         return sorted((c for c in normalized if cutoff <= c["candle_ts"] <= now + 2),
                       key=lambda c: c["candle_ts"])
     finally:
         if own_client:
             await client.aclose()
+
+
+def _four_hour_history_coverage(conn, asset: str, now_ts: int) -> tuple[int, int]:
+    """Return the number of adequately covered 4h buckets and total minute bars."""
+    params = (asset, now_ts - CANDLE_BOOTSTRAP_HOURS * 3600)
+    rows = conn.execute(
+        "SELECT CAST(candle_ts / 14400 AS INTEGER) AS bucket,COUNT(DISTINCT candle_ts) AS bars "
+        "FROM bot_external_candles WHERE source='binance_us' AND asset=? AND candle_ts>=? "
+        "GROUP BY bucket",
+        params,
+    ).fetchall()
+    covered = sum(int(row["bars"]) >= CANDLE_BOOTSTRAP_MINUTES_PER_BUCKET for row in rows)
+    total = sum(int(row["bars"]) for row in rows)
+    return covered, total
 
 
 def _polymarket_price(row: dict[str, Any]) -> float | None:
@@ -202,6 +230,66 @@ async def refresh_public_market_sources(
                 (f"{source}:{asset}", now.isoformat(), status, message),
             )
 
+        # A cold start or newly supported asset otherwise needs many hours of
+        # minute polls before 4-hour analysis becomes available. Bootstrap a
+        # single 10-hour window only when stored Binance.US history is short;
+        # the retry key keeps provider outages from causing a request each scan.
+        history_bootstrap: dict[str, Any] = {}
+        for asset in CRYPTO_PRODUCTS:
+            covered_buckets, count = _four_hour_history_coverage(conn, asset, int(now.timestamp()))
+            if covered_buckets >= CANDLE_BOOTSTRAP_MINIMUM_BUCKETS:
+                continue
+            retry_key = f"external_history_bootstrap_attempt:{asset}"
+            previous_attempt = state.get_status(conn, retry_key, "") or ""
+            if previous_attempt:
+                try:
+                    elapsed = (now - dt.datetime.fromisoformat(previous_attempt.replace("Z", "+00:00"))).total_seconds()
+                    if 0 <= elapsed < CANDLE_BOOTSTRAP_RETRY_SECONDS:
+                        history_bootstrap[asset] = {
+                            "status": "cooldown", "covered_4h_buckets": covered_buckets,
+                            "stored_minutes": count,
+                            "retry_after_seconds": round(CANDLE_BOOTSTRAP_RETRY_SECONDS - elapsed),
+                        }
+                        continue
+                except ValueError:
+                    pass
+            state.set_status(conn, retry_key, now.isoformat())
+            try:
+                rows = await fetch_crypto_candles(
+                    "binance_us", asset, client=client,
+                    lookback_minutes=CANDLE_BOOTSTRAP_HOURS * 60,
+                )
+                for candle in rows:
+                    conn.execute(
+                        "INSERT INTO bot_external_candles(source,asset,candle_ts,observed_at,open,high,low,close,volume) "
+                        "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(source,asset,candle_ts) DO UPDATE SET "
+                        "observed_at=excluded.observed_at,open=excluded.open,high=excluded.high,low=excluded.low,"
+                        "close=excluded.close,volume=excluded.volume",
+                        ("binance_us", asset, candle["candle_ts"], candle["observed_at"],
+                         candle["open"], candle["high"], candle["low"], candle["close"], candle["volume"]),
+                    )
+                covered_buckets, total = _four_hour_history_coverage(conn, asset, int(now.timestamp()))
+                status = "ok" if covered_buckets >= CANDLE_BOOTSTRAP_MINIMUM_BUCKETS else "partial"
+                message = (f"history bootstrap {status}: {covered_buckets} covered 4-hour buckets, "
+                           f"{total} stored 1-minute bars")
+                conn.execute(
+                    "UPDATE bot_external_source_health SET checked_at=?,status=?,detail=? WHERE source=?",
+                    (now.isoformat(), status, message, f"binance_us:{asset}"),
+                )
+                history_bootstrap[asset] = {"status": status, "new_rows": len(rows),
+                                            "covered_4h_buckets": covered_buckets,
+                                            "stored_minutes": total}
+            except Exception as exc:
+                message = f"history bootstrap failed: {type(exc).__name__}"
+                conn.execute(
+                    "UPDATE bot_external_source_health SET checked_at=?,status='error',detail=? WHERE source=?",
+                    (now.isoformat(), message, f"binance_us:{asset}"),
+                )
+                history_bootstrap[asset] = {"status": "error",
+                                            "covered_4h_buckets": covered_buckets,
+                                            "stored_minutes": count,
+                                            "error": type(exc).__name__}
+
         previous = state.get_status(conn, "polymarket_last_refresh", "") or ""
         refresh_polymarket = True
         if previous:
@@ -256,7 +344,8 @@ async def refresh_public_market_sources(
         conn.execute("DELETE FROM bot_external_markets WHERE observed_at<?", ((now-dt.timedelta(days=14)).isoformat(),))
         state.set_status(conn, "external_last_refresh", now.isoformat())
         conn.commit()
-        return {"updated": True, "sources": source_results, "aggregates": aggregate}
+        return {"updated": True, "sources": source_results, "aggregates": aggregate,
+                "history_bootstrap": history_bootstrap}
     finally:
         if own_client:
             await client.aclose()

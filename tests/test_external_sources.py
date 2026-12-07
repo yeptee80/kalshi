@@ -70,6 +70,63 @@ async def test_refresh_persists_connection_health_and_two_venue_aggregate(tmp_pa
     conn.close()
 
 
+@pytest.mark.asyncio
+async def test_refresh_bootstraps_new_asset_history_once_for_higher_timeframes(tmp_path):
+    now = int(dt.datetime.now(dt.UTC).timestamp())
+    history_requests = []
+
+    def handler(request):
+        host = request.url.host
+        params = dict(request.url.params)
+        if "binance.us" in host:
+            if int(params.get("limit", "0")) > 10:
+                history_requests.append(request)
+                end = int(params["endTime"]) // 1000
+                start = int(params["startTime"]) // 1000
+                rows = []
+                for stamp in range(start // 60 * 60, end - 60, 60):
+                    rows.append([stamp * 1000, "100", "101", "99", "100", "2", 0, "0", 0, "0", "0", "0"])
+                payload = rows
+            else:
+                payload = [[now * 1000, "100", "101", "99", "100", "2", 0, "0", 0, "0", "0", "0"]]
+        elif "coinbase" in host:
+            payload = {"candles": [{"start": str(now), "open": "100", "high": "101", "low": "99", "close": "100", "volume": "2"}]}
+        elif "kraken" in host:
+            payload = {"error": [], "result": {"XXBTZUSD": [[now, "100", "101", "99", "100", "0", "2", "1"]], "last": now}}
+        elif "polymarket" in host:
+            payload = []
+        else:
+            return httpx.Response(404)
+        return httpx.Response(200, json=payload)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    conn = state.connect(tmp_path / "history-bootstrap.db")
+    result = await refresh_public_market_sources(conn, client=client)
+
+    # Every newly supported asset begins with enough Binance.US minute data to
+    # build completed 1m, 5m, 15m, 1h, and 4h bars after a cold start.
+    assert len(history_requests) == len(CRYPTO_PRODUCTS)
+    assert set(result["history_bootstrap"]) == set(CRYPTO_PRODUCTS)
+    assert all(item["status"] == "ok" for item in result["history_bootstrap"].values())
+    for asset in CRYPTO_PRODUCTS:
+        rows = conn.execute(
+            "SELECT candle_ts,open,high,low,close,volume FROM bot_external_candles "
+            "WHERE source='binance_us' AND asset=? ORDER BY candle_ts", (asset,),
+        ).fetchall()
+        assert len(rows) >= 450
+        from kalshi_bot.strategies.candle_analysis import analyze_candles
+        report = analyze_candles([dict(row) | {"end_ts": row["candle_ts"], "source_count": 1}
+                                  for row in rows], observed_at=float(now))
+        assert {1, 5, 15, 60, 240}.issubset(report["timeframes_minutes"])
+
+    # A second refresh uses its stored attempt timestamp and avoids another
+    # history request while regular fresh quote candles continue.
+    await refresh_public_market_sources(conn, client=client)
+    assert len(history_requests) == len(CRYPTO_PRODUCTS)
+    await client.aclose()
+    conn.close()
+
+
 @pytest.mark.parametrize(
     ("asset", "ticker"),
     [
