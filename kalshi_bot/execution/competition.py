@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import asyncio
 import json
 import logging
 import math
@@ -19,7 +20,7 @@ from collections import Counter
 from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.execution.decision_review import review_candidate
 from kalshi_bot.execution.intelligence import predict_yes
-from kalshi_bot.execution.util import Book, now_iso
+from kalshi_bot.execution.util import Book, market_close_time, now_iso
 from kalshi_bot.strategies import STRATEGIES
 from kalshi_bot.strategies.base import Context, MarketState, Strategy
 
@@ -66,6 +67,7 @@ class CompetitionArena:
 
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
+        self._settlement_retry_at: dict[str, float] = {}
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute(
             "INSERT OR IGNORE INTO bot_competition_accounts"
@@ -81,6 +83,100 @@ class CompetitionArena:
                 (engine, STARTING_CASH, STARTING_CASH, STARTING_CASH, now_iso()),
             )
         self.conn.commit()
+
+    def open_tickers(self) -> set[str]:
+        return {str(row[0]) for row in self.conn.execute(
+            "SELECT DISTINCT ticker FROM bot_competition_trades WHERE status='open'"
+        )}
+
+    def monitor_quote(self, ticker: str, book: Book) -> int:
+        """Apply the competition exit rule to one shared 2-second quote."""
+        before = int(self.conn.execute(
+            "SELECT COUNT(*) FROM bot_competition_trades WHERE ticker=? AND status='open'",
+            (str(ticker),),
+        ).fetchone()[0])
+        self._mark_and_close([], {str(ticker): book})
+        after = int(self.conn.execute(
+            "SELECT COUNT(*) FROM bot_competition_trades WHERE ticker=? AND status='open'",
+            (str(ticker),),
+        ).fetchone()[0])
+        return before - after
+
+    async def settle_expired(self, client, *, max_positions: int = 5) -> dict:
+        """Resolve only expired competition positions from the official market endpoint."""
+        get_market = getattr(client, "get_market", None)
+        now = dt.datetime.now(dt.UTC).timestamp()
+        rows = self.conn.execute(
+            "SELECT ticker FROM bot_competition_trades WHERE status='open' "
+            "GROUP BY ticker ORDER BY MIN(opened_at)"
+        ).fetchall()
+        settled = attempted = deferred = errors = 0
+        for (ticker_value,) in rows:
+            ticker = str(ticker_value)
+            if self._settlement_retry_at.get(ticker, 0.0) > now:
+                deferred += 1
+                continue
+            expiry_row = self.conn.execute(
+                "SELECT MIN(close_time) FROM bot_competition_trades WHERE ticker=? AND status='open'",
+                (ticker,),
+            ).fetchone()
+            close = expiry_row[0] if expiry_row else None
+            if close:
+                try:
+                    parsed = dt.datetime.fromisoformat(str(close).replace("Z", "+00:00"))
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=dt.UTC)
+                    if parsed.timestamp() > now:
+                        continue
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            if not callable(get_market) or attempted >= max(1, int(max_positions)):
+                deferred += 1
+                continue
+            attempted += 1
+            try:
+                result_market = await asyncio.wait_for(get_market(ticker), timeout=8.0)
+                if not isinstance(result_market, dict):
+                    self._settlement_retry_at[ticker] = now + 60.0
+                    errors += 1
+                    continue
+                returned_ticker = str(result_market.get("ticker") or "")
+                if returned_ticker and returned_ticker != ticker:
+                    self._settlement_retry_at[ticker] = now + 60.0
+                    errors += 1
+                    continue
+                result = str((result_market or {}).get("result") or "").lower()
+                if result in ("yes", "no", "void"):
+                    settled += self._settle_ticker(ticker, result)
+                    self._settlement_retry_at.pop(ticker, None)
+                else:
+                    self._settlement_retry_at[ticker] = now + 60.0
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                errors += 1
+                self._settlement_retry_at[ticker] = now + 60.0
+        return {"attempted": attempted, "settled": settled, "deferred": deferred, "errors": errors}
+
+    def _settle_ticker(self, ticker: str, result: str) -> int:
+        rows = self.conn.execute(
+            "SELECT id,engine,side,contracts,entry_price,entry_fee FROM bot_competition_trades "
+            "WHERE ticker=? AND status='open'", (ticker,),
+        ).fetchall()
+        for trade_id, engine, side, contracts, entry, entry_fee in rows:
+            payout = 0.5 if result == "void" else 1.0 if result == side else 0.0
+            net = (payout - float(entry)) * float(contracts) - float(entry_fee)
+            self.conn.execute(
+                "UPDATE bot_competition_trades SET exit_price=?,realized_net=?,market_result=?,"
+                "closed_at=?,close_reason='official_settlement',status='closed' WHERE id=? AND status='open'",
+                (payout, net, result, now_iso(), trade_id),
+            )
+            self.conn.execute(
+                "UPDATE bot_competition_accounts SET cash=cash+?,realized_net=realized_net+?,updated_at=? "
+                "WHERE engine=?", (payout * float(contracts), net, now_iso(), engine),
+            )
+        self.conn.commit()
+        return len(rows)
 
     @staticmethod
     def strategy_sets(champion: list[Strategy]) -> dict[str, list[Strategy]]:
@@ -153,9 +249,9 @@ class CompetitionArena:
             trade_id, engine, ticker, side, contracts, entry, entry_fee, peak, activated = row
             market = by_ticker.get(ticker)
             book = books.get(ticker)
-            if market is None or book is None:
+            if book is None:
                 continue
-            result = str(market.meta.get("result") or "").lower()
+            result = str(market.meta.get("result") or "").lower() if market else ""
             exit_price = _exit_price(book, side)
             close_reason = ""
             exit_fee = 0.0
@@ -362,13 +458,14 @@ class CompetitionArena:
                         self.conn.execute(
                             "INSERT INTO bot_competition_trades"
                             "(engine,ticker,side,contracts,entry_price,entry_fee,strategy,category,"
-                            "duration_bucket,event_ticker,fair_value_yes,entry_market_yes,opened_at,status) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'open')",
+                            "duration_bucket,event_ticker,fair_value_yes,entry_market_yes,close_time,opened_at,status) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open')",
                             (engine, market.ticker, sig.side, contracts, price, fee, sig.strategy,
                              str(market.meta.get("_paper_category") or market.meta.get("category") or "Other"),
                              _duration(market), str(market.meta.get("event_ticker") or ""), fair,
                              (book.best_bid + book.best_ask) / 2
                              if book.best_bid is not None and book.best_ask is not None else None,
+                             market_close_time(market.meta),
                              now_iso()),
                         )
                         self.conn.execute(

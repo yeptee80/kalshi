@@ -496,6 +496,9 @@ class ExecutionEngine:
                 records = await settle.settle_open_positions(
                     self.client, self.conn, "paper",
                 )
+                competition_settlement = await self.competition.settle_expired(self.client)
+                if competition_settlement.get("settled"):
+                    log.info("competition settlement resolved official outcomes: %s", competition_settlement)
                 cash_after = state.recover_paper_cash(self.conn, self.settings.starting_balance)
                 self.executor.cash = cash_after
                 audit = _refresh_accounting_gate(self.conn, cash_after)
@@ -552,7 +555,8 @@ class ExecutionEngine:
     async def monitor_positions_once(self) -> dict:
         """Refresh a bounded round-robin batch, exiting only through paper logic."""
         positions = state.get_positions(self.conn, "paper")
-        tickers = sorted(positions)
+        competition_tickers = self.competition.open_tickers()
+        tickers = sorted(set(positions) | competition_tickers)
         self.position_monitor_stats["polls"] += 1
         self.position_monitor_stats["last_poll_at"] = now_iso()
         self.position_monitor_stats["last_position_count"] = len(tickers)
@@ -572,8 +576,6 @@ class ExecutionEngine:
         failures = Counter()
         for ticker in batch:
             position = state.get_positions(self.conn, "paper").get(ticker)
-            if position is None:
-                continue
             try:
                 raw = await asyncio.wait_for(
                     self.client.get_orderbook(ticker),
@@ -581,6 +583,9 @@ class ExecutionEngine:
                 )
                 book = parse_orderbook(raw)
                 self.position_monitor_stats["quotes"] += 1
+                self.competition.monitor_quote(ticker, book)
+                if position is None:
+                    continue
                 liquidation = book.best_bid if float(position["contracts"]) > 0 else book.best_ask
                 if liquidation is not None:
                     marks[ticker] = liquidation
@@ -993,7 +998,9 @@ class ExecutionEngine:
         # own task, so a full catalog scan can never gate this paper cycle.
         positions = state.get_positions(self.conn, "paper")
         resting = state.load_resting_orders(self.conn)
-        required_tickers = set(positions) | {str(row.get("ticker")) for row in resting if row.get("ticker")}
+        competition_tickers = self.competition.open_tickers()
+        required_tickers = (set(positions) | competition_tickers
+                            | {str(row.get("ticker")) for row in resting if row.get("ticker")})
         markets = self.discovery.cycle_batch(required_tickers, limit=60)
         markets = list({m["ticker"]: m for m in markets if m.get("ticker")}.values())
         market_counts = Counter(
@@ -1280,7 +1287,7 @@ class ExecutionEngine:
             if resolved_result in ("yes", "no", "void"):
                 resolve_feature_sample(self.conn, ticker, resolved_result)
 
-            if market.get("_paper_position_only"):
+            if market.get("_paper_position_only") and ticker not in competition_tickers:
                 continue
             states.append(
                 MarketState(

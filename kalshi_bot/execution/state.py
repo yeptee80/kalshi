@@ -289,6 +289,7 @@ CREATE TABLE IF NOT EXISTS bot_shadow_trades (
     quick_exit_pnl REAL,
     trailing_exit_pnl REAL,
     market_result TEXT,
+    close_time TEXT,
     hold_pnl REAL,
     status TEXT NOT NULL DEFAULT 'pending',
     settled_at TEXT,
@@ -420,6 +421,8 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
         conn.execute("ALTER TABLE bot_competition_trades ADD COLUMN entry_market_yes REAL")
     if "market_result" not in competition_columns:
         conn.execute("ALTER TABLE bot_competition_trades ADD COLUMN market_result TEXT")
+    if "close_time" not in competition_columns:
+        conn.execute("ALTER TABLE bot_competition_trades ADD COLUMN close_time TEXT")
     if competition_columns:
         conn.commit()
     competition_account_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_competition_accounts)")}

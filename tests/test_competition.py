@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 
 from kalshi_bot.execution import state
@@ -86,4 +87,26 @@ def test_master_validation_requires_distinct_events_and_positive_later_holdout(t
     conn.execute("UPDATE bot_competition_trades SET event_ticker='E0'")
     conn.commit()
     assert "candidate" not in arena._master_validated()
+    conn.close()
+
+
+def test_competition_settlement_worker_uses_verified_market_result(tmp_path):
+    conn = state.connect(tmp_path / "competition-settlement-worker.db")
+    arena = CompetitionArena(conn)
+    book = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
+    arena.run([market()], {"KXTEST-EVENT": book}, Context(), [PositiveEdge()], {})
+    conn.execute(
+        "UPDATE bot_competition_trades SET close_time='2020-01-01T00:00:00+00:00' WHERE status='open'"
+    )
+    conn.commit()
+
+    class Client:
+        async def get_market(self, ticker):
+            return {"ticker": ticker, "status": "finalized", "result": "yes"}
+
+    result = asyncio.run(arena.settle_expired(Client()))
+    assert result["settled"] == 1
+    assert tuple(conn.execute(
+        "SELECT status,market_result,close_reason FROM bot_competition_trades"
+    ).fetchone()) == ("closed", "yes", "official_settlement")
     conn.close()
