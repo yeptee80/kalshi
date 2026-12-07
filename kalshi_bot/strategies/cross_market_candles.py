@@ -70,8 +70,9 @@ class CrossMarketCandles(Strategy):
         if side == "no" and bullish >= 0.70 and bearish <= 0.20:
             return "market candles show strong bullish reversal"
 
-        for prefix in ("candle", "spot_candle"):
-            rsi = features.get(f"{prefix}_rsi_14")
+        for prefix, rsi_key in (("candle", "candle_rsi_14"),
+                                ("spot_candle", "spot_rsi_14")):
+            rsi = features.get(rsi_key)
             trend = features.get(f"{prefix}_ma_trend_strength")
             adx = features.get(f"{prefix}_adx_14")
             atr_pct = features.get(f"{prefix}_atr_pct")
