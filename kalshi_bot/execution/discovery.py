@@ -26,6 +26,7 @@ from kalshi_bot.data.collector import (
 )
 from kalshi_bot.data.store import decode_market_payload
 from kalshi_bot.execution import state
+from kalshi_bot.execution.util import market_close_time
 from kalshi_bot.storage import MARKET_CACHE_LIMIT
 
 log = logging.getLogger("kalshi_bot.discovery")
@@ -293,6 +294,19 @@ class IncrementalMarketDiscovery:
 
     def _ingest(self, markets: list[dict]) -> Counter:
         counts = Counter()
+        execution_tickers: set[str] = set()
+        if self._durable_market_count is not None and self._durable_market_count >= self.MAX_DURABLE_MARKET_CACHE:
+            try:
+                execution_tickers.update(str(row[0]) for row in self.conn.execute(
+                    "SELECT ticker FROM bot_positions WHERE mode='paper' AND contracts!=0"
+                ).fetchall())
+                execution_tickers.update(str(row[0]) for row in self.conn.execute(
+                    "SELECT ticker FROM bot_resting_orders"
+                ).fetchall())
+            except Exception:
+                # If the dependency inventory cannot be read, remain fail-closed
+                # for ordinary metadata while retaining the in-memory market.
+                execution_tickers.clear()
         for raw in markets:
             if not isinstance(raw, dict):
                 counts["malformed_market_row"] += 1
@@ -337,9 +351,12 @@ class IncrementalMarketDiscovery:
                     )
                 if persist_due and stored is None:
                     durable_count = self._refresh_durable_market_count()
-                    if durable_count is None or durable_count >= self.MAX_DURABLE_MARKET_CACHE:
+                    if (durable_count is None or durable_count >= self.MAX_DURABLE_MARKET_CACHE) \
+                            and ticker not in execution_tickers:
                         counts["market_cache_write_skipped_capacity"] += 1
                         continue
+                    if ticker in execution_tickers:
+                        counts["market_cache_persisted_for_execution_dependency"] += 1
                 if persist_due:
                     upsert_market(self.conn, market, market["series_ticker"])
                     if stored is None and self._durable_market_count is not None:
@@ -643,6 +660,8 @@ class IncrementalMarketDiscovery:
                 except (TypeError, ValueError):
                     market = {"ticker": ticker}
                 market["_paper_position_only"] = True
+            elif self._is_open_position(ticker):
+                self._persist_position_market(ticker, market)
             required.append(dict(market))
 
         rest = [dict(m) for ticker, m in self.market_cache.items() if ticker not in required_tickers]
@@ -660,6 +679,53 @@ class IncrementalMarketDiscovery:
         chosen = self._rotating_slice(urgent, urgent_n, "_urgent_offset")
         chosen.extend(self._rotating_slice(slow, new_limit - len(chosen), "_slow_offset"))
         return required + chosen
+
+    def _is_open_position(self, ticker: str) -> bool:
+        try:
+            return self.conn.execute(
+                "SELECT 1 FROM bot_positions WHERE ticker=? AND mode='paper' AND contracts!=0 LIMIT 1",
+                (ticker,),
+            ).fetchone() is not None
+        except Exception:
+            return False
+
+    def _persist_position_market(self, ticker: str, market: dict) -> bool:
+        """Keep actionable close-time metadata for an open paper position.
+
+        The ordinary catalog is deliberately bounded, but its cap must not
+        remove metadata needed by position monitoring and time-based decisions.
+        Only insert/update when the market row is absent or its close metadata
+        is stale/missing, so this does not reintroduce quote-churn writes.
+        """
+        close_time = market.get("close_time") or market_close_time(market)
+        expiration_time = market.get("expiration_time") or market.get("latest_expiration_time")
+        try:
+            stored = self.conn.execute(
+                "SELECT close_time,expiration_time FROM markets WHERE ticker=?", (ticker,),
+            ).fetchone()
+            if stored is not None and (
+                (not close_time or str(stored["close_time"] or "") == str(close_time))
+                and (not expiration_time or str(stored["expiration_time"] or "") == str(expiration_time))
+            ):
+                return False
+            from kalshi_bot.data.collector import upsert_market
+
+            payload = dict(market)
+            if close_time:
+                payload["close_time"] = close_time
+            if expiration_time:
+                payload["expiration_time"] = expiration_time
+            series_ticker = str(payload.get("series_ticker") or ticker.split("-", 1)[0])
+            upsert_market(self.conn, payload, series_ticker)
+            self.conn.commit()
+            return True
+        except Exception as exc:
+            self._log_error_once_per_minute(
+                f"position-metadata:{ticker}", "warning",
+                "could not persist active paper position market metadata for %s (%s)",
+                ticker, type(exc).__name__,
+            )
+            return False
 
     def _rotating_slice(self, rows: list[dict], count: int, cursor_name: str) -> list[dict]:
         if not rows or count <= 0:

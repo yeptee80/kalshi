@@ -438,3 +438,59 @@ def test_durable_market_catalog_stops_new_raw_cache_writes_at_capacity(tmp_path)
     ).fetchone()[0] == "yes"
     assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     conn.close()
+
+
+def test_execution_market_metadata_bypasses_catalog_cap_for_open_position(tmp_path):
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "position-market-metadata.db")
+
+    class Client:
+        pass
+
+    discovery = IncrementalMarketDiscovery(Client(), conn)
+    discovery.MAX_DURABLE_MARKET_CACHE = 1
+    first = market("KXGENERAL-CAP") | {"series_ticker": "KXGENERAL"}
+    assert discovery._ingest([first])["market_cache_persisted"] == 1
+
+    held = market("KXWTI-26DEC0714-T82.49", "WTI above $82.49") | {
+        "series_ticker": "KXWTI", "close_time": None,
+        "expected_expiration_time": "2099-01-02T00:00:00Z",
+        "category": "Commodities",
+    }
+    discovery._series["KXWTI"] = {"ticker": "KXWTI", "category": "Commodities"}
+    conn.execute(
+        "INSERT INTO bot_positions(ticker,mode,contracts,avg_price,strategy,updated_at) "
+        "VALUES(?,?,?,?,?,?)",
+        (held["ticker"], "paper", 10, 0.88, "test", dt.datetime.now(dt.UTC).isoformat()),
+    )
+    conn.commit()
+
+    counts = discovery._ingest([held])
+    assert counts["market_cache_persisted_for_execution_dependency"] == 1
+    row = conn.execute(
+        "SELECT close_time,raw FROM markets WHERE ticker=?", (held["ticker"],),
+    ).fetchone()
+    assert row["close_time"] == "2099-01-02T00:00:00Z"
+    batch = discovery.cycle_batch({held["ticker"]}, limit=1)
+    assert batch[0]["category"] == "Commodities"
+    conn.close()
+
+
+def test_market_upsert_refreshes_close_and_expiration_columns(tmp_path):
+    from kalshi_bot.data.collector import upsert_market
+
+    conn = state.connect(tmp_path / "market-times.db")
+    row = market("KXWTI-26DEC0714-T82.49", "WTI above $82.49")
+    row.update({"series_ticker": "KXWTI", "close_time": "2099-01-01T00:00:00Z",
+                "expiration_time": "2099-01-01T00:05:00Z"})
+    upsert_market(conn, row, "KXWTI")
+    row.update({"close_time": "2099-01-02T00:00:00Z",
+                "expiration_time": "2099-01-02T00:05:00Z"})
+    upsert_market(conn, row, "KXWTI")
+    saved = conn.execute(
+        "SELECT close_time,expiration_time FROM markets WHERE ticker=?", (row["ticker"],),
+    ).fetchone()
+    assert saved["close_time"] == row["close_time"]
+    assert saved["expiration_time"] == row["expiration_time"]
+    conn.close()

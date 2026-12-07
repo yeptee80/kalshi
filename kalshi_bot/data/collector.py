@@ -239,6 +239,9 @@ def upsert_market(
         ON CONFLICT(ticker) DO UPDATE SET
             status=excluded.status,
             result=excluded.result,
+            open_time=excluded.open_time,
+            close_time=excluded.close_time,
+            expiration_time=excluded.expiration_time,
             last_price=excluded.last_price,
             volume=excluded.volume,
             open_interest=excluded.open_interest,
@@ -248,6 +251,9 @@ def upsert_market(
         WHERE markets.raw IS NOT excluded.raw
            OR markets.status IS NOT excluded.status
            OR markets.result IS NOT excluded.result
+           OR markets.open_time IS NOT excluded.open_time
+           OR markets.close_time IS NOT excluded.close_time
+           OR markets.expiration_time IS NOT excluded.expiration_time
            OR markets.last_price IS NOT excluded.last_price
            OR markets.volume IS NOT excluded.volume
            OR markets.open_interest IS NOT excluded.open_interest
@@ -263,8 +269,9 @@ def upsert_market(
             m.get("floor_strike"),
             m.get("cap_strike"),
             m.get("open_time"),
-            m.get("close_time"),
-            m.get("expiration_time"),
+            (m.get("close_time") or m.get("expected_expiration_time")
+             or m.get("expiration_time") or m.get("latest_expiration_time")),
+            (m.get("expiration_time") or m.get("latest_expiration_time")),
             m.get("status"),
             m.get("result"),
             dollars(
