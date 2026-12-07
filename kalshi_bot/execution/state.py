@@ -1210,8 +1210,15 @@ def recent_live_candles(conn: sqlite3.Connection, since_ts: int,
             period = min(historical_periods) if historical_periods else 1
             selected = [row for row in history if row["period_minutes"] == period]
             if period == 1:
+                # Historical and live 1m bars have the same cadence; merge
+                # them and let the live snapshot replace any overlapping bar.
                 selected.extend({**row, "period_minutes": 1} for row in live)
-            elif not selected and live:
+            elif live:
+                # Never mix hourly bars with minute bars in the timeframe
+                # aggregator. Fresh live bars provide coherent 1m/5m/15m
+                # inputs; hourly history would otherwise suppress them and
+                # make the analysis stale. If live bars have not arrived yet,
+                # keep the finest historical cadence as the fallback.
                 selected = [{**row, "period_minutes": 1} for row in live]
                 period = 1
             # Use bucket-start timestamps for the common analyzer interface.
