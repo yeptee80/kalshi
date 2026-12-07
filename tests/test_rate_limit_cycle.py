@@ -328,6 +328,35 @@ async def test_independent_position_monitor_refreshes_and_trails_without_catalog
     conn.close()
 
 
+@pytest.mark.asyncio
+async def test_competition_only_monitor_failure_does_not_call_paper_hold_logger(tmp_path):
+    conn = state.connect(tmp_path / "competition-monitor-failure.db")
+
+    class QuoteClient:
+        base_url = "paper"
+        request_stats = {"requests": 0, "rate_limited": 0, "retries": 0}
+
+        async def get_orderbook(self, ticker, depth=20):
+            raise TimeoutError("paper quote timeout")
+
+    client = QuoteClient()
+    executor = PaperExecutor(client, conn, starting_cash=1000)
+    settings = Settings(_env_file=None, trading_mode="paper")
+    engine = ExecutionEngine(settings, "paper", [], ["AUTO"], client, executor, conn=conn)
+    conn.execute(
+        "INSERT INTO bot_competition_trades"
+        "(engine,ticker,side,contracts,entry_price,entry_fee,strategy,fair_value_yes,opened_at) "
+        "VALUES('technical_quant','KXCOMP-MONITOR','yes',1,0.50,0,'test',0.7,'2026-12-06T00:00:00Z')"
+    )
+    conn.commit()
+
+    report = await engine.monitor_positions_once()
+    assert report["errors"] == 1
+    assert report["last_position_count"] == 1
+    assert engine.competition.open_tickers() == {"KXCOMP-MONITOR"}
+    conn.close()
+
+
 def test_discovery_prioritizes_btc_eth_then_rotates_other_markets(tmp_path):
     # In-memory DB keeps this test independent of any existing Railway state.
     from kalshi_bot.execution import state as execution_state

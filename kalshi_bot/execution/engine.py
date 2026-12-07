@@ -635,10 +635,11 @@ class ExecutionEngine:
             except Exception as exc:
                 failures[type(exc).__name__] += 1
                 self.position_monitor_stats["errors"] += 1
-                self.executor._log_hold(
-                    ticker, position, None,
-                    f"independent monitor quote failed; position remains open; error={type(exc).__name__}",
-                )
+                if position is not None:
+                    self.executor._log_hold(
+                        ticker, position, None,
+                        f"independent monitor quote failed; position remains open; error={type(exc).__name__}",
+                    )
         elapsed = monitor_loop.time() - observed
         self.position_monitor_stats["max_position_quote_age_seconds"] = round(elapsed, 3)
         self.position_monitor_stats["last_errors"] = dict(failures)
