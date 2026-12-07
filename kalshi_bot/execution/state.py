@@ -314,6 +314,81 @@ CREATE TABLE IF NOT EXISTS bot_external_signal_validation (
 );
 CREATE INDEX IF NOT EXISTS idx_bot_external_validation_source
     ON bot_external_signal_validation(source,created_at DESC);
+
+-- Bounded scanner telemetry. Trade and outcome history remains in its own
+-- durable tables; this row only tracks active-market coverage and scan age.
+CREATE TABLE IF NOT EXISTS bot_market_scan_state (
+    ticker TEXT PRIMARY KEY,
+    category TEXT NOT NULL DEFAULT 'Other',
+    duration_bucket TEXT NOT NULL DEFAULT 'unknown',
+    first_seen_at REAL NOT NULL,
+    last_discovered_at REAL NOT NULL,
+    last_eligible_at REAL,
+    last_analyzed_at REAL,
+    analysis_count INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1,
+    rejection_reason TEXT,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_market_scan_state_queue
+    ON bot_market_scan_state(active,last_analyzed_at,last_eligible_at);
+CREATE INDEX IF NOT EXISTS idx_market_scan_state_coverage
+    ON bot_market_scan_state(active,category,duration_bucket);
+CREATE TABLE IF NOT EXISTS bot_competition_accounts (
+    engine TEXT PRIMARY KEY,
+    starting_cash REAL NOT NULL DEFAULT 1000,
+    cash REAL NOT NULL DEFAULT 1000,
+    realized_net REAL NOT NULL DEFAULT 0,
+    fees_paid REAL NOT NULL DEFAULT 0,
+    high_water_equity REAL NOT NULL DEFAULT 1000,
+    day_key TEXT NOT NULL DEFAULT '',
+    day_start_equity REAL NOT NULL DEFAULT 1000,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bot_competition_trades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    engine TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    side TEXT NOT NULL,
+    contracts REAL NOT NULL,
+    entry_price REAL NOT NULL,
+    entry_fee REAL NOT NULL,
+    exit_price REAL,
+    exit_fee REAL NOT NULL DEFAULT 0,
+    realized_net REAL,
+    strategy TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'Other',
+    duration_bucket TEXT NOT NULL DEFAULT 'unknown',
+    event_ticker TEXT NOT NULL DEFAULT '',
+    fair_value_yes REAL NOT NULL,
+    entry_market_yes REAL,
+    market_result TEXT,
+    opened_at TEXT NOT NULL,
+    closed_at TEXT,
+    close_reason TEXT NOT NULL DEFAULT '',
+    peak_net_per_contract REAL NOT NULL DEFAULT 0,
+    trail_activated INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'open'
+);
+CREATE INDEX IF NOT EXISTS idx_competition_trades_engine_status
+    ON bot_competition_trades(engine,status,opened_at);
+CREATE INDEX IF NOT EXISTS idx_competition_trades_event
+    ON bot_competition_trades(engine,category,duration_bucket,status);
+CREATE TABLE IF NOT EXISTS bot_competition_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    engine TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    time_bucket INTEGER NOT NULL,
+    side TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    allowed INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    expected_net_per_contract REAL,
+    created_at TEXT NOT NULL,
+    UNIQUE(engine,ticker,time_bucket,side,strategy)
+);
+CREATE INDEX IF NOT EXISTS idx_competition_decisions_engine_time
+    ON bot_competition_decisions(engine,created_at DESC);
 """
 
 
@@ -337,6 +412,22 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
         conn.commit()
     if "market_context_json" not in shadow_columns:
         conn.execute("ALTER TABLE bot_shadow_trades ADD COLUMN market_context_json TEXT NOT NULL DEFAULT '{}'")
+        conn.commit()
+    competition_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_competition_trades)")}
+    if "event_ticker" not in competition_columns:
+        conn.execute("ALTER TABLE bot_competition_trades ADD COLUMN event_ticker TEXT NOT NULL DEFAULT ''")
+    if "entry_market_yes" not in competition_columns:
+        conn.execute("ALTER TABLE bot_competition_trades ADD COLUMN entry_market_yes REAL")
+    if "market_result" not in competition_columns:
+        conn.execute("ALTER TABLE bot_competition_trades ADD COLUMN market_result TEXT")
+    if competition_columns:
+        conn.commit()
+    competition_account_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_competition_accounts)")}
+    if "day_key" not in competition_account_columns:
+        conn.execute("ALTER TABLE bot_competition_accounts ADD COLUMN day_key TEXT NOT NULL DEFAULT ''")
+    if "day_start_equity" not in competition_account_columns:
+        conn.execute("ALTER TABLE bot_competition_accounts ADD COLUMN day_start_equity REAL NOT NULL DEFAULT 1000")
+    if competition_account_columns:
         conn.commit()
     position_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_positions)")}
     if "entry_fee_remaining" not in position_columns:

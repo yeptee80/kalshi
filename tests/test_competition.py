@@ -1,0 +1,89 @@
+from __future__ import annotations
+
+import datetime as dt
+
+from kalshi_bot.execution import state
+from kalshi_bot.execution.competition import CompetitionArena, ENGINES
+from kalshi_bot.execution.util import Book
+from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
+
+
+class PositiveEdge(Strategy):
+    name = "test_positive_edge"
+
+    def generate_signals(self, market, ctx):
+        if ctx.positions.get(market.ticker):
+            return []
+        return [Signal(market.ticker, "yes", 10, 0.75,
+                       reason="test", strategy=self.name)]
+
+
+def market(result=""):
+    now = dt.datetime.now(dt.UTC)
+    return MarketState(
+        ticker="KXTEST-EVENT", ts=now, yes_bid=0.35, yes_ask=0.36, last=0.35,
+        volume=100, meta={"event_ticker": "KXTEST-EVENT", "result": result,
+                          "_paper_category": "Test", "_paper_duration_bucket": "under_1h",
+                          "close_time": (now + dt.timedelta(minutes=30)).isoformat()},
+    )
+
+
+def test_four_accounts_are_isolated_and_master_holds_unvalidated_strategies(tmp_path):
+    conn = state.connect(tmp_path / "competition.db")
+    arena = CompetitionArena(conn)
+    book = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
+    report = arena.run([market()], {"KXTEST-EVENT": book}, Context(), [PositiveEdge()], {})
+
+    assert set(report["leaderboard"]) == set(ENGINES)
+    assert report["paper_only"] is True
+    assert report["master_status"] == "research_hold_insufficient_validation"
+    accounts = {row[0]: row[1] for row in conn.execute(
+        "SELECT engine,cash FROM bot_competition_accounts"
+    )}
+    assert accounts["original_champion"] < 1000
+    assert accounts["adaptive_intelligence"] == 1000
+    assert accounts["technical_quant"] == 1000
+    assert accounts["master_brain"] == 1000
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='master_brain'"
+    ).fetchone()[0] == 0
+    conn.close()
+
+
+def test_competition_settlement_changes_only_competition_ledger(tmp_path):
+    conn = state.connect(tmp_path / "competition-settlement.db")
+    arena = CompetitionArena(conn)
+    book = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
+    arena.run([market()], {"KXTEST-EVENT": book}, Context(), [PositiveEdge()], {})
+    before = conn.execute("SELECT cash FROM bot_competition_accounts WHERE engine='original_champion'").fetchone()[0]
+    arena.run([market("yes")], {"KXTEST-EVENT": book}, Context(), [PositiveEdge()], {})
+    after = conn.execute("SELECT cash FROM bot_competition_accounts WHERE engine='original_champion'").fetchone()[0]
+
+    assert after > before
+    assert tuple(conn.execute("SELECT status,market_result FROM bot_competition_trades").fetchone()) == ("closed", "yes")
+    assert conn.execute("SELECT COUNT(*) FROM bot_fills").fetchone()[0] == 0
+    conn.close()
+
+
+def test_master_validation_requires_distinct_events_and_positive_later_holdout(tmp_path):
+    conn = state.connect(tmp_path / "master-validation.db")
+    arena = CompetitionArena(conn)
+    for index in range(20):
+        conn.execute(
+            "INSERT INTO bot_competition_trades"
+            "(engine,ticker,side,contracts,entry_price,entry_fee,exit_price,exit_fee,realized_net,"
+            "strategy,category,duration_bucket,event_ticker,fair_value_yes,entry_market_yes,market_result,"
+            "opened_at,closed_at,close_reason,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'closed')",
+            ("technical_quant", f"T{index}", "yes", 1, 0.5, 0.01, 1, 0, 0.49,
+             "candidate", "Test", "under_1h", f"E{index}", 0.9, 0.5, "yes",
+             f"2026-12-{index + 1:02}T00:00:00+00:00",
+             f"2026-12-{index + 1:02}T00:01:00+00:00", "official_settlement"),
+        )
+    conn.commit()
+    assert "candidate" in arena._master_validated()
+
+    # Twenty contracts tied to one event still represent only one independent outcome.
+    conn.execute("UPDATE bot_competition_trades SET event_ticker='E0'")
+    conn.commit()
+    assert "candidate" not in arena._master_validated()
+    conn.close()

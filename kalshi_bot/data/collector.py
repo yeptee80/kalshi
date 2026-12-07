@@ -133,7 +133,7 @@ FIFTEEN_MINUTE_WORDS = (
     "quarter-hour",
 )
 FIFTEEN_MINUTE_PATTERN = re.compile(r"\b(?:15|fifteen)[ _-]*(?:minutes?|mins?|m)\b", re.I)
-REQUIRED_FIFTEEN_MINUTE_SERIES = {"KXBTC15M", "KXETH15M"}
+REQUIRED_FIFTEEN_MINUTE_SERIES = {"KXBTC15M", "KXETH15M", "KXSOL15M", "KXZEC15M"}
 
 
 def is_fifteen_minute_series(series: dict) -> bool:

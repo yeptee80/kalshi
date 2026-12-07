@@ -61,12 +61,28 @@ def _safe_volume(market: dict) -> float:
         return 0.0
 
 
+def _duration_bucket(market: dict, *, short: bool = False) -> str:
+    if short:
+        return "15m"
+    duration = _duration_minutes(market)
+    if duration is None:
+        return "unknown"
+    if duration <= 60:
+        return "under_1h"
+    if duration <= 24 * 60:
+        return "1h_to_1d"
+    if duration <= 7 * 24 * 60:
+        return "1d_to_7d"
+    return "over_7d"
+
+
 class IncrementalMarketDiscovery:
     # API pages may expose six figures of simultaneously open long-dated
     # contracts. Keeping every decoded object in RAM is unnecessary: pages
     # continue rotating and position tickers are loaded independently.
     MAX_MARKET_CACHE = 20_000
     MAX_DURABLE_MARKET_CACHE = MARKET_CACHE_LIMIT
+    MAX_SCAN_STATE_ROWS = 25_000
 
     def __init__(
         self, client, conn, *, short_batch: int = 8, sports_batch: int = 8,
@@ -91,6 +107,9 @@ class IncrementalMarketDiscovery:
         self._upcoming_cursor = state.get_status(conn, "market_discovery_upcoming_cursor", "") or None
         self._series_cursors = self._load_cursor_map("market_discovery_series_cursors", tuple_key=True)
         self._sports_cursors = self._load_cursor_map("market_discovery_sports_cursors")
+        self._series_next_due: dict[tuple[str, str], float] = {}
+        self._sports_next_due: dict[str, float] = {}
+        self._global_next_due = 0.0
         try:
             self._short_offset = max(0, int(state.get_status(conn, "market_discovery_short_offset", "0") or 0))
             self._sports_offset = max(0, int(state.get_status(conn, "market_discovery_sports_offset", "0") or 0))
@@ -106,9 +125,12 @@ class IncrementalMarketDiscovery:
         self._iteration_seen_tickers: set[str] = set()
         self._iteration_eligible_tickers: set[str] = set()
         self._iteration_upcoming_tickers: set[str] = set()
+        self._iteration_ticker_meta: dict[str, dict] = {}
+        self._analysis_times: dict[str, float | None] = {}
         self._durable_market_count_checked = 0.0
         self._durable_market_count: int | None = None
         self._refresh_durable_market_count(force=True)
+        self._load_analysis_times()
         self._urgent_offset = 0
         self._slow_offset = 0
         self._announced_upcoming: set[str] = set()
@@ -182,20 +204,112 @@ class IncrementalMarketDiscovery:
         for row in rows:
             try:
                 market = decode_market_payload(row["raw"])
-                ticker = str(market.get("ticker") or "")
+                market, reason = self._prepare_market(market)
+                ticker = str(market.get("ticker") or "") if market else ""
                 if not ticker:
-                    continue
-                close_ts = _iso_to_ts(market_close_time(market))
-                if close_ts is not None and close_ts <= now_ts:
                     continue
                 market["_paper_newly_opened"] = False
                 self.market_cache[ticker] = market
                 self._seen_at[ticker] = time.time()
+                self._record_scan_state(ticker, market, reason="eligible", now=now_ts)
                 loaded += 1
             except (TypeError, ValueError, json.JSONDecodeError):
                 continue
         self.report["cache_markets"] = len(self.market_cache)
         return loaded
+
+    def _load_analysis_times(self) -> None:
+        try:
+            self._analysis_times = {
+                str(row["ticker"]): (float(row["last_analyzed_at"])
+                                     if row["last_analyzed_at"] is not None else None)
+                for row in self.conn.execute(
+                    "SELECT ticker,last_analyzed_at FROM bot_market_scan_state WHERE active=1"
+                ).fetchall()
+            }
+        except Exception:
+            self._analysis_times = {}
+
+    def _record_scan_state(self, ticker: str, market: dict, *, reason: str, now: float) -> None:
+        category = str(market.get("_paper_category") or market.get("category") or "Other")[:80]
+        duration = str(market.get("_paper_duration_bucket") or "unknown")
+        eligible = reason == "eligible"
+        self.conn.execute(
+            "INSERT INTO bot_market_scan_state(ticker,category,duration_bucket,first_seen_at,"
+            "last_discovered_at,last_eligible_at,last_analyzed_at,analysis_count,active,"
+            "rejection_reason,updated_at) VALUES(?,?,?,?,?,?,NULL,0,?,?,?) "
+            "ON CONFLICT(ticker) DO UPDATE SET category=excluded.category,"
+            "duration_bucket=excluded.duration_bucket,last_discovered_at=excluded.last_discovered_at,"
+            "last_eligible_at=CASE WHEN excluded.active=1 THEN excluded.last_eligible_at "
+            "ELSE bot_market_scan_state.last_eligible_at END,active=excluded.active,"
+            "rejection_reason=excluded.rejection_reason,updated_at=excluded.updated_at "
+            "WHERE excluded.last_discovered_at-bot_market_scan_state.last_discovered_at>=60 "
+            "OR excluded.active!=bot_market_scan_state.active "
+            "OR excluded.category!=bot_market_scan_state.category "
+            "OR excluded.duration_bucket!=bot_market_scan_state.duration_bucket "
+            "OR COALESCE(excluded.rejection_reason,'')!=COALESCE(bot_market_scan_state.rejection_reason,'')",
+            (ticker, category, duration, now, now, now if eligible else None,
+             1 if eligible else 0, None if eligible else reason, now),
+        )
+        if eligible:
+            self._analysis_times.setdefault(ticker, None)
+
+    def mark_analyzed(self, ticker: str, at: float | None = None) -> None:
+        stamp = float(at if at is not None else time.time())
+        self.conn.execute(
+            "UPDATE bot_market_scan_state SET last_analyzed_at=?,analysis_count=analysis_count+1,"
+            "updated_at=? WHERE ticker=? AND active=1",
+            (stamp, stamp, str(ticker)),
+        )
+        self._analysis_times[str(ticker)] = stamp
+
+    def _coverage_report(self, now: float) -> dict:
+        try:
+            rows = self.conn.execute(
+                "SELECT category,duration_bucket,COUNT(*) AS eligible,"
+                "SUM(CASE WHEN last_analyzed_at IS NOT NULL THEN 1 ELSE 0 END) AS analyzed,"
+                "SUM(CASE WHEN last_analyzed_at IS NULL THEN 1 ELSE 0 END) AS never_analyzed,"
+                "MAX(? - COALESCE(last_analyzed_at,last_eligible_at,first_seen_at)) AS max_unanalyzed_seconds "
+                "FROM bot_market_scan_state WHERE active=1 GROUP BY category,duration_bucket",
+                (now,),
+            ).fetchall()
+            return {
+                f"{row['category']}|{row['duration_bucket']}": {
+                    "eligible": int(row["eligible"] or 0),
+                    "analyzed": int(row["analyzed"] or 0),
+                    "never_analyzed": int(row["never_analyzed"] or 0),
+                    "max_unanalyzed_seconds": round(float(row["max_unanalyzed_seconds"] or 0), 1),
+                }
+                for row in rows
+            }
+        except Exception:
+            return {}
+
+    def _prune_scan_state(self) -> int:
+        try:
+            count = int(self.conn.execute("SELECT COUNT(*) FROM bot_market_scan_state").fetchone()[0])
+            excess = count - self.MAX_SCAN_STATE_ROWS
+            if excess <= 0:
+                return 0
+            cur = self.conn.execute(
+                "DELETE FROM bot_market_scan_state WHERE ticker IN ("
+                "SELECT ticker FROM bot_market_scan_state WHERE active=0 "
+                "ORDER BY updated_at ASC LIMIT ?)" , (excess,),
+            )
+            removed = max(0, cur.rowcount)
+            excess -= removed
+            if excess > 0:
+                cur = self.conn.execute(
+                    "DELETE FROM bot_market_scan_state WHERE ticker IN ("
+                    "SELECT ticker FROM bot_market_scan_state WHERE active=1 AND ticker NOT IN ("
+                    "SELECT ticker FROM bot_positions WHERE mode='paper' AND contracts!=0) "
+                    "ORDER BY COALESCE(last_analyzed_at,0) ASC,updated_at ASC LIMIT ?)",
+                    (excess,),
+                )
+                removed += max(0, cur.rowcount)
+            return removed
+        except Exception:
+            return 0
 
     def snapshot(self) -> list[dict]:
         return [dict(market) for market in self.market_cache.values()]
@@ -261,6 +375,7 @@ class IncrementalMarketDiscovery:
         category = series.get("category") or market.get("category") or "Other"
         market["_paper_category"] = str(category)
         market["_paper_market_type"] = sports_kind or ("15_minute" if short else "general")
+        market["_paper_duration_bucket"] = _duration_bucket(market, short=short)
         now_ts = int(time.time())
         status = str(market.get("status") or "open").lower()
         open_ts = _iso_to_ts(market.get("open_time"))
@@ -314,8 +429,21 @@ class IncrementalMarketDiscovery:
             ticker = str(raw.get("ticker") or "")
             if ticker:
                 self._iteration_seen_tickers.add(ticker)
-            market, reason = self._prepare_market(dict(raw))
+            candidate = dict(raw)
+            market, reason = self._prepare_market(candidate)
             counts[reason] += 1
+            if ticker:
+                details = market if market is not None else candidate
+                category = str(details.get("_paper_category") or details.get("category") or "Other")[:80]
+                duration = str(details.get("_paper_duration_bucket") or "unknown")
+                self._record_scan_state(ticker, details, reason=reason, now=time.time())
+                previous = self._iteration_ticker_meta.get(ticker)
+                rank = {"eligible": 3, "upcoming": 2}
+                if previous is None or rank.get(reason, 1) >= rank.get(previous.get("status"), 1):
+                    self._iteration_ticker_meta[ticker] = {
+                        "category": category, "duration_bucket": duration,
+                        "status": reason, "reason": reason if reason != "eligible" else None,
+                    }
             if ticker and reason == "upcoming":
                 self._iteration_upcoming_tickers.add(ticker)
             if ticker and market is not None:
@@ -365,11 +493,16 @@ class IncrementalMarketDiscovery:
                 else:
                     counts["market_cache_write_skipped_unchanged"] += 1
         self.conn.commit()
+        self._prune_scan_state()
+        self.conn.commit()
         return counts
 
     async def _get_series_page(self, ticker: str, status: str) -> Counter:
-        await self._wait_for_execution_window()
         key = (ticker, status)
+        now = time.monotonic()
+        if now < self._series_next_due.get(key, 0.0):
+            return Counter()
+        await self._wait_for_execution_window()
         response = await self.client.get_markets(
             series_ticker=ticker, status=status, limit=1000,
             cursor=self._series_cursors.get(key),
@@ -377,6 +510,10 @@ class IncrementalMarketDiscovery:
         markets, cursor = _market_page(response, f"series:{ticker}:{status}")
         self._page_succeeded()
         self._series_cursors[key] = cursor or None
+        # Continue paginating immediately, but do not poll a completed series
+        # page every five-second scanner loop. New short contracts are still
+        # discovered within this bounded refresh interval.
+        self._series_next_due[key] = 0.0 if cursor else time.monotonic() + 15.0
         self._save_cursors()
         return self._ingest(markets)
 
@@ -429,6 +566,8 @@ class IncrementalMarketDiscovery:
                  for i in range(min(self.sports_batch, len(self._sports_series)))]
         self._sports_offset = (start + len(batch)) % len(self._sports_series)
         for ticker in batch:
+            if time.monotonic() < self._sports_next_due.get(ticker, 0.0):
+                continue
             try:
                 await self._wait_for_execution_window()
                 response = await self.client.get_markets(
@@ -440,6 +579,9 @@ class IncrementalMarketDiscovery:
                 self._sports_cursors[ticker] = next_cursor
                 if not next_cursor:
                     self._sports_cursors[ticker] = None
+                    self._sports_next_due[ticker] = time.monotonic() + 15.0
+                else:
+                    self._sports_next_due[ticker] = 0.0
                 self._save_cursors()
                 counts.update(self._ingest(markets))
             except asyncio.CancelledError:
@@ -456,6 +598,8 @@ class IncrementalMarketDiscovery:
 
     async def _scan_global_page(self) -> Counter:
         counts = Counter()
+        if time.monotonic() < self._global_next_due:
+            return counts
         try:
             await self._wait_for_execution_window()
             response = await self.client.get_markets(
@@ -464,6 +608,7 @@ class IncrementalMarketDiscovery:
             markets, cursor = _market_page(response, "global")
             self._page_succeeded()
             self._global_cursor = cursor or None
+            self._global_next_due = 0.0 if cursor else time.monotonic() + 10.0
             state.set_status(self.conn, "market_discovery_cursor", self._global_cursor or "")
             counts.update(self._ingest(markets))
         except asyncio.CancelledError:
@@ -471,6 +616,7 @@ class IncrementalMarketDiscovery:
         except Exception as exc:
             # A stale cursor is recoverable. Retry from the first page later.
             self._global_cursor = None
+            self._global_next_due = time.monotonic() + 5.0
             self._page_failed(exc)
             state.set_status(self.conn, "market_discovery_cursor", "")
             counts[f"request_error:{type(exc).__name__}"] += 1
@@ -508,12 +654,22 @@ class IncrementalMarketDiscovery:
 
     def _prune(self) -> None:
         now = time.time()
+        inactive = []
         for ticker, market in list(self.market_cache.items()):
             close_ts = _iso_to_ts(market_close_time(market))
             age = now - self._seen_at.get(ticker, 0.0)
             if (close_ts is not None and close_ts <= int(now)) or age > 6 * 60 * 60:
                 self.market_cache.pop(ticker, None)
                 self._seen_at.pop(ticker, None)
+                inactive.append(("expired" if close_ts is not None and close_ts <= int(now)
+                                 else "stale_cache", now, ticker))
+        if inactive:
+            self.conn.executemany(
+                "UPDATE bot_market_scan_state SET active=0,rejection_reason=?,updated_at=? WHERE ticker=?",
+                inactive,
+            )
+            for _, _, ticker in inactive:
+                self._analysis_times.pop(ticker, None)
         evicted = 0
         if len(self.market_cache) > self.MAX_MARKET_CACHE:
             protected = set()
@@ -560,6 +716,7 @@ class IncrementalMarketDiscovery:
             self._iteration_seen_tickers.clear()
             self._iteration_eligible_tickers.clear()
             self._iteration_upcoming_tickers.clear()
+            self._iteration_ticker_meta.clear()
             try:
                 try:
                     await self._refresh_series_catalog()
@@ -597,6 +754,15 @@ class IncrementalMarketDiscovery:
                 ).fetchone()[0])
             except Exception:
                 upcoming_count = None
+            lane_coverage: dict[str, dict[str, int]] = {}
+            for item in self._iteration_ticker_meta.values():
+                key = f"{item['category']}|{item['duration_bucket']}"
+                slot = lane_coverage.setdefault(key, {
+                    "discovered": 0, "eligible": 0, "upcoming": 0, "rejected": 0,
+                })
+                slot["discovered"] += 1
+                slot[item["status"] if item["status"] in ("eligible", "upcoming") else "rejected"] += 1
+            now_ts = time.time()
             self.report.update({
                 "iteration": self._iteration,
                 "cache_markets": len(self.market_cache),
@@ -609,6 +775,12 @@ class IncrementalMarketDiscovery:
                     str(market.get("_paper_market_type") or "general")
                     for market in self.market_cache.values()
                 )),
+                "duration_counts": dict(Counter(
+                    str(market.get("_paper_duration_bucket") or "unknown")
+                    for market in self.market_cache.values()
+                )),
+                "market_coverage_last_iteration": lane_coverage,
+                "market_scan_coverage": self._coverage_report(now_ts),
                 "rows_seen_last_iteration": sum(counts[key] for key in (
                     "eligible", "upcoming", "unsupported_market_type", "not_open", "expired",
                     "missing_ticker", "malformed_market_row",
@@ -639,6 +811,7 @@ class IncrementalMarketDiscovery:
                 "api_requests": dict(getattr(self.client, "request_stats", {})),
             })
             state.set_status(self.conn, "incremental_market_discovery", json.dumps(self.report, sort_keys=True))
+            self.conn.commit()
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=5.0)
             except asyncio.TimeoutError:
@@ -671,9 +844,13 @@ class IncrementalMarketDiscovery:
             not bool(m.get("_paper_newly_opened")),
             m.get("_paper_market_type") != "15_minute",
             not str(m.get("series_ticker", "")).upper().startswith(("KXBTC15M", "KXETH15M")),
+            self._analysis_times.get(str(m.get("ticker") or "")) or 0.0,
             -float(m.get("volume_fp") or m.get("volume") or 0),
         ))
-        slow.sort(key=lambda m: -float(m.get("volume_fp") or m.get("volume") or 0))
+        slow.sort(key=lambda m: (
+            self._analysis_times.get(str(m.get("ticker") or "")) or 0.0,
+            -float(m.get("volume_fp") or m.get("volume") or 0),
+        ))
         new_limit = max(1, int(limit))
         urgent_n = min(len(urgent), max(1, int(new_limit * 0.75)))
         chosen = self._rotating_slice(urgent, urgent_n, "_urgent_offset")

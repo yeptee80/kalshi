@@ -59,6 +59,7 @@ def test_market_candles_veto_when_trend_strength_opposes_signal():
     }
     assert "strong trend opposes" in CrossMarketCandles._technical_veto(features, "yes")
 
+
 def test_underlying_rsi_and_bollinger_exhaustion_veto_uses_emitted_feature_names():
     features = {
         "spot_rsi_14": 81,

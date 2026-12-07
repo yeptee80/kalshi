@@ -1,0 +1,510 @@
+"""Isolated four-engine paper competition using shared, already-fetched data.
+
+The arena never calls the exchange, the main paper executor, or the live-paper
+ledger. Each competitor has a separate cash ledger and positions. No strategy
+is promoted by this module; Master Brain remains on hold until its strategy has
+enough independently resolved events to pass conservative validation.
+"""
+
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import json
+import logging
+import math
+import sqlite3
+from collections import Counter
+
+from kalshi_bot.backtest.fees import taker_fee
+from kalshi_bot.execution.decision_review import review_candidate
+from kalshi_bot.execution.intelligence import predict_yes
+from kalshi_bot.execution.util import Book, now_iso
+from kalshi_bot.strategies import STRATEGIES
+from kalshi_bot.strategies.base import Context, MarketState, Strategy
+
+log = logging.getLogger("kalshi_bot.competition")
+ENGINES = ("original_champion", "adaptive_intelligence", "technical_quant", "master_brain")
+STARTING_CASH = 1000.0
+RESERVE_FRACTION = 0.20
+TRADE_CAP_FRACTION = 0.03
+OPEN_CAP_FRACTION = 0.10
+DAILY_LOSS_FRACTION = 0.10
+TRAIL_ACTIVATION_NET_PER_CONTRACT = 0.20
+
+
+def _duration(state: MarketState) -> str:
+    value = state.meta.get("_paper_duration_bucket")
+    if value:
+        return str(value)
+    hours = state.hours_to_close()
+    if hours is None:
+        return "unknown"
+    if hours <= 1:
+        return "under_1h"
+    if hours <= 24:
+        return "1h_to_1d"
+    if hours <= 168:
+        return "1d_to_7d"
+    return "over_7d"
+
+
+def _entry_price(book: Book, side: str) -> float | None:
+    if side == "yes":
+        return book.best_ask
+    return 1.0 - book.best_bid if book.best_bid is not None else None
+
+
+def _exit_price(book: Book, side: str) -> float | None:
+    if side == "yes":
+        return book.best_bid
+    return 1.0 - book.best_ask if book.best_ask is not None else None
+
+
+class CompetitionArena:
+    """Four separately funded virtual traders; the account has paper only."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.execute(
+            "INSERT OR IGNORE INTO bot_competition_accounts"
+            "(engine,starting_cash,cash,realized_net,fees_paid,high_water_equity,updated_at)"
+            " VALUES(?,?,?,0,0,?,?)",
+            (ENGINES[0], STARTING_CASH, STARTING_CASH, STARTING_CASH, now_iso()),
+        )
+        for engine in ENGINES[1:]:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO bot_competition_accounts"
+                "(engine,starting_cash,cash,realized_net,fees_paid,high_water_equity,updated_at)"
+                " VALUES(?,?,?,0,0,?,?)",
+                (engine, STARTING_CASH, STARTING_CASH, STARTING_CASH, now_iso()),
+            )
+        self.conn.commit()
+
+    @staticmethod
+    def strategy_sets(champion: list[Strategy]) -> dict[str, list[Strategy]]:
+        def instantiate(names: tuple[str, ...]) -> list[Strategy]:
+            return [STRATEGIES[name]() for name in names if name in STRATEGIES]
+
+        # Deliberately different strategy families. Bot 2 gets statistical
+        # probability calibration; Bot 3 is technical and momentum focused.
+        return {
+            "original_champion": [copy.deepcopy(item) for item in champion],
+            "adaptive_intelligence": instantiate((
+                "perception_gap", "sports_devig", "weather_ensemble", "options_rv",
+            )),
+            "technical_quant": instantiate((
+                "cross_market_candles", "cumulative_momentum", "expiry_convergence",
+            )),
+            # Master receives the union of proposals, then gates every one on
+            # its own event-grouped competition validation below.
+            "master_brain": [],
+        }
+
+    def _master_validated(self) -> list[str]:
+        rows = self.conn.execute(
+            "SELECT strategy,COALESCE(NULLIF(event_ticker,''),ticker),closed_at,realized_net,"
+            "fair_value_yes,entry_market_yes,market_result FROM bot_competition_trades "
+            "WHERE status='closed' AND market_result IN ('yes','no') AND engine IN (?,?,?) "
+            "ORDER BY closed_at,id", (ENGINES[0], ENGINES[1], ENGINES[2]),
+        ).fetchall()
+        grouped: dict[str, dict[str, tuple]] = {}
+        for row in rows:
+            # One outcome per independent event prevents sibling contracts or
+            # the same prediction in two accounts from inflating evidence.
+            grouped.setdefault(str(row[0]), {}).setdefault(str(row[1]), row)
+        passed = []
+        for strategy, events in grouped.items():
+            sample = sorted(events.values(), key=lambda item: item[2])
+            if len(sample) < 20:
+                continue
+            split = max(12, int(math.floor(len(sample) * 0.70)))
+            train, holdout = sample[:split], sample[split:]
+            if len(holdout) < 5:
+                continue
+
+            def score(items):
+                briers, market_briers, pnls = [], [], []
+                for item in items:
+                    truth = 1.0 if item[6] == "yes" else 0.0
+                    p = float(item[4])
+                    briers.append((p - truth) ** 2)
+                    if item[5] is not None:
+                        market_briers.append((float(item[5]) - truth) ** 2)
+                    pnls.append(float(item[3] or 0.0))
+                return (sum(pnls), sum(briers) / len(briers),
+                        sum(market_briers) / len(market_briers) if market_briers else 1.0)
+
+            train_pnl, _, _ = score(train)
+            hold_pnl, model_brier, market_brier = score(holdout)
+            if train_pnl > 0 and hold_pnl > 0 and model_brier < market_brier:
+                passed.append(strategy)
+        return passed
+
+    def _mark_and_close(self, states: list[MarketState], books: dict[str, Book]) -> dict:
+        by_ticker = {market.ticker: market for market in states}
+        pnl = Counter()
+        rows = self.conn.execute(
+            "SELECT id,engine,ticker,side,contracts,entry_price,entry_fee,"
+            "peak_net_per_contract,trail_activated FROM bot_competition_trades WHERE status='open'"
+        ).fetchall()
+        for row in rows:
+            trade_id, engine, ticker, side, contracts, entry, entry_fee, peak, activated = row
+            market = by_ticker.get(ticker)
+            book = books.get(ticker)
+            if market is None or book is None:
+                continue
+            result = str(market.meta.get("result") or "").lower()
+            exit_price = _exit_price(book, side)
+            close_reason = ""
+            exit_fee = 0.0
+            if result in ("yes", "no", "void"):
+                exit_price = (0.5 if result == "void" else
+                              1.0 if (result == side) else 0.0)
+                close_reason = "official_settlement"
+            elif exit_price is not None:
+                net_per = (exit_price - float(entry)
+                           - float(entry_fee) / max(float(contracts), 1e-9)
+                           - taker_fee(exit_price, 1.0))
+                next_peak = max(float(peak), net_per)
+                active = bool(activated) or next_peak >= TRAIL_ACTIVATION_NET_PER_CONTRACT
+                if active and net_per <= next_peak - max(0.05, 0.25 * max(0.0, next_peak)):
+                    close_reason = "trailing_reversal_after_activation"
+                if active and not bool(activated):
+                    self.conn.execute(
+                        "UPDATE bot_competition_trades SET peak_net_per_contract=?,trail_activated=1 WHERE id=?",
+                        (next_peak, trade_id),
+                    )
+                elif next_peak > float(peak):
+                    self.conn.execute(
+                        "UPDATE bot_competition_trades SET peak_net_per_contract=? WHERE id=?",
+                        (next_peak, trade_id),
+                    )
+            if not close_reason or exit_price is None:
+                if exit_price is not None:
+                    pnl[engine] += (exit_price - float(entry)) * float(contracts) - float(entry_fee)
+                continue
+
+            if close_reason != "official_settlement":
+                exit_fee = taker_fee(float(exit_price), float(contracts))
+            gross = (float(exit_price) - float(entry)) * float(contracts)
+            net = gross - float(entry_fee) - exit_fee
+            self.conn.execute(
+                    "UPDATE bot_competition_trades SET exit_price=?,exit_fee=?,realized_net=?,market_result=?,"
+                "closed_at=?,close_reason=?,status='closed' WHERE id=? AND status='open'",
+                (exit_price, exit_fee, net, result if close_reason == "official_settlement" else None,
+                 now_iso(), close_reason, trade_id),
+            )
+            self.conn.execute(
+                "UPDATE bot_competition_accounts SET cash=cash+?,realized_net=realized_net+?,"
+                "fees_paid=fees_paid+?,updated_at=? WHERE engine=?",
+                (float(exit_price) * float(contracts) - exit_fee, net, exit_fee, now_iso(), engine),
+            )
+        self.conn.commit()
+        return {"closed": len([r for r in rows if self.conn.execute(
+            "SELECT status FROM bot_competition_trades WHERE id=?", (r[0],),
+        ).fetchone()[0] == "closed"]), "open_mark_pnl": dict(pnl)}
+
+    def _equity(self, engine: str, books: dict[str, Book]) -> tuple[float, float, float]:
+        row = self.conn.execute(
+            "SELECT cash FROM bot_competition_accounts WHERE engine=?", (engine,),
+        ).fetchone()
+        cash = float(row[0])
+        mark_value = 0.0
+        exposure = 0.0
+        for ticker, side, contracts, entry in self.conn.execute(
+            "SELECT ticker,side,contracts,entry_price FROM bot_competition_trades "
+            "WHERE engine=? AND status='open'", (engine,),
+        ):
+            book = books.get(ticker)
+            px = _exit_price(book, side) if book else None
+            mark_value += float(contracts) * (float(px) if px is not None else float(entry))
+            exposure += float(contracts) * float(entry)
+        return cash + mark_value, exposure, mark_value
+
+    def _refresh_daily_baselines(self, books: dict[str, Book]) -> None:
+        day = dt.datetime.now(dt.UTC).date().isoformat()
+        for engine in ENGINES:
+            row = self.conn.execute(
+                "SELECT day_key FROM bot_competition_accounts WHERE engine=?", (engine,),
+            ).fetchone()
+            if row and row[0] != day:
+                equity, _, _ = self._equity(engine, books)
+                self.conn.execute(
+                    "UPDATE bot_competition_accounts SET day_key=?,day_start_equity=?,updated_at=? "
+                    "WHERE engine=?", (day, equity, now_iso(), engine),
+                )
+        self.conn.commit()
+
+    def _candidates(self, engine: str, market: MarketState, book: Book,
+                    strategy_set: list[Strategy], ctx: Context,
+                    active_model: dict | None, approved_master: set[str]) -> list[tuple]:
+        proposals = []
+        for strategy in strategy_set:
+            try:
+                signals = strategy.generate_signals(market, ctx)
+            except Exception:
+                log.exception("competition strategy failed engine=%s strategy=%s", engine, strategy.name)
+                continue
+            for sig in signals or []:
+                probability = predict_yes(
+                    active_model,
+                    {**(market.meta.get("_paper_intelligence") or {}),
+                     "strategy_probability": float(sig.fair_value)},
+                )
+                fair = float(sig.fair_value)
+                # Adaptive Intelligence owns a separately calibrated estimate;
+                # the model is a bounded vote, never a replacement for evidence.
+                if engine == "adaptive_intelligence" and probability is not None:
+                    fair = 0.5 * fair + 0.5 * float(probability)
+                proposals.append((sig, fair, probability))
+        return proposals
+
+    def run(self, states: list[MarketState], books: dict[str, Book], context: Context,
+            champion_strategies: list[Strategy], active_model: dict | None) -> dict:
+        """Mark existing positions, then simulate bounded, fee-aware new entries."""
+        closed = self._mark_and_close(states, books)
+        self._refresh_daily_baselines(books)
+        sets = self.strategy_sets(champion_strategies)
+        # Master evaluates an independent union, but only validated strategies
+        # can receive capital. At startup the correct action is to wait.
+        if not sets["master_brain"]:
+            names = sorted({name for values in sets.values() for strategy in values
+                            for name in (strategy.name,)})
+            sets["master_brain"] = [STRATEGIES[name]() for name in names if name in STRATEGIES]
+        approved_master = set(self._master_validated())
+        summary = {engine: {"signals": 0, "entries": 0, "rejected": 0,
+                            "reason_counts": Counter()} for engine in ENGINES}
+        for engine in ENGINES:
+            ctx = copy.copy(context)
+            ctx.positions = {ticker: contracts for ticker, contracts in self.conn.execute(
+                "SELECT ticker,contracts FROM bot_competition_trades WHERE engine=? AND status='open'",
+                (engine,),
+            )}
+            proposals = []
+            for market in states:
+                book = books.get(market.ticker)
+                if book is None or market.meta.get("_paper_position_only"):
+                    continue
+                for sig, fair, model_probability in self._candidates(
+                    engine, market, book, sets[engine], ctx, active_model, approved_master,
+                ):
+                    summary[engine]["signals"] += 1
+                    review = review_candidate(
+                        side=sig.side, strategy_yes_probability=fair,
+                        model_yes_probability=model_probability if engine == "adaptive_intelligence" else None,
+                        book=book, requested_contracts=max(1.0, float(sig.contracts)),
+                    )
+                    proposals.append((float(review.get("conservative_net_per_contract") or -1),
+                                      market, book, sig, fair, review))
+            proposals.sort(key=lambda item: item[0], reverse=True)
+            considered = set()
+            for edge, market, book, sig, fair, review in proposals:
+                if market.ticker in considered:
+                    continue
+                considered.add(market.ticker)
+                account = self.conn.execute(
+                    "SELECT cash FROM bot_competition_accounts WHERE engine=?", (engine,),
+                ).fetchone()
+                cash = float(account[0])
+                equity, open_exposure, _ = self._equity(engine, books)
+                available = max(0.0, equity * (1.0 - RESERVE_FRACTION))
+                price = _entry_price(book, sig.side)
+                reason = "eligible"
+                if engine == "master_brain" and sig.strategy not in approved_master:
+                    reason = "master_requires_20_independent_positive_resolved_events"
+                elif not review["allowed"]:
+                    reason = ";".join(review.get("failure_modes") or ["entry_review_rejected"])
+                elif price is None:
+                    reason = "no_executable_entry_quote"
+                elif self.conn.execute(
+                    "SELECT 1 FROM bot_competition_trades WHERE engine=? AND ticker=? AND status='open'",
+                    (engine, market.ticker),
+                ).fetchone():
+                    reason = "position_already_open"
+                else:
+                    day_start_equity = float(self.conn.execute(
+                        "SELECT day_start_equity FROM bot_competition_accounts WHERE engine=?",
+                        (engine,),
+                    ).fetchone()[0])
+                    if equity <= day_start_equity * (1.0 - DAILY_LOSS_FRACTION):
+                        reason = "competition_daily_loss_stop"
+                    elif open_exposure >= available * OPEN_CAP_FRACTION:
+                        reason = "competition_aggregate_exposure_cap"
+                    elif price >= cash:
+                        reason = "insufficient_competition_cash"
+                contracts = 0
+                if reason == "eligible" and price is not None:
+                    max_cost = min(available * TRADE_CAP_FRACTION,
+                                   available * OPEN_CAP_FRACTION - open_exposure,
+                                   cash, available * OPEN_CAP_FRACTION)
+                    # Use integral contract counts to make the competition's
+                    # cash ledger exact and avoid assuming fractional fills.
+                    contracts = min(int(max(0.0, sig.contracts)),
+                                    int(max_cost / max(price + taker_fee(price, 1.0), 1e-9)))
+                    if contracts < 1:
+                        reason = "risk_size_below_one_contract"
+                allowed = reason == "eligible" and contracts > 0
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO bot_competition_decisions"
+                    "(engine,ticker,time_bucket,side,strategy,allowed,reason,expected_net_per_contract,created_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?)",
+                    (engine, market.ticker, int(market.ts.timestamp()) // 300, sig.side,
+                     sig.strategy, int(allowed), reason, review.get("conservative_net_per_contract"), now_iso()),
+                )
+                if allowed:
+                    fee = taker_fee(price, contracts)
+                    cost = price * contracts + fee
+                    if cost > cash + 1e-8:
+                        reason, allowed = "competition_cash_recheck_failed", False
+                    else:
+                        self.conn.execute(
+                            "INSERT INTO bot_competition_trades"
+                            "(engine,ticker,side,contracts,entry_price,entry_fee,strategy,category,"
+                            "duration_bucket,event_ticker,fair_value_yes,entry_market_yes,opened_at,status) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'open')",
+                            (engine, market.ticker, sig.side, contracts, price, fee, sig.strategy,
+                             str(market.meta.get("_paper_category") or market.meta.get("category") or "Other"),
+                             _duration(market), str(market.meta.get("event_ticker") or ""), fair,
+                             (book.best_bid + book.best_ask) / 2
+                             if book.best_bid is not None and book.best_ask is not None else None,
+                             now_iso()),
+                        )
+                        self.conn.execute(
+                            "UPDATE bot_competition_accounts SET cash=cash-?,fees_paid=fees_paid+?,updated_at=? "
+                            "WHERE engine=?", (cost, fee, now_iso(), engine),
+                        )
+                        summary[engine]["entries"] += 1
+                if not allowed:
+                    summary[engine]["rejected"] += 1
+                    summary[engine]["reason_counts"][reason] += 1
+            # Each bot receives a durable, isolated equity/high-water update.
+            equity, _, _ = self._equity(engine, books)
+            self.conn.execute(
+                "UPDATE bot_competition_accounts SET high_water_equity=MAX(high_water_equity,?),updated_at=? "
+                "WHERE engine=?", (equity, now_iso(), engine),
+            )
+        self.conn.commit()
+        return {"status": "running", "paper_only": True, "closed": closed["closed"],
+                "master_validated_strategies": sorted(approved_master),
+                "master_status": "active" if approved_master else "research_hold_insufficient_validation",
+                "engines": {name: {**item, "reason_counts": dict(item["reason_counts"])}
+                            for name, item in summary.items()},
+                "leaderboard": self.leaderboard(books)}
+
+    def leaderboard(self, books: dict[str, Book]) -> dict:
+        report = {}
+        for engine in ENGINES:
+            equity, exposure, mark = self._equity(engine, books)
+            account = self.conn.execute(
+                "SELECT starting_cash,realized_net,fees_paid,high_water_equity "
+                "FROM bot_competition_accounts WHERE engine=?", (engine,),
+            ).fetchone()
+            completed = self.conn.execute(
+                "SELECT COUNT(*),SUM(realized_net>0),SUM(realized_net<0),"
+                "AVG(CASE WHEN realized_net>0 THEN realized_net END),"
+                "AVG(CASE WHEN realized_net<0 THEN realized_net END),"
+                "SUM(CASE WHEN realized_net>0 THEN realized_net ELSE 0 END),"
+                "-SUM(CASE WHEN realized_net<0 THEN realized_net ELSE 0 END) "
+                "FROM bot_competition_trades WHERE engine=? AND status='closed'", (engine,),
+            ).fetchone()
+            daily = self._period_net(engine, 1)
+            weekly = self._period_net(engine, 7)
+            monthly = self._period_net(engine, 30)
+            decisions = self.conn.execute(
+                "SELECT COUNT(*),SUM(allowed=0) FROM bot_competition_decisions WHERE engine=?",
+                (engine,),
+            ).fetchone()
+            validation_rows = self.conn.execute(
+                "SELECT fair_value_yes,entry_market_yes,market_result,closed_at FROM bot_competition_trades "
+                "WHERE engine=? AND market_result IN ('yes','no') ORDER BY closed_at,id", (engine,),
+            ).fetchall()
+            brier_rows = [(float(row[0]), float(row[1]) if row[1] is not None else None,
+                           1.0 if row[2] == "yes" else 0.0) for row in validation_rows]
+            model_brier = (sum((prob - truth) ** 2 for prob, _, truth in brier_rows) / len(brier_rows)
+                           if brier_rows else None)
+            market_brier_rows = [(quote, truth) for _, quote, truth in brier_rows if quote is not None]
+            market_brier = (sum((quote - truth) ** 2 for quote, truth in market_brier_rows)
+                            / len(market_brier_rows) if market_brier_rows else None)
+            accuracy = (sum((prob >= 0.5) == bool(truth) for prob, _, truth in brier_rows)
+                        / len(brier_rows) if brier_rows else None)
+            split = len(brier_rows) // 2
+            learning_improvement = None
+            if split and len(brier_rows) - split:
+                earlier = sum((p - y) ** 2 for p, _, y in brier_rows[:split]) / split
+                later_rows = brier_rows[split:]
+                later = sum((p - y) ** 2 for p, _, y in later_rows) / len(later_rows)
+                learning_improvement = earlier - later
+            by_category = self._pnl_groups(engine, "category")
+            by_duration = self._pnl_groups(engine, "duration_bucket")
+            strategy_results = self._pnl_groups(engine, "strategy")
+            recurring = [
+                {"reason": str(row[0]), "count": int(row[1])}
+                for row in self.conn.execute(
+                    "SELECT reason,COUNT(*) FROM bot_competition_decisions WHERE engine=? AND allowed=0 "
+                    "GROUP BY reason ORDER BY COUNT(*) DESC LIMIT 5", (engine,),
+                )
+            ]
+            report[engine] = {
+                "equity": round(equity, 4), "realized_net": round(float(account[1]), 4),
+                "unrealized_net_estimate": round(equity - float(account[0]) - float(account[1]), 4),
+                "fees_paid": round(float(account[2]), 4), "open_exposure": round(exposure, 4),
+                "open_positions": int(self.conn.execute(
+                    "SELECT COUNT(*) FROM bot_competition_trades WHERE engine=? AND status='open'",
+                    (engine,),
+                ).fetchone()[0]),
+                "closed_trades": int(completed[0] or 0), "wins": int(completed[1] or 0),
+                "losses": int(completed[2] or 0), "average_win": completed[3],
+                "average_loss": completed[4],
+                "profit_factor": (float(completed[5] or 0) / float(completed[6])
+                                  if completed[6] else None),
+                "max_drawdown_from_realized_path": self._max_drawdown(engine),
+                "daily_net": daily, "weekly_net": weekly, "monthly_net": monthly,
+                "rejected_decisions": int(decisions[1] or 0),
+                "decision_count": int(decisions[0] or 0),
+                "settled_predictions": len(brier_rows), "prediction_accuracy": accuracy,
+                "prediction_brier": model_brier, "market_implied_brier": market_brier,
+                "learning_improvement_brier": learning_improvement,
+                "performance_by_category": by_category,
+                "performance_by_duration": by_duration,
+                "strategy_performance": strategy_results,
+                "recurring_rejection_reasons": recurring,
+                "master_training_not_promoted_without_20_positive_distinct_markets": True,
+            }
+        return report
+
+    def _pnl_groups(self, engine: str, key: str) -> dict:
+        # key is an internal allowlisted column name.
+        if key not in {"category", "duration_bucket", "strategy"}:
+            return {}
+        return {
+            str(row[0]): {"closed": int(row[1] or 0), "net_pnl": round(float(row[2] or 0), 4),
+                          "wins": int(row[3] or 0), "losses": int(row[4] or 0)}
+            for row in self.conn.execute(
+                f"SELECT {key},COUNT(*),SUM(realized_net),SUM(realized_net>0),SUM(realized_net<0) "
+                "FROM bot_competition_trades WHERE engine=? AND status='closed' GROUP BY " + key,
+                (engine,),
+            )
+        }
+
+    def _period_net(self, engine: str, days: int) -> float:
+        return float(self.conn.execute(
+            "SELECT COALESCE(SUM(realized_net),0) FROM bot_competition_trades "
+            "WHERE engine=? AND status='closed' AND closed_at>=datetime('now',?)",
+            (engine, f"-{int(days)} days"),
+        ).fetchone()[0])
+
+    def _max_drawdown(self, engine: str) -> float:
+        rows = self.conn.execute(
+            "SELECT realized_net FROM bot_competition_trades WHERE engine=? AND status='closed' "
+            "ORDER BY closed_at,id", (engine,),
+        )
+        equity = peak = STARTING_CASH
+        worst = 0.0
+        for (net,) in rows:
+            equity += float(net or 0.0)
+            peak = max(peak, equity)
+            worst = max(worst, (peak - equity) / peak if peak else 0.0)
+        return round(worst, 6)
+

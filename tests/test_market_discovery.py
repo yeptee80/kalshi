@@ -54,8 +54,8 @@ async def test_discovery_paginates_and_restores_targeted_btc_eth_series():
     assert by_ticker["KXETH15M-ETH-YES"]["_paper_market_type"] == "15_minute"
     assert by_ticker["KXNFLGAME-EVENT"]["_paper_market_type"] == "moneyline"
     assert report["global_pages"] == 2
-    assert report["targeted_series_pages"] == 4
-    assert report["targeted_series_count"] == 3
+    assert report["targeted_series_pages"] == 8
+    assert report["targeted_series_count"] == 5
     assert report["close_window_pages"] == 2
     assert report["close_window_page_limit_hit"] is False
     assert ("KXBTC15M", None) in client.requests
@@ -161,7 +161,7 @@ def test_incremental_discovery_keeps_routine_market_refreshes_in_memory(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_catalog_attribute_error_does_not_block_btc_eth_priority_scans(tmp_path):
+async def test_catalog_attribute_error_does_not_block_all_crypto_priority_scans(tmp_path):
     conn = state.connect(tmp_path / "catalog-error.db")
 
     class BrokenCatalogClient:
@@ -189,8 +189,7 @@ async def test_catalog_attribute_error_does_not_block_btc_eth_priority_scans(tmp
     discovery._scan_global_upcoming = stop_after_one_iteration
     await discovery.run(stop)
 
-    assert ("KXBTC15M", "open") in client.market_requests
-    assert ("KXETH15M", "open") in client.market_requests
+    assert {(ticker, "open") for ticker in ("KXBTC15M", "KXETH15M", "KXSOL15M", "KXZEC15M")} <= set(client.market_requests)
     assert discovery.report["catalog_error"] == "AttributeError"
     conn.close()
 
@@ -524,4 +523,72 @@ def test_expiration_aliases_filter_closed_markets_and_refresh_position_category(
     saved = conn.execute("SELECT raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
     from kalshi_bot.data.store import decode_market_payload
     assert decode_market_payload(saved["raw"])["_paper_category"] == "Commodities"
+    conn.close()
+
+
+def test_scanner_persists_category_duration_and_unanalyzed_age(tmp_path):
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "market-scan-state.db")
+
+    class Client:
+        pass
+
+    discovery = IncrementalMarketDiscovery(Client(), conn)
+    discovery._series = {
+        "KXBTC15M": {"ticker": "KXBTC15M", "category": "Crypto"},
+        "KXWEATHER": {"ticker": "KXWEATHER", "category": "Climate and Weather"},
+    }
+    now = dt.datetime.now(dt.UTC)
+    short = market("KXBTC15M-STATE", "Bitcoin 15 minute") | {"series_ticker": "KXBTC15M"}
+    general = market("KXWEATHER-STATE", "Dallas high temperature") | {
+        "series_ticker": "KXWEATHER",
+        "open_time": (now - dt.timedelta(hours=2)).isoformat(),
+        "close_time": (now + dt.timedelta(hours=2)).isoformat(),
+    }
+    assert discovery._ingest([short, general])["eligible"] == 2
+    discovery.mark_analyzed(short["ticker"], now.timestamp())
+    report = discovery._coverage_report(now.timestamp() + 120)
+
+    assert report["Crypto|15m"]["eligible"] == 1
+    assert report["Crypto|15m"]["analyzed"] == 1
+    assert report["Climate and Weather|1h_to_1d"]["never_analyzed"] == 1
+    assert report["Climate and Weather|1h_to_1d"]["max_unanalyzed_seconds"] >= 120
+    conn.close()
+
+
+def test_market_batches_rotate_across_full_inventory_and_prioritize_unseen(tmp_path):
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "market-rotation.db")
+
+    class Client:
+        pass
+
+    discovery = IncrementalMarketDiscovery(Client(), conn)
+    discovery.market_cache = {}
+    for number in range(6):
+        ticker = f"KXBTC15M-URGENT-{number}"
+        discovery.market_cache[ticker] = {
+            "ticker": ticker, "series_ticker": "KXBTC15M",
+            "_paper_market_type": "15_minute", "_paper_newly_opened": False,
+            "volume_fp": "100",
+        }
+        ticker = f"KXGENERAL-SLOW-{number}"
+        discovery.market_cache[ticker] = {
+            "ticker": ticker, "series_ticker": "KXGENERAL",
+            "_paper_market_type": "general", "_paper_newly_opened": False,
+            "volume_fp": "100",
+        }
+    for ticker in discovery.market_cache:
+        discovery._analysis_times[ticker] = None
+
+    seen = set()
+    for _ in range(6):
+        batch = discovery.cycle_batch(set(), limit=4)
+        assert len(batch) == 4
+        assert len({row["ticker"] for row in batch}) == 4
+        seen.update(row["ticker"] for row in batch)
+
+    assert seen == set(discovery.market_cache)
     conn.close()

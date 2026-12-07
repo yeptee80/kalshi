@@ -33,6 +33,7 @@ from kalshi_bot.data.store import decode_market_payload, dollars
 from kalshi_bot.execution import state
 from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
 from kalshi_bot.execution.audit import trade_outcome_audit
+from kalshi_bot.execution.competition import CompetitionArena
 from kalshi_bot.execution.paper import PaperExecutor
 from kalshi_bot.execution.risk import RiskManager
 from kalshi_bot.execution import settle
@@ -299,6 +300,7 @@ class ExecutionEngine:
         self.client = client
         self.executor = executor
         self.conn = conn if conn is not None else state.connect()
+        self.competition = CompetitionArena(self.conn)
         self.interval = interval
         self.storage_monitor = storage.StorageMonitor(DB_PATH)
         self.discovery = IncrementalMarketDiscovery(
@@ -997,6 +999,11 @@ class ExecutionEngine:
         market_counts = Counter(
             m.get("_paper_market_type", "other") for m in markets
         )
+        selected_market_coverage = Counter(
+            f"{m.get('_paper_category') or m.get('category') or 'Other'}|"
+            f"{m.get('_paper_duration_bucket') or 'unknown'}"
+            for m in markets
+        )
         state.set_status(
             self.conn, "market_counts", json.dumps(dict(market_counts), sort_keys=True)
         )
@@ -1017,7 +1024,8 @@ class ExecutionEngine:
             log.info(
                 "MARKET DISCOVERY unique_discovered_last_iteration=%d rows_seen_last_iteration=%d "
                 "filtered_last_iteration=%d eligible_unique_last_iteration=%d eligible_cached=%d analyzed_batch=%d categories_cached=%s "
-                "types_cached=%s reasons=%s upcoming=%d newly_opened=%d",
+                "types_cached=%s duration_cached=%s coverage_last_iteration=%s scan_age_coverage=%s "
+                "reasons=%s upcoming=%d newly_opened=%d",
                 discovery_report.get("total_discovered_last_iteration", 0),
                 discovery_report.get("rows_seen_last_iteration", 0),
                 discovery_report.get("filtered_last_iteration", 0),
@@ -1025,6 +1033,9 @@ class ExecutionEngine:
                 discovery_report.get("eligible_cached_markets", 0), len(markets),
                 discovery_report.get("category_counts", {}),
                 discovery_report.get("market_type_counts", {}),
+                discovery_report.get("duration_counts", {}),
+                discovery_report.get("market_coverage_last_iteration", {}),
+                discovery_report.get("market_scan_coverage", {}),
                 discovery_report.get("last_scan_counts", {}),
                 discovery_report.get("upcoming_last_iteration", 0),
                 discovery_report.get("newly_opened_markets", 0),
@@ -1144,6 +1155,8 @@ class ExecutionEngine:
             active_model = {}
 
         book_failures = Counter()
+        market_book_unavailable = Counter()
+        analyzed_market_coverage = Counter()
         skipped_books_budget = 0
         books_started = asyncio.get_running_loop().time()
         for market in markets:
@@ -1169,12 +1182,20 @@ class ExecutionEngine:
                 raise
             except Exception as exc:
                 book_failures[type(exc).__name__] += 1
+                market_book_unavailable[
+                    f"{market.get('_paper_category') or market.get('category') or 'Other'}|"
+                    f"{market.get('_paper_duration_bucket') or 'unknown'}|{type(exc).__name__}"
+                ] += 1
                 log.warning(
                     "paper orderbook unavailable for %s (%s)", ticker, type(exc).__name__,
                 )
                 continue
 
             if book.empty:
+                market_book_unavailable[
+                    f"{market.get('_paper_category') or market.get('category') or 'Other'}|"
+                    f"{market.get('_paper_duration_bucket') or 'unknown'}|empty_orderbook"
+                ] += 1
                 continue
 
             books[ticker] = book
@@ -1224,6 +1245,11 @@ class ExecutionEngine:
                 features["spot_threshold_distance_pct"] = (spot - threshold) / threshold
             features["underlying_asset"] = asset
             features["active_model_yes_probability"] = predict_yes(active_model, features)
+            self.discovery.mark_analyzed(ticker, now.timestamp())
+            analyzed_market_coverage[
+                f"{market.get('_paper_category') or market.get('category') or 'Other'}|"
+                f"{market.get('_paper_duration_bucket') or 'unknown'}"
+            ] += 1
             market["_paper_intelligence"] = features
             feature_quality_counts[features["quality"]] += 1
             candle_context = features.get("candlestick_context") or {}
@@ -1655,6 +1681,13 @@ class ExecutionEngine:
                     ):
                         n_shadow_signals += 1
 
+        # Four isolated competitors share only the already-fetched market
+        # states and books. Their cash, fills and risk checks live in separate
+        # tables; this path cannot submit through the original paper executor.
+        competition_report = self.competition.run(
+            states, books, ctx, self.strategies, active_model,
+        )
+
         feature_coverage = market_feature_report(self.conn)
         shadow_research = shadow_research_report(self.conn)
         trade_audit = trade_outcome_audit(self.conn)
@@ -1675,6 +1708,15 @@ class ExecutionEngine:
             "markets_discovered_last_iteration": int(self.discovery.report.get("total_discovered_last_iteration", 0)),
             "markets_filtered_last_iteration": int(self.discovery.report.get("filtered_last_iteration", 0)),
             "market_categories_cached": self.discovery.report.get("category_counts", {}),
+            "market_duration_cached": self.discovery.report.get("duration_counts", {}),
+            "market_coverage": {
+                "discovery_last_iteration": self.discovery.report.get("market_coverage_last_iteration", {}),
+                "eligible_scan_ages": self.discovery.report.get("market_scan_coverage", {}),
+                "selected_this_cycle": dict(selected_market_coverage),
+                "analyzed_this_cycle": dict(analyzed_market_coverage),
+                "orderbook_unavailable_this_cycle": dict(market_book_unavailable),
+                "rejected_last_iteration": self.discovery.report.get("last_scan_counts", {}),
+            },
             "opportunity_ranking": {
                 "method": "fee-adjusted strategy edge x visible liquidity x time-to-close x validated risk shrinkage",
                 "candidates": len(ranked_signals),
@@ -1701,6 +1743,7 @@ class ExecutionEngine:
             },
             "feature_coverage": feature_coverage,
             "shadow_research": shadow_research,
+            "competition": competition_report,
             "historical_trade_audit": trade_audit,
             "adaptive_model": {
                 "active": bool(active_model.get("validated")),
@@ -1740,6 +1783,12 @@ class ExecutionEngine:
         }
         state.set_status(self.conn, "paper_cycle_diagnostics", json.dumps(diagnostics, sort_keys=True))
         log.info(
+            "MARKET ANALYSIS selected_by_category_duration=%s analyzed_by_category_duration=%s "
+            "orderbook_unavailable=%s eligible_age_coverage=%s",
+            dict(selected_market_coverage), dict(analyzed_market_coverage),
+            dict(market_book_unavailable), self.discovery.report.get("market_scan_coverage", {}),
+        )
+        log.info(
             "PAPER LEARNING samples=%d minimum=100 active=%s active_samples=%s "
             "training_status=%s validation_brier=%s",
             model_samples, diagnostics["adaptive_model"]["active"],
@@ -1759,6 +1808,10 @@ class ExecutionEngine:
         log.info("UNDERLYING CANDLE ANALYSIS by_asset=%s", underlying_asset_reports)
         state.set_status(self.conn, "shadow_strategy_performance", json.dumps(shadow_performance(self.conn), sort_keys=True))
         state.set_status(self.conn, "shadow_research_report", json.dumps(shadow_research, sort_keys=True))
+        state.set_status(self.conn, "competition_leaderboard", json.dumps(
+            competition_report.get("leaderboard", {}), sort_keys=True,
+        ))
+        state.set_status(self.conn, "competition_status", json.dumps(competition_report, sort_keys=True))
         log.info(
             "SHADOW RESEARCH raw_observations=%d raw_hold_net=%+.2f "
             "deduplicated_events=%d deduplicated_hold_net=%+.2f market_implied_brier=%s",
