@@ -185,7 +185,7 @@ class IncrementalMarketDiscovery:
                 ticker = str(market.get("ticker") or "")
                 if not ticker:
                     continue
-                close_ts = _iso_to_ts(market.get("close_time"))
+                close_ts = _iso_to_ts(market_close_time(market))
                 if close_ts is not None and close_ts <= now_ts:
                     continue
                 market["_paper_newly_opened"] = False
@@ -264,7 +264,7 @@ class IncrementalMarketDiscovery:
         now_ts = int(time.time())
         status = str(market.get("status") or "open").lower()
         open_ts = _iso_to_ts(market.get("open_time"))
-        close_ts = _iso_to_ts(market.get("close_time"))
+        close_ts = _iso_to_ts(market_close_time(market))
         preopen = status in ("unopened", "initialized", "pending") or (
             status in ("open", "active") and open_ts is not None and open_ts > now_ts
         )
@@ -509,7 +509,7 @@ class IncrementalMarketDiscovery:
     def _prune(self) -> None:
         now = time.time()
         for ticker, market in list(self.market_cache.items()):
-            close_ts = _iso_to_ts(market.get("close_time"))
+            close_ts = _iso_to_ts(market_close_time(market))
             age = now - self._seen_at.get(ticker, 0.0)
             if (close_ts is not None and close_ts <= int(now)) or age > 6 * 60 * 60:
                 self.market_cache.pop(ticker, None)
@@ -701,11 +701,22 @@ class IncrementalMarketDiscovery:
         expiration_time = market.get("expiration_time") or market.get("latest_expiration_time")
         try:
             stored = self.conn.execute(
-                "SELECT close_time,expiration_time FROM markets WHERE ticker=?", (ticker,),
+                "SELECT close_time,expiration_time,raw FROM markets WHERE ticker=?", (ticker,),
             ).fetchone()
+            stored_payload = {}
+            if stored is not None:
+                try:
+                    stored_payload = decode_market_payload(stored["raw"]) or {}
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    stored_payload = {}
+            has_category = bool(
+                stored_payload.get("_paper_category") or stored_payload.get("category")
+            )
+            incoming_category = market.get("_paper_category") or market.get("category")
             if stored is not None and (
                 (not close_time or str(stored["close_time"] or "") == str(close_time))
                 and (not expiration_time or str(stored["expiration_time"] or "") == str(expiration_time))
+                and (has_category or not incoming_category)
             ):
                 return False
             from kalshi_bot.data.collector import upsert_market

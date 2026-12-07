@@ -157,10 +157,18 @@ def _iso_to_ts(iso: str | None) -> int | None:
         return None
 
 
+def _market_close_ts(market: dict) -> int | None:
+    """Resolve Kalshi's documented and legacy close-time aliases."""
+    return _iso_to_ts(
+        market.get("close_time") or market.get("expected_expiration_time")
+        or market.get("expiration_time") or market.get("latest_expiration_time")
+    )
+
+
 def _duration_minutes(market: dict) -> float | None:
     """Duration between market open and close, if known."""
     start = _iso_to_ts(market.get("open_time"))
-    end = _iso_to_ts(market.get("close_time"))
+    end = _market_close_ts(market)
 
     if start is None or end is None or end <= start:
         return None
@@ -546,7 +554,7 @@ async def discover_fifteen_minute_markets(
         preopen = status in ("unopened", "initialized", "pending") or (
             status in ("open", "active") and open_ts is not None and open_ts > now_ts
         )
-        close_ts = _iso_to_ts(market.get("close_time"))
+        close_ts = _market_close_ts(market)
         if preopen and (close_ts is None or close_ts > now_ts):
             upcoming[ticker] = market
             if conn is not None:
@@ -571,7 +579,7 @@ async def discover_fifteen_minute_markets(
     eligible = {}
     for ticker, market in found.items():
         status = str(market.get("status") or "open").lower()
-        close_ts = _iso_to_ts(market.get("close_time"))
+        close_ts = _market_close_ts(market)
         if status in ("open", "active") and not (close_ts is not None and close_ts <= int(dt.datetime.now(dt.UTC).timestamp())):
             eligible[ticker] = market
     found = eligible
@@ -669,9 +677,7 @@ async def collect_candles(
     open_ts = _iso_to_ts(
         market.get("open_time")
     )
-    close_ts = _iso_to_ts(
-        market.get("close_time")
-    )
+    close_ts = _market_close_ts(market)
 
     if not open_ts or not close_ts:
         return 0
@@ -768,9 +774,7 @@ async def backfill(
             recent = [
                 m for m in markets
                 if (
-                    _iso_to_ts(
-                        m.get("close_time")
-                    ) or 0
+                    _market_close_ts(m) or 0
                 ) >= cutoff.timestamp()
             ]
 
@@ -854,9 +858,7 @@ async def collect_historical_candles(
     open_ts = _iso_to_ts(
         market.get("open_time")
     )
-    close_ts = _iso_to_ts(
-        market.get("close_time")
-    )
+    close_ts = _market_close_ts(market)
 
     if not open_ts or not close_ts:
         return 0
@@ -987,9 +989,7 @@ async def backfill_historical(
                     "yes", "no"
                 )
                 and (
-                    _iso_to_ts(
-                        m.get("close_time")
-                    ) or 0
+                    _market_close_ts(m) or 0
                 ) >= min_close
             ]
 

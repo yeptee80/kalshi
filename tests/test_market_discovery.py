@@ -494,3 +494,34 @@ def test_market_upsert_refreshes_close_and_expiration_columns(tmp_path):
     assert saved["close_time"] == row["close_time"]
     assert saved["expiration_time"] == row["expiration_time"]
     conn.close()
+
+
+def test_expiration_aliases_filter_closed_markets_and_refresh_position_category(tmp_path):
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+    from kalshi_bot.data.collector import upsert_market
+
+    conn = state.connect(tmp_path / "market-aliases.db")
+
+    class Client:
+        pass
+
+    discovery = IncrementalMarketDiscovery(Client(), conn)
+    closed = market("KXALIAS-CLOSED") | {
+        "status": "active", "close_time": None,
+        "expected_expiration_time": "2000-01-01T00:00:00Z",
+    }
+    prepared, reason = discovery._prepare_market(closed)
+    assert prepared is None and reason == "expired"
+
+    ticker = "KXWTI-26DEC0714-T82.49"
+    stale = market(ticker) | {
+        "series_ticker": "KXWTI", "close_time": "2099-01-02T00:00:00Z",
+        "expiration_time": "2099-01-02T00:05:00Z",
+    }
+    upsert_market(conn, stale, "KXWTI")
+    held = stale | {"_paper_category": "Commodities"}
+    assert discovery._persist_position_market(ticker, held)
+    saved = conn.execute("SELECT raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
+    from kalshi_bot.data.store import decode_market_payload
+    assert decode_market_payload(saved["raw"])["_paper_category"] == "Commodities"
+    conn.close()
