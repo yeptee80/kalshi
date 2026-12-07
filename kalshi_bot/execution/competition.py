@@ -238,6 +238,53 @@ class CompetitionArena:
                 passed.append(strategy)
         return passed
 
+    def _calibrate_probability(self, engine: str, strategy: str, event: str,
+                               probability: float) -> tuple[float, dict]:
+        """Apply a strategy-specific bias correction only after a clean holdout win.
+
+        The source is official resolved competition trades, grouped by event so
+        sibling contracts cannot inflate the sample. The correction is learned
+        on the older 70%; it must improve Brier score on the later 30% before
+        being used. Until then, the original strategy probability passes through.
+        """
+        rows = self.conn.execute(
+            "SELECT COALESCE(NULLIF(event_ticker,''),ticker),closed_at,fair_value_yes,market_result "
+            "FROM bot_competition_trades WHERE engine=? AND strategy=? AND status='closed' "
+            "AND market_result IN ('yes','no') ORDER BY closed_at,id", (engine, strategy),
+        ).fetchall()
+        grouped: dict[str, tuple] = {}
+        for row in rows:
+            grouped.setdefault(str(row[0]), row)
+        history = sorted(grouped.values(), key=lambda row: row[1])
+        n = len(history)
+        split = int(math.floor(n * 0.70))
+        validation = history[split:]
+        status = {"samples": n, "validation_samples": len(validation),
+                  "active": False, "holdout_brier_gain": None}
+        if n < 40 or split < 28 or len(validation) < 12:
+            return probability, status
+        train = history[:split]
+        residuals = [(1.0 if row[3] == "yes" else 0.0) - float(row[2]) for row in train]
+        # A modest bound prevents a small calibration sample from overwhelming
+        # the strategy's current evidence.
+        correction = max(-0.10, min(0.10, sum(residuals) / len(residuals)))
+        raw_brier = corrected_brier = 0.0
+        for row in validation:
+            truth = 1.0 if row[3] == "yes" else 0.0
+            raw = float(row[2])
+            corrected = max(0.01, min(0.99, raw + correction))
+            raw_brier += (raw - truth) ** 2
+            corrected_brier += (corrected - truth) ** 2
+        gain = (raw_brier - corrected_brier) / len(validation)
+        status["holdout_brier_gain"] = gain
+        if gain <= 0.005:
+            return probability, status
+        status.update(active=True, correction=correction)
+        current = str(event or "")
+        if current and current in grouped:
+            return probability, status
+        return max(0.01, min(0.99, probability + correction)), status
+
     def _mark_and_close(self, states: list[MarketState], books: dict[str, Book]) -> dict:
         by_ticker = {market.ticker: market for market in states}
         pnl = Counter()
@@ -349,7 +396,10 @@ class CompetitionArena:
                     {**(market.meta.get("_paper_intelligence") or {}),
                      "strategy_probability": float(sig.fair_value)},
                 )
-                fair = float(sig.fair_value)
+                fair, _ = self._calibrate_probability(
+                    engine, sig.strategy, str(market.meta.get("event_ticker") or market.ticker),
+                    float(sig.fair_value),
+                )
                 # Adaptive Intelligence owns a separately calibrated estimate;
                 # the model is a bounded vote, never a replacement for evidence.
                 if engine == "adaptive_intelligence" and probability is not None:
@@ -549,6 +599,12 @@ class CompetitionArena:
             by_category = self._pnl_groups(engine, "category")
             by_duration = self._pnl_groups(engine, "duration_bucket")
             strategy_results = self._pnl_groups(engine, "strategy")
+            probability_learning = {}
+            for (strategy_name,) in self.conn.execute(
+                "SELECT DISTINCT strategy FROM bot_competition_trades WHERE engine=?", (engine,),
+            ):
+                _, learned = self._calibrate_probability(engine, str(strategy_name), "", 0.5)
+                probability_learning[str(strategy_name)] = learned
             recurring = [
                 {"reason": str(row[0]), "count": int(row[1])}
                 for row in self.conn.execute(
@@ -579,6 +635,7 @@ class CompetitionArena:
                 "performance_by_category": by_category,
                 "performance_by_duration": by_duration,
                 "strategy_performance": strategy_results,
+                "strategy_probability_learning": probability_learning,
                 "recurring_rejection_reasons": recurring,
                 "master_training_not_promoted_without_20_positive_distinct_markets": True,
             }

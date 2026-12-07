@@ -112,6 +112,42 @@ def test_master_validation_requires_distinct_events_and_positive_later_holdout(t
     conn.close()
 
 
+def test_competition_probability_learning_uses_engine_specific_resolved_holdout(tmp_path):
+    conn = state.connect(tmp_path / "competition-calibration.db")
+    arena = CompetitionArena(conn)
+    for index in range(40):
+        actual = "yes" if index % 5 in (0, 1, 2) else "no"
+        conn.execute(
+            "INSERT INTO bot_competition_trades"
+            "(engine,ticker,side,contracts,entry_price,entry_fee,exit_price,exit_fee,realized_net,"
+            "strategy,category,duration_bucket,event_ticker,fair_value_yes,market_result,opened_at,closed_at,status) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'closed')",
+            ("adaptive_intelligence", f"CAL-{index}", "yes", 1, 0.5, 0.01, 1, 0,
+             0.1, "sports_devig", "Sports", "1h_to_1d", f"GAME-{index}", 0.8, actual,
+             f"2026-11-{(index % 28) + 1:02}T00:00:00+00:00",
+             f"2026-12-{(index % 7) + 1:02}T00:00:00+00:00"),
+        )
+    conn.commit()
+
+    calibrated, evidence = arena._calibrate_probability(
+        "adaptive_intelligence", "sports_devig", "NEW-GAME", 0.8,
+    )
+    untouched, other_engine = arena._calibrate_probability(
+        "technical_quant", "sports_devig", "NEW-GAME", 0.8,
+    )
+    held_out_event, same_event = arena._calibrate_probability(
+        "adaptive_intelligence", "sports_devig", "GAME-0", 0.8,
+    )
+
+    assert evidence["active"] is True
+    assert evidence["validation_samples"] == 12
+    assert evidence["holdout_brier_gain"] > 0.005
+    assert calibrated < 0.8
+    assert untouched == 0.8 and other_engine["active"] is False
+    assert held_out_event == 0.8 and same_event["active"] is True
+    conn.close()
+
+
 def test_competition_settlement_worker_uses_verified_market_result(tmp_path):
     conn = state.connect(tmp_path / "competition-settlement-worker.db")
     arena = CompetitionArena(conn)
