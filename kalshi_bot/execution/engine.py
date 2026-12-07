@@ -1116,6 +1116,27 @@ class ExecutionEngine:
         candlestick_pattern_counts = Counter()
         underlying_candle_cache: dict[str, list[dict]] = {}
         underlying_report_cache: dict[str, dict] = {}
+        # Keep the underlying feed audit independent from the current Kalshi
+        # market batch, which may contain no crypto contracts at all.
+        underlying_asset_reports = {}
+        for supported_asset in ("BTC", "ETH", "SOL", "ZEC"):
+            rows = _historical_crypto_candles(
+                self.conn, supported_asset, int(now.timestamp()), hours=24,
+            )
+            report = analyze_candles(rows, observed_at=now.timestamp())
+            underlying_candle_cache[supported_asset] = rows
+            underlying_report_cache[supported_asset] = report
+            by_timeframe = report.get("by_timeframe") or {}
+            underlying_asset_reports[supported_asset] = {
+                "minute_bars": len(rows),
+                "consensus_minute_bars": sum(bool(row.get("consensus")) for row in rows),
+                "last_candle_age_seconds": (max(0.0, now.timestamp() - float(rows[-1]["end_ts"]) - 60)
+                                             if rows else None),
+                "timeframes": {
+                    str(frame): int((by_timeframe.get(str(frame)) or {}).get("bar_count") or 0)
+                    for frame in (1, 5, 15, 60, 240)
+                },
+            }
         active_model_raw = state.get_status(self.conn, "adaptive_market_model", "{}") or "{}"
         try:
             active_model = json.loads(active_model_raw)
@@ -1676,6 +1697,7 @@ class ExecutionEngine:
                 "timeframes_minutes": [1, 5, 15, 60, 240],
                 "source_interval_minutes": 1,
                 "uses_completed_bars_only": True,
+                "external_underlying_by_asset": underlying_asset_reports,
             },
             "feature_coverage": feature_coverage,
             "shadow_research": shadow_research,
@@ -1734,6 +1756,7 @@ class ExecutionEngine:
             dict(candlestick_pattern_counts),
             feature_coverage.get("candlestick_learning", {}),
         )
+        log.info("UNDERLYING CANDLE ANALYSIS by_asset=%s", underlying_asset_reports)
         state.set_status(self.conn, "shadow_strategy_performance", json.dumps(shadow_performance(self.conn), sort_keys=True))
         state.set_status(self.conn, "shadow_research_report", json.dumps(shadow_research, sort_keys=True))
         log.info(
