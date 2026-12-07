@@ -252,7 +252,7 @@ def test_model_activates_only_after_chronological_validation_and_predicts():
             "momentum_10": mid - 0.5, "realized_volatility": 0.01,
             "reversal": 0.0, "__result": "yes" if mid >= 0.5 else "no",
         }
-        samples.append((f"KX-{i}", f"2026-12-{1 + i // 48:02d}T{i % 24:02d}:00:00+00:00", json.dumps(features)))
+        samples.append((f"KX-{i}", f"2026-12-{1 + i // 24:02d}T{i % 24:02d}:00:00+00:00", json.dumps(features)))
     result = train_candidate(samples)
     assert result["status"] == "activated"
     model = result["candidate"]
