@@ -843,7 +843,10 @@ def record_paper_fill_and_cash(
             details = dict((trade_outcome or {}).get("details") or {})
             details.update({
                 "entry_yes_price_basis": old_avg,
+                "position_side": "yes" if old_qty > 0 else "no",
+                "entry_contract_price": old_avg if old_qty > 0 else 1.0 - old_avg,
                 "exit_yes_price": float(yes_price),
+                "exit_contract_price": float(yes_price) if old_qty > 0 else 1.0 - float(yes_price),
                 "closed_contracts": closed_qty,
                 "gross_realized_pnl": gross_realized,
                 "entry_fees_allocated": allocated_entry_fee,

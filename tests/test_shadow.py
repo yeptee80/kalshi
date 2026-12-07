@@ -10,6 +10,7 @@ from kalshi_bot.execution.shadow import (
     record_shadow_signal,
     settle_shadow_trades,
     shadow_performance,
+    shadow_research_report,
 )
 from kalshi_bot.execution.settle import settle_open_positions
 from kalshi_bot.strategies.base import Signal
@@ -66,6 +67,28 @@ def test_shadow_learning_waits_for_distinct_market_sample_floor(tmp_path):
     assert learned["shadow_market_samples"] == 29
     assert learned["validation_passed"] is True
     assert learned["risk_multiplier"] == 0.5
+    conn.close()
+
+
+def test_shadow_research_deduplicates_repeated_contracts_by_event(tmp_path):
+    conn = state.connect(tmp_path / "shadow-dedup.db")
+    conn.execute("INSERT INTO markets(ticker,event_ticker,status,result) VALUES('A','EVENT-1','settled','no')")
+    conn.execute("INSERT INTO markets(ticker,event_ticker,status,result) VALUES('B','EVENT-1','settled','no')")
+    conn.execute("INSERT INTO markets(ticker,event_ticker,status,result) VALUES('C','EVENT-2','settled','yes')")
+    for ticker, strategy, side in (("A", "strategy_a", "yes"),
+                                   ("B", "strategy_b", "yes"),
+                                   ("C", "strategy_a", "no")):
+        signal = Signal(ticker, side, 1, 0.60, strategy=strategy)
+        record_shadow_signal(conn, signal, 0.40, observed_at=dt.datetime.now(dt.UTC))
+        settle_shadow_trades(conn, ticker, "no" if ticker in {"A", "B"} else "yes")
+
+    report = shadow_research_report(conn)
+
+    assert report["raw_observations"] == 3
+    assert report["deduplicated_events"] == 2
+    assert report["raw_hold_net"] < 0
+    assert report["deduplicated_hold_net"] > report["raw_hold_net"]
+    assert {row["strategy"] for row in report["strategies"]} == {"strategy_a", "strategy_b"}
     conn.close()
 
 

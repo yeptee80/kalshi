@@ -437,6 +437,7 @@ async def settle_open_positions(
         decision_details = {
             "entry_yes_price_basis": float(avg),
             "entry_contract_price": float(avg) if float(qty) > 0 else 1.0 - float(avg),
+            "position_side": entry_side,
             "entry_side": entry_side,
             "settlement_result": result,
             "exit_binary_value": 1.0 if result == "yes" else 0.0 if result == "no" else None,

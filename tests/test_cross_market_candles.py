@@ -42,3 +42,20 @@ def test_crypto_15m_comparison_rejects_different_windows():
     assert CrossMarketCandles._crypto_window(market, "KXBTC15M-26DEC060700-00") == "26DEC060700"
     assert CrossMarketCandles._crypto_window(market, "KXBTC15M-26DEC060715-00") != "26DEC060700"
 
+
+def test_technical_indicators_veto_exhaustion_and_missing_context_is_safe():
+    veto = CrossMarketCandles._technical_veto({
+        "candle_rsi_14": 82, "candle_bollinger_position": 1.02,
+        "candle_atr_pct": 0.02,
+    }, "yes")
+    assert "upper Bollinger" in veto
+    assert CrossMarketCandles._technical_veto({}, "yes") is None
+
+
+def test_market_candles_veto_when_trend_strength_opposes_signal():
+    features = {
+        "candle_bullish_score": 0.0, "candle_bearish_score": 0.0,
+        "candle_ma_trend_strength": -0.01, "candle_adx_14": 35,
+    }
+    assert "strong trend opposes" in CrossMarketCandles._technical_veto(features, "yes")
+

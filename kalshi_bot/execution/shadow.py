@@ -38,6 +38,7 @@ def record_shadow_signal(
     if context:
         context_json = json.dumps({
             "candlestick_context": context.get("candlestick_context") or {},
+            "independent_decision_review": context.get("independent_decision_review") or {},
             "features": {key: context.get(key) for key in (
                 "candle_bullish_score", "candle_bearish_score", "candle_rsi_14",
                 "candle_macd_histogram", "candle_ma_trend_strength",
@@ -154,3 +155,62 @@ def shadow_performance(conn: sqlite3.Connection) -> list[dict]:
         "AVG(best_exit_pnl) AS avg_best_exit FROM bot_shadow_trades GROUP BY strategy ORDER BY strategy"
     ).fetchall()
     return [dict(row) for row in rows]
+
+
+def shadow_research_report(conn: sqlite3.Connection) -> dict:
+    """Report raw and event-deduplicated counterfactual performance.
+
+    Repeated minute snapshots and sibling contracts from one event are highly
+    correlated. For the overall metric, retain only the first settled row per
+    event. Strategy attribution separately retains the first row per strategy
+    and event. The report never changes execution or training data.
+    """
+    rows = conn.execute(
+        "SELECT t.id,t.strategy,t.ticker,t.side,t.entry_price,t.entry_fee,t.hold_pnl,"
+        "t.market_result,t.signal_bucket,t.created_at,COALESCE(NULLIF(m.event_ticker,''),t.ticker) event_key "
+        "FROM bot_shadow_trades t LEFT JOIN markets m ON m.ticker=t.ticker "
+        "WHERE t.status='settled' AND t.market_result IN ('yes','no') "
+        "AND t.hold_pnl IS NOT NULL AND t.entry_price IS NOT NULL "
+        "ORDER BY t.created_at,t.signal_bucket,t.id"
+    ).fetchall()
+    if not rows:
+        return {"raw_observations": 0, "deduplicated_events": 0,
+                "raw_hold_net": 0.0, "deduplicated_hold_net": 0.0,
+                "market_implied_brier": None, "strategies": []}
+
+    raw_net = sum(float(row["hold_pnl"]) for row in rows)
+    event_first: dict[str, object] = {}
+    strategy_event_first: dict[tuple[str, str], object] = {}
+    for row in rows:
+        event_key = str(row["event_key"] or row["ticker"])
+        event_first.setdefault(event_key, row)
+        strategy_event_first.setdefault((str(row["strategy"] or "unknown"), event_key), row)
+
+    def summarize(sample_rows):
+        net = sum(float(row["hold_pnl"]) for row in sample_rows)
+        prices, labels = [], []
+        for row in sample_rows:
+            entry = float(row["entry_price"])
+            yes_probability = entry if row["side"] == "yes" else 1.0 - entry
+            prices.append(min(1.0, max(0.0, yes_probability)))
+            labels.append(1 if row["market_result"] == "yes" else 0)
+        brier = (sum((p - y) ** 2 for p, y in zip(prices, labels)) / len(labels)
+                 if labels else None)
+        return {"events": len(sample_rows), "hold_net": net,
+                "mean_net_per_event": net / len(sample_rows) if sample_rows else None,
+                "market_implied_brier": brier}
+
+    per_strategy: dict[str, list] = {}
+    for (strategy, _event), row in strategy_event_first.items():
+        per_strategy.setdefault(strategy, []).append(row)
+    strategy_report = []
+    for strategy, sample_rows in sorted(per_strategy.items()):
+        strategy_report.append({"strategy": strategy, **summarize(sample_rows)})
+    return {
+        "raw_observations": len(rows),
+        "deduplicated_events": len(event_first),
+        "raw_hold_net": raw_net,
+        "deduplicated_hold_net": sum(float(row["hold_pnl"]) for row in event_first.values()),
+        "market_implied_brier": summarize(list(event_first.values()))["market_implied_brier"],
+        "strategies": strategy_report,
+    }

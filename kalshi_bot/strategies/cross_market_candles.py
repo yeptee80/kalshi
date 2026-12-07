@@ -60,6 +60,40 @@ class CrossMarketCandles(Strategy):
             return None
         return parts[1]
 
+    @staticmethod
+    def _technical_veto(features: dict, side: str) -> str | None:
+        """Veto only clear countertrend, exhaustion, or volatility conflicts."""
+        bullish = float(features.get("candle_bullish_score") or 0.0)
+        bearish = float(features.get("candle_bearish_score") or 0.0)
+        if side == "yes" and bearish >= 0.70 and bullish <= 0.20:
+            return "market candles show strong bearish reversal"
+        if side == "no" and bullish >= 0.70 and bearish <= 0.20:
+            return "market candles show strong bullish reversal"
+
+        for prefix in ("candle", "spot_candle"):
+            rsi = features.get(f"{prefix}_rsi_14")
+            trend = features.get(f"{prefix}_ma_trend_strength")
+            adx = features.get(f"{prefix}_adx_14")
+            atr_pct = features.get(f"{prefix}_atr_pct")
+            bb = features.get(f"{prefix}_bollinger_position")
+            resistance = features.get("candle_resistance_distance") if prefix == "candle" else None
+            support = features.get("candle_support_distance") if prefix == "candle" else None
+            if side == "yes" and rsi is not None and bb is not None and float(rsi) >= 78 and float(bb) >= 0.98:
+                return f"{prefix} momentum is exhausted near the upper Bollinger band"
+            if side == "no" and rsi is not None and bb is not None and float(rsi) <= 22 and float(bb) <= 0.02:
+                return f"{prefix} momentum is exhausted near the lower Bollinger band"
+            if (trend is not None and adx is not None and float(adx) >= 30
+                    and ((side == "yes" and float(trend) < -0.002)
+                         or (side == "no" and float(trend) > 0.002))):
+                return f"{prefix} strong trend opposes the proposed side"
+            if atr_pct is not None and float(atr_pct) >= 0.08:
+                return f"{prefix} volatility is too high for the current edge estimate"
+            if side == "yes" and resistance is not None and float(resistance) <= 0.005:
+                return "market price is at recent resistance"
+            if side == "no" and support is not None and float(support) <= 0.005:
+                return "market price is at recent support"
+        return None
+
     def generate_signals(self, state: MarketState, ctx: Context) -> list[Signal]:
         if ctx.positions.get(state.ticker) or state.yes_bid is None or state.yes_ask is None:
             return []
@@ -104,15 +138,9 @@ class CrossMarketCandles(Strategy):
                 and sibling_mean > 0
                 and own_move - sibling_mean >= self.min_relative_move):
             features = state.meta.get("_paper_intelligence") or {}
-            # Do not chase a move into a strong, contemporaneous reversal.
-            # Pattern evidence is informational until enough resolved samples
-            # validate a learned weight; this conservative veto only suppresses
-            # a clearly conflicting signal.
-            if (float(features.get("candle_bearish_score") or 0.0) >= 0.70
-                    and float(features.get("candle_bullish_score") or 0.0) <= 0.20):
-                return []
-            if (float(features.get("spot_candle_bearish_score") or 0.0) >= 0.85
-                    and float(features.get("spot_candle_bullish_score") or 0.0) <= 0.15):
+            veto = self._technical_veto(features, "yes")
+            if veto:
+                features["candlestick_decision_veto"] = veto
                 return []
             fair_yes = min(0.99, max(mid + 0.03, state.yes_ask + 0.015))
             edge = fair_yes - state.yes_ask - taker_fee(state.yes_ask, 1)
@@ -121,7 +149,7 @@ class CrossMarketCandles(Strategy):
                     ticker=state.ticker, side="yes", contracts=self.contracts,
                     fair_value=fair_yes,
                     reason=(f"cross-candle YES own={own_move:+.3f} "
-                            f"siblings={sibling_mean:+.3f}"),
+                            f"siblings={sibling_mean:+.3f}; candlestick/indicator conflict clear"),
                     strategy=self.name,
                 )]
 
@@ -129,11 +157,9 @@ class CrossMarketCandles(Strategy):
                 and sibling_mean < 0
                 and sibling_mean - own_move >= self.min_relative_move):
             features = state.meta.get("_paper_intelligence") or {}
-            if (float(features.get("candle_bullish_score") or 0.0) >= 0.70
-                    and float(features.get("candle_bearish_score") or 0.0) <= 0.20):
-                return []
-            if (float(features.get("spot_candle_bullish_score") or 0.0) >= 0.85
-                    and float(features.get("spot_candle_bearish_score") or 0.0) <= 0.15):
+            veto = self._technical_veto(features, "no")
+            if veto:
+                features["candlestick_decision_veto"] = veto
                 return []
             no_price = 1.0 - state.yes_bid
             fair_yes = max(0.01, min(mid - 0.03, state.yes_bid - 0.015))
@@ -143,7 +169,7 @@ class CrossMarketCandles(Strategy):
                     ticker=state.ticker, side="no", contracts=self.contracts,
                     fair_value=fair_yes,
                     reason=(f"cross-candle NO own={own_move:+.3f} "
-                            f"siblings={sibling_mean:+.3f}"),
+                            f"siblings={sibling_mean:+.3f}; candlestick/indicator conflict clear"),
                     strategy=self.name,
                 )]
         return []

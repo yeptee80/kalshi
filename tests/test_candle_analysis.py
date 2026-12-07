@@ -159,3 +159,27 @@ def test_aggregates_only_completed_well_covered_timeframes():
     # required for RSI(14); unavailable indicators stay explicitly unknown.
     assert result["by_timeframe"]["60"]["rsi_14"] is None
 
+
+def test_full_day_exposes_all_timeframes_and_validated_indicators():
+    start = 1_800_000_000
+    rows = []
+    for i in range(24 * 60):
+        close = 100.0 + i * 0.01 + (0.2 if i % 9 < 4 else -0.1)
+        open_ = close - (0.03 if i % 2 else -0.02)
+        rows.append({"end_ts": start + i * 60, "open": open_,
+                     "high": max(open_, close) + 0.08,
+                     "low": min(open_, close) - 0.07,
+                     "close": close, "volume": 10.0,
+                     "source_count": 2 if i % 3 else 1,
+                     "consensus": i % 3 != 0})
+
+    result = analyze_candles(rows, observed_at=start + 24 * 3600 + 30)
+
+    assert result["timeframes_minutes"] == [1, 5, 15, 60, 240]
+    one_minute = result["by_timeframe"]["1"]
+    assert one_minute["atr_14"] > 0
+    assert one_minute["adx_14"] is not None
+    assert one_minute["bollinger"]["upper"] > one_minute["bollinger"]["lower"]
+    assert 0 <= one_minute["bollinger"]["position"] <= 1.5
+    assert 0 < one_minute["consensus_ratio"] < 1
+

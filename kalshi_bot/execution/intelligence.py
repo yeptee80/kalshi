@@ -25,7 +25,10 @@ FEATURE_NAMES = ("mid", "spread", "depth_imbalance", "microprice_delta",
                  "candle_rsi_14", "candle_macd_histogram", "candle_ma_trend_strength",
                  "candle_support_distance", "candle_resistance_distance", "candle_volume_ratio",
                  "spot_candle_bullish_score", "spot_candle_bearish_score", "spot_rsi_14",
-                 "spot_macd_histogram", "spot_ma_trend_strength")
+                 "spot_macd_histogram", "spot_ma_trend_strength",
+                 "candle_atr_pct", "candle_adx_14", "candle_bollinger_position",
+                 "spot_candle_atr_pct", "spot_candle_adx_14",
+                 "spot_candle_bollinger_position")
 MODEL_MIN_SAMPLES = 100
 MODEL_MIN_VALIDATION = 20
 RIVER_MIN_SAMPLES = 200
@@ -50,6 +53,7 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
                             spot: float | None = None, market_volume: float = 0.0,
                             threshold: float | None = None,
                             underlying_candles: list[dict] | None = None,
+                            underlying_candle_report: dict | None = None,
                             candle_interval_minutes: int = 1,
                             underlying_interval_minutes: int = 1,
                             category: str = "unknown") -> dict[str, Any]:
@@ -91,7 +95,7 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
     candle_report = analyze_candles(
         candles, observed_at=observed_at, base_minutes=effective_candle_interval,
     )
-    underlying_report = analyze_candles(
+    underlying_report = underlying_candle_report or analyze_candles(
         underlying_candles or [], observed_at=observed_at,
         base_minutes=underlying_interval_minutes,
     )
@@ -140,6 +144,12 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
         "spot_rsi_14": underlying_report["rsi_14"],
         "spot_macd_histogram": underlying_report["macd_histogram"],
         "spot_ma_trend_strength": underlying_report["ma_trend_strength"],
+        "candle_atr_pct": candle_report["atr_pct"],
+        "candle_adx_14": candle_report["adx_14"],
+        "candle_bollinger_position": (candle_report.get("bollinger") or {}).get("position"),
+        "spot_candle_atr_pct": underlying_report["atr_pct"],
+        "spot_candle_adx_14": underlying_report["adx_14"],
+        "spot_candle_bollinger_position": (underlying_report.get("bollinger") or {}).get("position"),
     }
     return {
         **values,
@@ -234,7 +244,10 @@ def _vector(payload: str | dict) -> list[float]:
                 "candle_resistance_distance": 0.0, "candle_volume_ratio": 1.0,
                 "spot_candle_bullish_score": 0.0, "spot_candle_bearish_score": 0.0,
                 "spot_rsi_14": 50.0, "spot_macd_histogram": 0.0,
-                "spot_ma_trend_strength": 0.0}
+                "spot_ma_trend_strength": 0.0, "candle_atr_pct": 0.0,
+                "candle_adx_14": 0.0, "candle_bollinger_position": 0.5,
+                "spot_candle_atr_pct": 0.0, "spot_candle_adx_14": 0.0,
+                "spot_candle_bollinger_position": 0.5}
     out = []
     for key in FEATURE_NAMES:
         value = row.get(key)
@@ -293,7 +306,13 @@ def _fit_logistic(train: list[tuple[list[float], int]],
     mid_index = FEATURE_NAMES.index("mid")
     market_brier = sum((min(1.0, max(0.0, row[0][mid_index])) - row[1]) ** 2
                        for row in validation) / len(validation)
-    validated = brier <= baseline - 0.005 and accuracy >= baseline_accuracy
+    # The active model must beat both a fixed 50/50 baseline and the
+    # contemporaneous market-implied probability on the same chronological,
+    # event-disjoint holdout. A model that only beats coin-flip while losing to
+    # the market is not an information improvement.
+    validated = (brier <= baseline - 0.005
+                 and brier <= market_brier - 0.005
+                 and accuracy >= baseline_accuracy)
     return {
         "version": 2, "model_name": "regularized_logistic",
         "feature_names": list(feature_names), "means": means, "scales": scales,
@@ -440,7 +459,9 @@ def train_candidate(samples: list[tuple[str, str, str]], active: dict | None = N
     compact_features = (
         "mid", "spread", "depth_imbalance", "strategy_probability", "momentum_3",
         "realized_volatility", "spot_threshold_distance_pct", "candle_rsi_14",
-        "candle_macd_histogram",
+        "candle_macd_histogram", "candle_atr_pct", "candle_adx_14",
+        "candle_bollinger_position", "spot_candle_atr_pct",
+        "spot_candle_adx_14", "spot_candle_bollinger_position",
     )
     candidates = []
     for name, feature_names in (("full_logistic", FEATURE_NAMES),

@@ -723,13 +723,19 @@ class PaperExecutor:
         if quote:
             fees = float(quote.get("entry_fee", 0.0)) + float(quote.get("exit_fee", 0.0))
             net = (float(quote["exit_price"]) - entry_price) * float(quote["contracts"]) - fees
+            marked_contracts = float(quote.get("contracts") or 0.0)
             current_price = f"{float(quote['exit_price']):.4f}"
             exit_price = current_price
         else:
             fees = float(position.get("entry_fee_remaining") or 0.0)
             net = None
+            marked_contracts = 0.0
             current_price = "unavailable"
             exit_price = "unavailable"
+        stop_per_contract = max(0.02, entry_price * LOSS_STOP_FRACTION)
+        if entry_price >= 0.85:
+            stop_per_contract = min(stop_per_contract, 0.08)
+        stop_total = stop_per_contract * abs(signed_qty)
         peak_text = f"{peak:.4f}" if peak is not None and peak != float("-inf") else "not_activated"
         now = time.monotonic()
         previous = self._last_hold_log.get(ticker)
@@ -740,9 +746,13 @@ class PaperExecutor:
         held = self._held_seconds(ticker, position)
         log.info(
             "PAPER HOLD contract=%s category=%s name=%r side=%s contracts=%.2f entry_price=%.4f current_price=%s "
-            "exit_price=%s fees=%.4f net_pnl_after_fees=%s held_seconds=%s peak_net_per_contract=%s reason=%s",
+            "exit_price=%s fees=%.4f net_pnl_after_fees_total=%s net_pnl_after_fees_per_contract=%s "
+            "loss_stop_per_contract=-%.4f loss_stop_total=-%.4f marked_contracts=%.2f "
+            "held_seconds=%s peak_net_per_contract=%s reason=%s",
             ticker, category, name, side, abs(signed_qty), entry_price, current_price, exit_price, fees,
             f"{net:+.4f}" if net is not None else "unavailable",
+            f"{net / marked_contracts:+.4f}" if net is not None and marked_contracts > 0 else "unavailable",
+            stop_per_contract, stop_total, marked_contracts,
             f"{held:.1f}" if held is not None else "unavailable", peak_text, reason,
         )
 

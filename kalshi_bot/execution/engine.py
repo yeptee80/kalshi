@@ -32,9 +32,11 @@ from kalshi_bot.data.external.market_sources import refresh_public_market_source
 from kalshi_bot.data.store import decode_market_payload, dollars
 from kalshi_bot.execution import state
 from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+from kalshi_bot.execution.audit import trade_outcome_audit
 from kalshi_bot.execution.paper import PaperExecutor
 from kalshi_bot.execution.risk import RiskManager
 from kalshi_bot.execution import settle
+from kalshi_bot.execution.decision_review import review_candidate
 from kalshi_bot import storage
 from kalshi_bot.execution.intelligence import (
     extract_market_features, market_feature_report, market_supports_learning_observation,
@@ -45,6 +47,7 @@ from kalshi_bot.execution.shadow import (
     observe_shadow_quotes,
     record_shadow_signal,
     shadow_performance,
+    shadow_research_report,
 )
 from kalshi_bot.execution.util import (
     Book,
@@ -204,7 +207,15 @@ def _fresh_crypto_spot(conn: sqlite3.Connection, market: dict, now_ts: int) -> t
 
 def _historical_crypto_candles(conn: sqlite3.Connection, asset: str | None,
                                now_ts: int, hours: int = 24) -> list[dict]:
-    """Build a reliable minute spot series only where two venues agree."""
+    """Build a minute spot series with provider provenance.
+
+    The spot *price* used against contract thresholds still requires two fresh
+    venues in ``_fresh_crypto_spot``. Candle history is different: demanding
+    two venues at the identical minute dropped the entire indicator series
+    whenever one provider missed a timestamp. Retain a single-provider bar for
+    technical context and record its source count so validation can account
+    for weaker provenance.
+    """
     if not asset:
         return []
     rows = conn.execute(
@@ -218,8 +229,11 @@ def _historical_crypto_candles(conn: sqlite3.Connection, asset: str | None,
     out = []
     for stamp, group in sorted(by_minute.items()):
         sources = {str(row["source"]) for row in group}
-        if len(sources) < 2:
+        if not sources:
             continue
+        # Use a median when venues align; otherwise retain the freshest
+        # reported minute rather than turning a short provider gap into a zero
+        # length candle series. Venue count is kept with every bar.
         out.append({
             "end_ts": stamp,
             "open": median(float(row["open"]) for row in group),
@@ -227,9 +241,9 @@ def _historical_crypto_candles(conn: sqlite3.Connection, asset: str | None,
             "low": median(float(row["low"]) for row in group),
             "close": median(float(row["close"]) for row in group),
             "volume": median(float(row["volume"]) for row in group),
-            # Historical candle features are admitted only when at least two
-            # independent venues reported the same minute.
             "source_count": len(sources),
+            "consensus": len(sources) >= 2,
+            "sources": sorted(sources),
         })
     return out
 
@@ -1099,6 +1113,8 @@ class ExecutionEngine:
         feature_quality_counts = Counter()
         candlestick_coverage = Counter()
         candlestick_pattern_counts = Counter()
+        underlying_candle_cache: dict[str, list[dict]] = {}
+        underlying_report_cache: dict[str, dict] = {}
         active_model_raw = state.get_status(self.conn, "adaptive_market_model", "{}") or "{}"
         try:
             active_model = json.loads(active_model_raw)
@@ -1160,9 +1176,15 @@ class ExecutionEngine:
                 self.conn, int(now.timestamp()) - 4 * 3600, ticker=ticker,
             ).get(ticker, [])
             asset, spot = _fresh_crypto_spot(self.conn, market, int(now.timestamp()))
-            underlying_candles = _historical_crypto_candles(
-                self.conn, asset, int(now.timestamp()), hours=24,
-            )
+            if asset and asset not in underlying_candle_cache:
+                underlying_candle_cache[asset] = _historical_crypto_candles(
+                    self.conn, asset, int(now.timestamp()), hours=24,
+                )
+                underlying_report_cache[asset] = analyze_candles(
+                    underlying_candle_cache[asset], observed_at=now.timestamp(),
+                )
+            underlying_candles = underlying_candle_cache.get(asset or "", [])
+            underlying_candle_report = underlying_report_cache.get(asset or "")
             threshold = _contract_threshold(market)
             try:
                 volume = float(market.get("volume_24h_fp") or market.get("volume_fp") or market.get("volume") or 0.0)
@@ -1172,6 +1194,7 @@ class ExecutionEngine:
                 book, recent_candles, observed_at=now.timestamp(), spot=spot,
                 market_volume=volume, threshold=threshold,
                 underlying_candles=underlying_candles,
+                underlying_candle_report=underlying_candle_report,
                 category=str(market.get("_paper_category") or market.get("category") or "unknown"),
             )
             if spot is not None and threshold is not None:
@@ -1192,6 +1215,16 @@ class ExecutionEngine:
                 candlestick_coverage[f"underlying_{frame}m"] += 1
             for pattern in candle_market.get("patterns") or []:
                 candlestick_pattern_counts[pattern] += 1
+            if asset:
+                candle_rows = underlying_candle_cache.get(asset, [])
+                if candle_rows:
+                    candlestick_coverage[f"underlying_asset:{asset}"] = len(candle_rows)
+                    candlestick_coverage[f"underlying_consensus_bars:{asset}"] = sum(
+                        bool(row.get("consensus")) for row in candle_rows
+                    )
+                for frame in candle_underlying.get("timeframes_minutes") or []:
+                    bars = (candle_underlying.get("by_timeframe") or {}).get(str(frame), {})
+                    candlestick_coverage[f"underlying_{asset}_{frame}m"] = int(bars.get("bar_count") or 0)
             if market_supports_learning_observation(market):
                 record_feature_sample(self.conn, ticker, features, now.isoformat(),
                                       event_ticker=market.get("event_ticker"))
@@ -1385,6 +1418,13 @@ class ExecutionEngine:
                     side_price = market_quote if sig.side == "yes" else (1.0 - market_quote if market_quote is not None else None)
                     probability = sig.fair_value if sig.side == "yes" else 1.0 - sig.fair_value
                     edge = probability - side_price - taker_fee(side_price, 1.0) if side_price is not None else -1.0
+                    decision_review = review_candidate(
+                        side=sig.side,
+                        strategy_yes_probability=independent_strategy_fair_value,
+                        model_yes_probability=model_probability,
+                        book=book,
+                        requested_contracts=float(sig.contracts),
+                    )
                     high_price_review = None
                     model_entry_review = None
                     if side_price is not None and model_probability is not None:
@@ -1415,13 +1455,16 @@ class ExecutionEngine:
                     time_factor = 0.75 if hours is None else 1.0 / (1.0 + max(0.0, hours - 24.0) / 24.0)
                     learning = self.risk.learning(sig.strategy)
                     risk_factor = float(learning.get("risk_multiplier", 1.0))
-                    priority = edge * liquidity_factor * data_factor * time_factor * risk_factor
-                    ranked_signals.append((priority, edge, liquidity_factor, time_factor, risk_factor,
-                                           high_price_review, model_entry_review,
+                    decision_edge = float(decision_review.get("conservative_net_per_contract")
+                                          if decision_review.get("conservative_net_per_contract") is not None
+                                          else -1.0)
+                    priority = decision_edge * liquidity_factor * data_factor * time_factor * risk_factor
+                    ranked_signals.append((priority, decision_edge, liquidity_factor, time_factor, risk_factor,
+                                           high_price_review, model_entry_review, decision_review,
                                            market_state, book, sig))
 
         ranked_signals.sort(key=lambda row: row[0], reverse=True)
-        for priority, rank_edge, liquidity_factor, time_factor, risk_factor, high_price_review, model_entry_review, market_state, book, sig in ranked_signals:
+        for priority, rank_edge, liquidity_factor, time_factor, risk_factor, high_price_review, model_entry_review, decision_review, market_state, book, sig in ranked_signals:
             features = market_state.meta.get("_paper_intelligence") or {}
             exec_price = book.best_ask if sig.side == "yes" else book.best_bid
 
@@ -1460,6 +1503,11 @@ class ExecutionEngine:
                     f"price={model_entry_review['price']:.4f}; "
                     f"fee={model_entry_review['entry_fee']:.4f}; "
                     f"slippage_buffer={model_entry_review['slippage_buffer']:.4f}"
+                )
+
+            elif not decision_review["allowed"]:
+                reason = "independent quantitative review rejected: " + "; ".join(
+                    decision_review.get("failure_modes") or ["conservative net edge below threshold"]
                 )
 
             elif not (features.get("entry_allowed") is True):
@@ -1511,7 +1559,7 @@ class ExecutionEngine:
             log.info(
                 "PAPER BUY decision=%s contract=%s category=%s name=%r side=%s contracts=%.2f "
                 "entry_price=%s current_price=%s exit_price=n/a fees=%s "
-                "net_pnl_after_fees=%s ranked_net_edge_per_contract=%+.5f liquidity_factor=%.3f "
+                "net_pnl_after_fees=%s conservative_net_edge_per_contract=%+.5f liquidity_factor=%.3f "
                 "time_factor=%.3f learned_risk_factor=%.3f high_price_expected_net=%s "
                 "high_price_upside=%s high_price_downside=%s reason=%s",
                 decision_name, sig.ticker,
@@ -1527,7 +1575,7 @@ class ExecutionEngine:
                 if high_price_review and high_price_review["expected_net_per_contract"] is not None else "n/a",
                 f"{high_price_review['maximum_upside_after_fee']:.4f}" if high_price_review else "n/a",
                 f"{high_price_review['downside_risk_with_fee']:.4f}" if high_price_review else "n/a",
-                f"{sig.reason}; {reason}",
+                f"{sig.reason}; {reason}; independent_review={json.dumps(decision_review, sort_keys=True)}",
             )
 
             state.record_signal(
@@ -1552,7 +1600,8 @@ class ExecutionEngine:
             n_shadow_signals += int(record_shadow_signal(
                 self.conn, sig, shadow_entry_price, observed_at=now,
                 acted=acted, skip_reason=reason,
-                market_context=market_state.meta.get("_paper_intelligence") or {},
+                market_context={**(market_state.meta.get("_paper_intelligence") or {}),
+                                "independent_decision_review": decision_review},
             ))
 
             n_acted += int(acted)
@@ -1585,6 +1634,8 @@ class ExecutionEngine:
                         n_shadow_signals += 1
 
         feature_coverage = market_feature_report(self.conn)
+        shadow_research = shadow_research_report(self.conn)
+        trade_audit = trade_outcome_audit(self.conn)
         try:
             training_status = json.loads(
                 state.get_status(self.conn, "adaptive_market_model_training", "{}") or "{}"
@@ -1606,10 +1657,11 @@ class ExecutionEngine:
                 "method": "fee-adjusted strategy edge x visible liquidity x time-to-close x validated risk shrinkage",
                 "candidates": len(ranked_signals),
                 "top_candidates": [
-                    {"ticker": row[7].ticker, "strategy": row[9].strategy,
+                    {"ticker": row[8].ticker, "strategy": row[10].strategy,
                      "rank_score": round(float(row[0]), 6), "expected_net_edge_per_contract": round(float(row[1]), 6),
                      "visible_liquidity_factor": round(float(row[2]), 4),
-                     "high_price_review": row[5], "validated_model_review": row[6]}
+                     "high_price_review": row[5], "validated_model_review": row[6],
+                     "independent_review": row[7]}
                     for row in ranked_signals[:10]
                 ],
             },
@@ -1625,6 +1677,8 @@ class ExecutionEngine:
                 "uses_completed_bars_only": True,
             },
             "feature_coverage": feature_coverage,
+            "shadow_research": shadow_research,
+            "historical_trade_audit": trade_audit,
             "adaptive_model": {
                 "active": bool(active_model.get("validated")),
                 "sample_count": active_model.get("sample_count", 0),
@@ -1680,6 +1734,22 @@ class ExecutionEngine:
             feature_coverage.get("candlestick_learning", {}),
         )
         state.set_status(self.conn, "shadow_strategy_performance", json.dumps(shadow_performance(self.conn), sort_keys=True))
+        state.set_status(self.conn, "shadow_research_report", json.dumps(shadow_research, sort_keys=True))
+        log.info(
+            "SHADOW RESEARCH raw_observations=%d raw_hold_net=%+.2f "
+            "deduplicated_events=%d deduplicated_hold_net=%+.2f market_implied_brier=%s",
+            shadow_research["raw_observations"], shadow_research["raw_hold_net"],
+            shadow_research["deduplicated_events"], shadow_research["deduplicated_hold_net"],
+            shadow_research["market_implied_brier"],
+        )
+        log.info(
+            "TRADE AUDIT trades=%d wins=%d losses=%d net_after_fees=%+.2f fees=%.2f "
+            "max_drawdown=%.2f market_implied_brier=%s loss_reasons=%s",
+            trade_audit["trades"], trade_audit["wins"], trade_audit["losses"],
+            trade_audit["net_after_fees"], trade_audit["fees"], trade_audit["max_drawdown"],
+            trade_audit["market_implied_brier"], trade_audit["loss_reasons"],
+        )
+        state.set_status(self.conn, "paper_trade_audit", json.dumps(trade_audit, sort_keys=True))
         self._cycle_number += 1
         state.set_status(self.conn, "paper_cycle_count", str(self._cycle_number))
         state.set_status(self.conn, "paper_last_completed_cycle", json.dumps(diagnostics, sort_keys=True))

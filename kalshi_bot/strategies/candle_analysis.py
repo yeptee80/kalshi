@@ -38,7 +38,9 @@ def aggregate_timeframes(rows: list[dict], *, observed_at: float,
         # candle_ts does too. A bar is usable only after its interval closes.
         if ts + base_minutes * 60 > observed_at:
             continue
-        clean.append({**values, "end_ts": int(ts), "volume": _finite(row.get("volume")) or 0.0})
+        clean.append({**values, "end_ts": int(ts), "volume": _finite(row.get("volume")) or 0.0,
+                      "source_count": max(0, int(_finite(row.get("source_count")) or 0)),
+                      "consensus": bool(row.get("consensus", True))})
     clean.sort(key=lambda row: row["end_ts"])
     unique = {row["end_ts"]: row for row in clean}
     clean = [unique[t] for t in sorted(unique)]
@@ -64,6 +66,9 @@ def aggregate_timeframes(rows: list[dict], *, observed_at: float,
                 "low": min(x["low"] for x in members), "close": members[-1]["close"],
                 "volume": sum(x["volume"] for x in members),
                 "coverage": len(members) / expected,
+                "source_count": min((x["source_count"] for x in members if x["source_count"] > 0),
+                                     default=0),
+                "consensus_ratio": sum(bool(x["consensus"]) for x in members) / len(members),
             })
         result[frame] = bars
     return result
@@ -88,6 +93,68 @@ def _rsi(closes: list[float], period: int = 14) -> float | None:
     if losses == 0:
         return 100.0 if gains else 50.0
     return 100.0 - 100.0 / (1.0 + gains / losses)
+
+
+def _atr(rows: list[dict], period: int = 14) -> float | None:
+    if len(rows) <= period:
+        return None
+    ranges = []
+    previous_close = float(rows[0]["close"])
+    for row in rows[1:]:
+        high, low, close = (float(row[key]) for key in ("high", "low", "close"))
+        ranges.append(max(high - low, abs(high - previous_close), abs(low - previous_close)))
+        previous_close = close
+    if len(ranges) < period:
+        return None
+    value = sum(ranges[:period]) / period
+    for current in ranges[period:]:
+        value = (value * (period - 1) + current) / period
+    return value
+
+
+def _adx(rows: list[dict], period: int = 14) -> float | None:
+    if len(rows) < period * 2 + 1:
+        return None
+    plus_dm, minus_dm, true_ranges = [], [], []
+    for previous, current in zip(rows, rows[1:]):
+        up = float(current["high"]) - float(previous["high"])
+        down = float(previous["low"]) - float(current["low"])
+        plus_dm.append(up if up > down and up > 0 else 0.0)
+        minus_dm.append(down if down > up and down > 0 else 0.0)
+        true_ranges.append(max(
+            float(current["high"]) - float(current["low"]),
+            abs(float(current["high"]) - float(previous["close"])),
+            abs(float(current["low"]) - float(previous["close"])),
+        ))
+    dx = []
+    for end in range(period, len(true_ranges) + 1):
+        start = end - period
+        tr = sum(true_ranges[start:end])
+        if tr <= 1e-12:
+            dx.append(0.0)
+            continue
+        pdi = 100.0 * sum(plus_dm[start:end]) / tr
+        mdi = 100.0 * sum(minus_dm[start:end]) / tr
+        dx.append(100.0 * abs(pdi - mdi) / max(pdi + mdi, 1e-12))
+    if len(dx) < period:
+        return None
+    value = sum(dx[:period]) / period
+    for current in dx[period:]:
+        value = (value * (period - 1) + current) / period
+    return value
+
+
+def _bollinger(closes: list[float], period: int = 20, deviations: float = 2.0) -> dict:
+    if len(closes) < period:
+        return {"upper": None, "middle": None, "lower": None, "width": None, "position": None}
+    values = closes[-period:]
+    middle = mean(values)
+    variance = sum((value - middle) ** 2 for value in values) / period
+    sigma = math.sqrt(max(0.0, variance))
+    upper, lower = middle + deviations * sigma, middle - deviations * sigma
+    return {"upper": upper, "middle": middle, "lower": lower,
+            "width": (upper - lower) / max(abs(middle), 1e-9),
+            "position": (values[-1] - lower) / max(upper - lower, 1e-9)}
 
 
 def _pattern_evidence(rows: list[dict]) -> dict:
@@ -227,12 +294,18 @@ def analyze_candles(rows: list[dict], *, observed_at: float,
         support = min(float(row["low"]) for row in bars[-20:])
         resistance = max(float(row["high"]) for row in bars[-20:])
         last_close = closes[-1]
+        bands = _bollinger(closes)
         frame_result = {
             **report, "bar_count": len(bars), "last_bar_end_ts": bars[-1]["end_ts"],
             "rsi_14": rsi, "macd_histogram": macd_hist,
+            "ema_12": ema12[-1], "ema_26": ema26[-1], "atr_14": _atr(bars),
+            "atr_pct": (_atr(bars) / max(abs(last_close), 1e-9)) if _atr(bars) is not None else None,
+            "adx_14": _adx(bars), "bollinger": bands,
             "ma_trend_strength": ((fast - slow) / max(abs(slow), 1e-9)),
             "support_distance": last_close - support,
             "resistance_distance": resistance - last_close,
+            "support": support, "resistance": resistance,
+            "consensus_ratio": mean([float(bar.get("consensus_ratio", 1.0)) for bar in bars[-20:]]),
             "volume_ratio": (bars[-1].get("volume", 0.0) /
                              max(mean([b.get("volume", 0.0) for b in bars[-20:]]), 1e-9)),
         }
@@ -251,10 +324,17 @@ def analyze_candles(rows: list[dict], *, observed_at: float,
         "bearish_score": mean(all_bear) if all_bear else 0.0,
         "rsi_14": latest.get("rsi_14") if latest else None,
         "macd_histogram": latest.get("macd_histogram") if latest else None,
+        "ema_12": latest.get("ema_12") if latest else None,
+        "ema_26": latest.get("ema_26") if latest else None,
+        "atr_14": latest.get("atr_14") if latest else None,
+        "atr_pct": latest.get("atr_pct") if latest else None,
+        "adx_14": latest.get("adx_14") if latest else None,
+        "bollinger": latest.get("bollinger") if latest else None,
         "ma_trend_strength": latest.get("ma_trend_strength") if latest else None,
         "support_distance": latest.get("support_distance") if latest else None,
         "resistance_distance": latest.get("resistance_distance") if latest else None,
         "volume_ratio": latest.get("volume_ratio") if latest else None,
+        "consensus_ratio": latest.get("consensus_ratio") if latest else None,
         "available": bool(by_frame),
     }
 

@@ -19,7 +19,7 @@ class _Connection:
         return _Rows(self.rows)
 
 
-def test_historical_crypto_candles_require_two_sources_per_minute():
+def test_historical_crypto_candles_preserve_single_source_gaps_with_provenance():
     conn = _Connection([
         {"candle_ts": 1_000, "source": "coinbase", "open": 100, "high": 103,
          "low": 99, "close": 102, "volume": 10},
@@ -31,7 +31,10 @@ def test_historical_crypto_candles_require_two_sources_per_minute():
 
     candles = _historical_crypto_candles(conn, "BTC", 1_200)
 
-    assert len(candles) == 1
+    assert len(candles) == 2
     assert candles[0]["end_ts"] == 1_000
     assert candles[0]["source_count"] == 2
+    assert candles[0]["consensus"] is True
     assert candles[0]["close"] == 102.5
+    assert candles[1]["source_count"] == 1
+    assert candles[1]["consensus"] is False

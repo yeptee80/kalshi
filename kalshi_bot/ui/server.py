@@ -22,7 +22,8 @@ from pydantic import BaseModel, Field
 from kalshi_bot.config import DB_PATH, PROJECT_ROOT, get_settings
 from kalshi_bot.execution import state as execution_state
 from kalshi_bot.execution.external_validation import validation_summary
-from kalshi_bot.execution.shadow import shadow_performance
+from kalshi_bot.execution.shadow import shadow_performance, shadow_research_report
+from kalshi_bot.execution.audit import trade_outcome_audit
 from kalshi_bot.strategies.sports_combo import (
     combo_learning,
     compare_combo_sizes,
@@ -131,9 +132,13 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             try:
                 strategies = shadow_performance(conn)
                 validation = validation_summary(conn)
+                research = shadow_research_report(conn)
+                executed_audit = trade_outcome_audit(conn)
             except sqlite3.OperationalError:
-                strategies, validation = [], []
-            return {"strategies": strategies, "external_validation": validation, "paper_only": True}
+                strategies, validation, research, executed_audit = [], [], {}, {}
+            return {"strategies": strategies, "external_validation": validation,
+                    "deduplicated_research": research,
+                    "executed_trade_audit": executed_audit, "paper_only": True}
         finally:
             conn.close()
 
