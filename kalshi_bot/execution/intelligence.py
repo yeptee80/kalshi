@@ -453,7 +453,7 @@ def train_candidate(samples: list[tuple[str, str, str]], active: dict | None = N
         model["validation_latest_timestamp"] = max(row[0] for row in validation_rows)
         model["training_event_groups"] = split_report["training_event_groups"]
         model["validation_event_groups"] = split_report["validation_event_groups"]
-        mapped = [{feature: value for feature, value in zip(FEATURE_NAMES, row[3])]
+        mapped = [{feature: value for feature, value in zip(FEATURE_NAMES, row[3])}
                   for row in validation_rows]
         predictions = [predict_yes(model, item) or 0.5 for item in mapped]
         model["calibration"] = _calibration_report(predictions, [row[4] for row in validation_rows])
