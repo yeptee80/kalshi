@@ -354,7 +354,20 @@ class CompetitionArena:
                 # the model is a bounded vote, never a replacement for evidence.
                 if engine == "adaptive_intelligence" and probability is not None:
                     fair = 0.5 * fair + 0.5 * float(probability)
-                proposals.append((sig, fair, probability))
+                # Strategy signals express a YES probability regardless of the
+                # requested side. Review both executable contracts so that a
+                # directional strategy cannot hide a better NO/YES alternative.
+                # The portfolio loop records both reviews and can fund at most
+                # one side per engine and ticker.
+                for side in ("yes", "no"):
+                    proposals.append((
+                        type(sig)(
+                            ticker=sig.ticker, side=side, contracts=sig.contracts,
+                            fair_value=fair, limit_price=sig.limit_price,
+                            reason=sig.reason, strategy=sig.strategy,
+                        ),
+                        fair, probability,
+                    ))
         return proposals
 
     def run(self, states: list[MarketState], books: dict[str, Book], context: Context,
@@ -395,11 +408,8 @@ class CompetitionArena:
                     proposals.append((float(review.get("conservative_net_per_contract") or -1),
                                       market, book, sig, fair, review))
             proposals.sort(key=lambda item: item[0], reverse=True)
-            considered = set()
+            selected = set()
             for edge, market, book, sig, fair, review in proposals:
-                if market.ticker in considered:
-                    continue
-                considered.add(market.ticker)
                 account = self.conn.execute(
                     "SELECT cash FROM bot_competition_accounts WHERE engine=?", (engine,),
                 ).fetchone()
@@ -414,6 +424,8 @@ class CompetitionArena:
                     reason = ";".join(review.get("failure_modes") or ["entry_review_rejected"])
                 elif price is None:
                     reason = "no_executable_entry_quote"
+                elif market.ticker in selected:
+                    reason = "alternate_side_not_selected"
                 elif self.conn.execute(
                     "SELECT 1 FROM bot_competition_trades WHERE engine=? AND ticker=? AND status='open'",
                     (engine, market.ticker),
@@ -473,6 +485,7 @@ class CompetitionArena:
                             "WHERE engine=?", (cost, fee, now_iso(), engine),
                         )
                         summary[engine]["entries"] += 1
+                        selected.add(market.ticker)
                 if not allowed:
                     summary[engine]["rejected"] += 1
                     summary[engine]["reason_counts"][reason] += 1

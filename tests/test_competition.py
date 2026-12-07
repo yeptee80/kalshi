@@ -51,6 +51,28 @@ def test_four_accounts_are_isolated_and_master_holds_unvalidated_strategies(tmp_
     conn.close()
 
 
+def test_each_competitor_reviews_yes_and_no_for_every_strategy_signal(tmp_path):
+    conn = state.connect(tmp_path / "competition-two-sided.db")
+    arena = CompetitionArena(conn)
+    # Give each isolated engine the same signal so the test proves the arena's
+    # side expansion applies uniformly, independent of strategy family.
+    arena.strategy_sets = lambda champion: {engine: [PositiveEdge()] for engine in ENGINES}
+    book = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
+    arena.run([market()], {"KXTEST-EVENT": book}, Context(), [PositiveEdge()], {})
+
+    for engine in ENGINES:
+        sides = {row[0] for row in conn.execute(
+            "SELECT DISTINCT side FROM bot_competition_decisions WHERE engine=?",
+            (engine,),
+        )}
+        assert sides == {"yes", "no"}
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE ticker='KXTEST-EVENT' "
+        "GROUP BY engine HAVING COUNT(*) > 1"
+    ).fetchone() is None
+    conn.close()
+
+
 def test_competition_settlement_changes_only_competition_ledger(tmp_path):
     conn = state.connect(tmp_path / "competition-settlement.db")
     arena = CompetitionArena(conn)
