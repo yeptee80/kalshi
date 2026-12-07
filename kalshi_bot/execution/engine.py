@@ -652,6 +652,13 @@ class ExecutionEngine:
                     result = await asyncio.to_thread(train_candidate, existing_samples, active or None)
                     state.set_status(self.conn, "adaptive_market_model_training", json.dumps(result, sort_keys=True))
                     state.set_status(self.conn, "adaptive_model_last_sample_count", str(sample_count))
+                    research_report = {
+                        "split": result.get("split", {}),
+                        "challengers": result.get("challengers", []),
+                        "river_shadow": result.get("river_shadow", {}),
+                    }
+                    log.info("adaptive model research report: %s",
+                             json.dumps(research_report, sort_keys=True, separators=(",", ":")))
                     if result.get("status") == "activated":
                         state.set_status(self.conn, "adaptive_market_model", json.dumps(result["candidate"], sort_keys=True))
                         log.info("adaptive market model activated after chronological validation: n=%d brier=%.4f baseline=%.4f",
