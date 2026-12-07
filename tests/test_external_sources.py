@@ -5,6 +5,8 @@ import httpx
 import pytest
 
 from kalshi_bot.data.external.market_sources import (
+    CRYPTO_PRODUCTS,
+    CRYPTO_URLS,
     fetch_crypto_candles,
     fetch_polymarket_markets,
     refresh_public_market_sources,
@@ -60,9 +62,38 @@ async def test_refresh_persists_connection_health_and_two_venue_aggregate(tmp_pa
     result = await refresh_public_market_sources(conn, client=client)
     assert result["updated"] is True
     assert result["sources"]["coinbase:BTC"] == "ok"
-    assert conn.execute("SELECT COUNT(*) FROM bot_external_source_health").fetchone()[0] == 7
+    assert conn.execute("SELECT COUNT(*) FROM bot_external_source_health").fetchone()[0] == len(CRYPTO_PRODUCTS) * len(CRYPTO_URLS) + 1
     # Current timestamps in the real-time freshness gate are intentionally not
     # fabricated by this fixture; persisted normalized observations are tested.
     assert conn.execute("SELECT COUNT(*) FROM bot_external_candles").fetchone()[0] >= 1
     await client.aclose()
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("asset", "ticker"),
+    [
+        ("BTC", "KXBTC15M-27JAN010000-50000"),
+        ("ETH", "KXETH15M-27JAN010000-2500"),
+        ("SOL", "KXCRYPTOLEAD15M-27JAN010000-SOL"),
+        ("ZEC", "KXZEC15M-27JAN010000-50"),
+    ],
+)
+def test_spot_matcher_supports_active_crypto_assets(tmp_path, asset, ticker):
+    from kalshi_bot.execution.engine import _fresh_crypto_spot
+
+    conn = state.connect(tmp_path / f"{asset.lower()}.db")
+    now = int(dt.datetime.now(dt.UTC).timestamp())
+    for source, price in (("coinbase", 100.0), ("kraken", 101.0)):
+        conn.execute(
+            "INSERT INTO bot_external_candles(source,asset,candle_ts,observed_at,open,high,low,close,volume) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (source, asset, now, dt.datetime.now(dt.UTC).isoformat(),
+             price, price + 1, price - 1, price, 10),
+        )
+    found_asset, spot = _fresh_crypto_spot(
+        conn, {"ticker": ticker, "series_ticker": ticker.split("-", 1)[0]}, now,
+    )
+    assert found_asset == asset
+    assert spot == pytest.approx(100.5)
     conn.close()

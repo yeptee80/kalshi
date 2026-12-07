@@ -18,6 +18,8 @@ import httpx
 CRYPTO_PRODUCTS = {
     "BTC": {"coinbase": "BTC-USD", "kraken": "XBTUSD", "binance_us": "BTCUSDT"},
     "ETH": {"coinbase": "ETH-USD", "kraken": "ETHUSD", "binance_us": "ETHUSDT"},
+    "SOL": {"coinbase": "SOL-USD", "kraken": "SOLUSD", "binance_us": "SOLUSDT"},
+    "ZEC": {"coinbase": "ZEC-USD", "kraken": "ZECUSD", "binance_us": "ZECUSDT"},
 }
 CRYPTO_URLS = {
     "coinbase": "https://api.coinbase.com/api/v3/brokerage/market/products/{symbol}/candles",

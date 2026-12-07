@@ -172,7 +172,22 @@ def _refresh_accounting_gate(conn: sqlite3.Connection, cash: float) -> dict:
 
 def _fresh_crypto_spot(conn: sqlite3.Connection, market: dict, now_ts: int) -> tuple[str | None, float | None]:
     text = " ".join(str(market.get(key) or "") for key in ("ticker", "title", "subtitle", "yes_sub_title")).lower()
-    asset = "BTC" if any(token in text for token in ("btc", "bitcoin")) else "ETH" if any(token in text for token in ("eth", "ethereum")) else None
+    ticker_text = " ".join(str(market.get(key) or "") for key in ("ticker", "series_ticker")).upper()
+    asset = None
+    asset_aliases = {
+        "BTC": ("bitcoin", "btc"), "ETH": ("ethereum", "eth"),
+        "SOL": ("solana", "sol"), "ZEC": ("zcash", "zec"),
+    }
+    for symbol, aliases in asset_aliases.items():
+        # Match full names and standalone symbols in contract text. Kalshi
+        # series tickers compact symbols into names such as KXBTC15M.
+        named = any(alias in text for alias in aliases if len(alias) > 3)
+        standalone = any(re.search(rf"\b{re.escape(alias)}\b", text, re.I)
+                         for alias in aliases if len(alias) <= 4)
+        compact_ticker = f"KX{symbol}" in ticker_text
+        if named or standalone or compact_ticker:
+            asset = symbol
+            break
     if not asset:
         return None, None
     rows = conn.execute(
