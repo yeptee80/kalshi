@@ -218,6 +218,8 @@ def _historical_crypto_candles(conn: sqlite3.Connection, asset: str | None,
     out = []
     for stamp, group in sorted(by_minute.items()):
         sources = {str(row["source"]) for row in group}
+        if len(sources) < 2:
+            continue
         out.append({
             "end_ts": stamp,
             "open": median(float(row["open"]) for row in group),
@@ -225,8 +227,8 @@ def _historical_crypto_candles(conn: sqlite3.Connection, asset: str | None,
             "low": median(float(row["low"]) for row in group),
             "close": median(float(row["close"]) for row in group),
             "volume": median(float(row["volume"]) for row in group),
-            # One venue supports historical indicators; the live spot
-            # comparison remains gated on two independent venues above.
+            # Historical candle features are admitted only when at least two
+            # independent venues reported the same minute.
             "source_count": len(sources),
         })
     return out
