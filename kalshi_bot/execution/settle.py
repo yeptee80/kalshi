@@ -109,6 +109,57 @@ def _record_settlement_retry(
     _save_settlement_progress(conn, progress)
 
 
+def _refresh_position_market_metadata(conn: sqlite3.Connection, ticker: str, market: dict) -> bool:
+    """Persist fresh official metadata even while the venue result is pending."""
+    try:
+        from kalshi_bot.data.collector import upsert_market
+        from kalshi_bot.execution.util import market_close_time
+
+        row = conn.execute(
+            "SELECT raw,series_ticker,status,result,close_time,expiration_time "
+            "FROM markets WHERE ticker=?", (ticker,),
+        ).fetchone()
+        try:
+            payload = decode_market_payload(row["raw"]) if row and row["raw"] else {}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            payload = {}
+        payload = dict(payload) if isinstance(payload, dict) else {}
+        payload.update({key: value for key, value in market.items() if value is not None})
+        payload["ticker"] = ticker
+        stored_category_missing = not (
+            payload.get("_paper_category") or payload.get("category")
+        )
+        series_ticker = str(
+            payload.get("series_ticker") or (row["series_ticker"] if row else "")
+            or ticker.split("-", 1)[0]
+        )
+        if not (payload.get("_paper_category") or payload.get("category")):
+            category = conn.execute(
+                "SELECT category FROM series WHERE ticker=?", (series_ticker,),
+            ).fetchone()
+            if category and category[0]:
+                payload["_paper_category"] = str(category[0])
+        incoming_close = market_close_time(market)
+        incoming_expiration = market.get("expiration_time") or market.get("latest_expiration_time")
+        metadata_changed = (
+            row is None
+            or str(row["status"] or "") != str(market.get("status") or "")
+            or str(row["result"] or "") != str(market.get("result") or "")
+            or (incoming_close and str(row["close_time"] or "") != str(incoming_close))
+            or (incoming_expiration and str(row["expiration_time"] or "") != str(incoming_expiration))
+            or (stored_category_missing and bool(payload.get("_paper_category") or payload.get("category")))
+        )
+        if not metadata_changed:
+            return False
+        upsert_market(conn, payload, series_ticker)
+        conn.commit()
+        return True
+    except Exception as exc:
+        log.warning("settle: could not refresh official metadata for %s (%s)",
+                    ticker, type(exc).__name__)
+        return False
+
+
 def _market_priority(conn: sqlite3.Connection, ticker: str, now_ts: float) -> tuple[int, float, str]:
     row = conn.execute(
         "SELECT status,result,close_time,expiration_time,raw FROM markets WHERE ticker=?", (ticker,),
@@ -324,6 +375,7 @@ async def settle_open_positions(
             log.error("settle: response ticker mismatch requested=%s received=%s; refusing payout", ticker, response_ticker)
             _record_settlement_retry(conn, progress, ticker, reason="response ticker mismatch")
             continue
+        _refresh_position_market_metadata(conn, ticker, market)
         result = str(market.get("result") or "").lower()
         status = str(market.get("status") or "").lower()
         if result not in DECISIVE or status not in TERMINAL_STATUSES:

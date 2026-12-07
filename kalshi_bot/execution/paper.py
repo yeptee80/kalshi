@@ -148,7 +148,8 @@ class PaperExecutor:
 
     def _market_log_context(self, ticker: str) -> tuple[str, str]:
         row = self.conn.execute(
-            "SELECT title,raw FROM markets WHERE ticker=?", (ticker,),
+            "SELECT m.title,m.raw,s.category AS series_category FROM markets m "
+            "LEFT JOIN series s ON s.ticker=m.series_ticker WHERE m.ticker=?", (ticker,),
         ).fetchone()
         if not row:
             return "unknown", ticker
@@ -156,7 +157,8 @@ class PaperExecutor:
             market = decode_market_payload(row["raw"])
         except (TypeError, ValueError, json.JSONDecodeError):
             market = {}
-        category = market.get("_paper_category") or market.get("category") or "unknown"
+        category = (market.get("_paper_category") or market.get("category")
+                    or row["series_category"] or "unknown")
         return str(category), str(row["title"] or market.get("title") or ticker)[:120]
 
     def _seconds_to_close(self, ticker: str) -> float | None:

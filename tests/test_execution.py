@@ -804,6 +804,19 @@ def test_close_time_aliases_drive_paper_hold_and_strategy_expiry(conn):
     assert hours is not None and 0.49 < hours < 0.51
 
 
+def test_position_log_context_falls_back_to_cached_series_category(conn):
+    from kalshi_bot.data.collector import upsert_market
+
+    ticker = "KXWTI-26DEC0714-T82.49"
+    conn.execute(
+        "INSERT OR REPLACE INTO series(ticker,category,title) VALUES(?,?,?)",
+        ("KXWTI", "Commodities", "Crude Oil"),
+    )
+    upsert_market(conn, {"ticker": ticker, "title": "WTI threshold", "status": "active"}, "KXWTI")
+    executor = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
+    assert executor._market_log_context(ticker) == ("Commodities", "WTI threshold")
+
+
 def test_validated_model_blocks_negative_net_entry_below_high_price_threshold():
     from kalshi_bot.execution.engine import review_validated_model_entry
 

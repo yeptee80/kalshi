@@ -107,11 +107,21 @@ def test_void_refunds_cost_basis(tmp_path):
 def test_undetermined_left_open(tmp_path):
     conn = _conn(tmp_path)
     _seed_no_position(conn)
-    client = FakeClient({"KXHIGHCHI-26JUL07-T81": {"status": "active", "result": ""}})
+    client = FakeClient({"KXHIGHCHI-26JUL07-T81": {
+        "ticker": "KXHIGHCHI-26JUL07-T81", "status": "active", "result": "",
+        "expected_expiration_time": "2099-01-02T00:00:00Z",
+        "title": "Chicago high temperature", "series_ticker": "KXHIGHCHI",
+    }})
     recs = asyncio.run(settle.settle_open_positions(client, conn, "paper"))
     assert recs == []
     assert "KXHIGHCHI-26JUL07-T81" in state.get_positions(conn, "paper")
     assert conn.execute("SELECT COUNT(*) c FROM bot_settlements").fetchone()["c"] == 0
+    cached = conn.execute(
+        "SELECT close_time,raw FROM markets WHERE ticker='KXHIGHCHI-26JUL07-T81'",
+    ).fetchone()
+    from kalshi_bot.data.store import decode_market_payload
+    assert cached["close_time"] == "2099-01-02T00:00:00Z"
+    assert decode_market_payload(cached["raw"])["title"] == "Chicago high temperature"
 
 
 def test_idempotent_second_run(tmp_path):
