@@ -26,7 +26,9 @@ from kalshi_bot.api.client import KalshiClient
 from kalshi_bot.backtest.fees import maker_fee, taker_fee
 from kalshi_bot.data.store import decode_market_payload
 from kalshi_bot.execution import state
-from kalshi_bot.execution.util import Book, now_iso, parse_orderbook
+from kalshi_bot.execution.util import (
+    Book, market_close_time, now_iso, parse_market_datetime, parse_orderbook,
+)
 from kalshi_bot.strategies.base import Signal
 
 
@@ -158,23 +160,22 @@ class PaperExecutor:
         return str(category), str(row["title"] or market.get("title") or ticker)[:120]
 
     def _seconds_to_close(self, ticker: str) -> float | None:
-        row = self.conn.execute("SELECT close_time,raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
+        row = self.conn.execute(
+            "SELECT close_time,expiration_time,raw FROM markets WHERE ticker=?", (ticker,),
+        ).fetchone()
         if not row:
             return None
-        close_time = row["close_time"]
-        if not close_time:
-            try:
-                payload = decode_market_payload(row["raw"])
-                close_time = payload.get("close_time") if isinstance(payload, dict) else None
-            except (TypeError, ValueError, json.JSONDecodeError):
-                return None
         try:
-            close = dt.datetime.fromisoformat(str(close_time).replace("Z", "+00:00"))
-            if close.tzinfo is None:
-                close = close.replace(tzinfo=dt.UTC)
-            return (close - dt.datetime.now(dt.UTC)).total_seconds()
-        except (TypeError, ValueError):
+            payload = decode_market_payload(row["raw"])
+        except (TypeError, ValueError, json.JSONDecodeError):
+            payload = {}
+        close_time = row["close_time"] or market_close_time(payload)
+        close = parse_market_datetime(close_time)
+        if close is None and row["expiration_time"]:
+            close = parse_market_datetime(row["expiration_time"])
+        if close is None:
             return None
+        return (close - dt.datetime.now(dt.UTC)).total_seconds()
 
     def _position_opened_at(self, ticker: str, position: dict) -> str:
         return state.position_opened_at(self.conn, ticker, MODE) or str(position.get("updated_at") or "")

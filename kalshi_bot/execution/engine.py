@@ -71,7 +71,7 @@ DEFAULT_STRATEGIES = [
 ]
 HIGH_PRICE_ENTRY_THRESHOLD = 0.85
 HIGH_PRICE_MIN_EXPECTED_NET = 0.01
-HIGH_PRICE_MIN_RETURN_ON_RISK = 0.02
+HIGH_PRICE_MIN_RETURN_ON_RISK = 0.10
 HIGH_PRICE_MAX_MODEL_DISAGREEMENT = 0.10
 MODEL_ENTRY_MIN_NET_EXPECTED = 0.01
 MODEL_ENTRY_SLIPPAGE_BUFFER = 0.01
@@ -95,7 +95,9 @@ def review_high_price_entry(
         }
     probability = min(1.0, max(0.0, float(validated_side_probability)))
     strategy_probability = min(1.0, max(0.0, float(strategy_side_probability)))
-    expected_net = probability - price - fee
+    slippage = MODEL_ENTRY_SLIPPAGE_BUFFER
+    expected_net = probability - price - fee - slippage
+    downside_with_execution_cost = downside + slippage
     disagreement = abs(strategy_probability - probability)
     if upside < HIGH_PRICE_MIN_EXPECTED_NET:
         reason = "insufficient remaining upside after entry fee"
@@ -103,15 +105,19 @@ def review_high_price_entry(
         reason = "strategy estimate conflicts with validated independent model"
     elif expected_net < HIGH_PRICE_MIN_EXPECTED_NET:
         reason = "expected net value after fees below minimum"
-    elif downside <= 0 or expected_net / downside < HIGH_PRICE_MIN_RETURN_ON_RISK:
+    elif downside_with_execution_cost <= 0 or expected_net / downside_with_execution_cost < HIGH_PRICE_MIN_RETURN_ON_RISK:
         reason = "expected return is too small relative to downside risk"
     else:
         reason = "validated probability supports positive fee-aware expected value"
     return {
         "allowed": reason == "validated probability supports positive fee-aware expected value",
         "reason": reason, "fee_per_contract": fee,
+        "slippage_buffer_per_contract": slippage,
         "maximum_upside_after_fee": upside, "downside_risk_with_fee": downside,
-        "expected_net_per_contract": expected_net, "model_disagreement": disagreement,
+        "expected_net_per_contract": expected_net,
+        "expected_return_on_risk": expected_net / downside_with_execution_cost
+        if downside_with_execution_cost > 0 else None,
+        "model_disagreement": disagreement,
         "validated_side_probability": probability,
     }
 

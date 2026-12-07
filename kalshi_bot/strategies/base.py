@@ -7,6 +7,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
 
+from kalshi_bot.execution.util import market_close_time, parse_market_datetime
+
 
 @dataclass
 class MarketState:
@@ -34,10 +36,9 @@ class MarketState:
         return None
 
     def hours_to_close(self) -> float | None:
-        ct = self.meta.get("close_time")
-        if not ct:
+        close = parse_market_datetime(market_close_time(self.meta))
+        if close is None:
             return None
-        close = dt.datetime.fromisoformat(str(ct).replace("Z", "+00:00"))
         return (close - self.ts).total_seconds() / 3600.0
 
 

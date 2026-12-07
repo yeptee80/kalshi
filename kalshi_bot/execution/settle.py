@@ -40,6 +40,7 @@ from kalshi_bot.execution import state
 from kalshi_bot.execution.external_validation import validate_resolved_market
 from kalshi_bot.execution.intelligence import resolve_feature_sample
 from kalshi_bot.execution.shadow import pending_shadow_tickers, settle_shadow_trades
+from kalshi_bot.execution.util import market_close_time
 
 log = logging.getLogger("kalshi_bot.settle")
 
@@ -109,21 +110,22 @@ def _record_settlement_retry(
 
 
 def _market_priority(conn: sqlite3.Connection, ticker: str, now_ts: float) -> tuple[int, float, str]:
-    row = conn.execute("SELECT status,result,close_time,raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
+    row = conn.execute(
+        "SELECT status,result,close_time,expiration_time,raw FROM markets WHERE ticker=?", (ticker,),
+    ).fetchone()
     status, result, close_time = "", "", None
     if row:
         status = str(row["status"] or "").lower()
         result = str(row["result"] or "").lower()
-        close_time = row["close_time"]
-        if not close_time:
-            try:
-                payload = decode_market_payload(row["raw"])
-                if isinstance(payload, dict):
-                    close_time = payload.get("close_time")
-                    status = str(payload.get("status") or status).lower()
-                    result = str(payload.get("result") or result).lower()
-            except (TypeError, ValueError, json.JSONDecodeError):
-                pass
+        close_time = row["close_time"] or row["expiration_time"]
+        try:
+            payload = decode_market_payload(row["raw"])
+            if isinstance(payload, dict):
+                close_time = close_time or market_close_time(payload)
+                status = str(payload.get("status") or status).lower()
+                result = str(payload.get("result") or result).lower()
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pass
     close_ts = _parse_market_time(close_time)
     if status in TERMINAL_STATUSES and result in DECISIVE:
         bucket = 0

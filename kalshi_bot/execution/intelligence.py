@@ -516,6 +516,18 @@ def market_feature_report(conn: sqlite3.Connection) -> dict:
         "SELECT COUNT(*) FROM bot_settlements WHERE mode='paper' AND result IN ('yes','no')"
     ).fetchone()[0]
     pattern_stats: dict[str, dict[str, int]] = {}
+    pattern_directions = {
+        "bullish_engulfing": 1, "bullish_harami": 1, "hammer": 1,
+        "inverted_hammer": 1, "morning_star": 1, "three_white_soldiers": 1,
+        "marubozu_bullish": 1, "breakout_up": 1,
+        "false_breakout_down": 1, "uptrend_pullback_recovery": 1,
+        "uptrend_continuation": 1, "bear_trend_exhaustion": 1,
+        "bearish_engulfing": -1, "bearish_harami": -1, "hanging_man": -1,
+        "shooting_star": -1, "evening_star": -1, "three_black_crows": -1,
+        "marubozu_bearish": -1, "breakout_down": -1,
+        "false_breakout_up": -1, "downtrend_pullback_rejection": -1,
+        "downtrend_continuation": -1, "bull_trend_exhaustion": -1,
+    }
     rows = conn.execute(
         "SELECT features_json,result FROM bot_market_feature_samples WHERE result IN ('yes','no')"
     ).fetchall()
@@ -528,10 +540,13 @@ def market_feature_report(conn: sqlite3.Connection) -> dict:
             for timeframe, frame in by_timeframe.items():
                 for pattern in frame.get("patterns") or []:
                     key = f"{timeframe}m:{pattern}"
-                    item = pattern_stats.setdefault(key, {"samples": 0, "directional_hits": 0})
+                    item = pattern_stats.setdefault(
+                        key, {"samples": 0, "directional_samples": 0, "directional_hits": 0},
+                    )
                     item["samples"] += 1
-                    lower = pattern.lower()
-                    direction = 1 if any(term in lower for term in ("bullish", "morning", "hammer", "breakout_up", "pullback_recovery", "continuation")) else -1 if any(term in lower for term in ("bearish", "evening", "shooting", "hanging", "crows", "breakout_down", "pullback_rejection", "exhaustion")) else 0
+                    direction = pattern_directions.get(str(pattern).lower(), 0)
+                    if direction:
+                        item["directional_samples"] += 1
                     if direction and ((row["result"] == "yes") == (direction > 0)):
                         item["directional_hits"] += 1
         except (TypeError, ValueError, json.JSONDecodeError):
@@ -541,8 +556,8 @@ def market_feature_report(conn: sqlite3.Connection) -> dict:
             "resolved_training_markets": len(training_samples_from_database(conn)),
             "minimum_model_samples": MODEL_MIN_SAMPLES,
             "candlestick_learning": {
-                key: {**value, "directional_hit_rate": round(value["directional_hits"] / value["samples"], 4)
-                      if value["samples"] else None}
+                key: {**value, "directional_hit_rate": round(value["directional_hits"] / value["directional_samples"], 4)
+                      if value["directional_samples"] else None}
                 for key, value in sorted(pattern_stats.items())
             }}
 

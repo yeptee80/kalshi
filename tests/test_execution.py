@@ -762,11 +762,15 @@ def test_high_price_entries_require_validated_fee_aware_expected_value():
     assert unavailable["allowed"] is False
     assert unavailable["reason"] == "validated independent probability unavailable"
 
-    good = review_high_price_entry("yes", 0.92, 0.98, 0.98)
+    good = review_high_price_entry("yes", 0.85, 0.98, 0.98)
     assert good["allowed"] is True
     assert good["expected_net_per_contract"] > 0.01
-    assert good["maximum_upside_after_fee"] < 0.08
-    assert good["downside_risk_with_fee"] > 0.90
+    assert good["maximum_upside_after_fee"] < 0.16
+    assert good["downside_risk_with_fee"] > 0.80
+
+    tiny_upside = review_high_price_entry("yes", 0.88, 0.9533, 0.9533)
+    assert tiny_upside["allowed"] is False
+    assert tiny_upside["expected_return_on_risk"] < 0.10
 
     poor_value = review_high_price_entry("yes", 0.99, 0.995, 0.995)
     assert poor_value["allowed"] is False
@@ -775,6 +779,29 @@ def test_high_price_entries_require_validated_fee_aware_expected_value():
     conflict = review_high_price_entry("no", 0.90, 0.80, 0.98)
     assert conflict["allowed"] is False
     assert conflict["reason"] == "strategy estimate conflicts with validated independent model"
+
+
+def test_close_time_aliases_drive_paper_hold_and_strategy_expiry(conn):
+    import datetime as dt
+    from kalshi_bot.strategies.base import MarketState
+
+    future = (dt.datetime.now(dt.UTC) + dt.timedelta(minutes=30)).isoformat()
+    conn.execute(
+        "INSERT INTO markets(ticker,status,expiration_time) VALUES(?,?,?)",
+        ("KX-EXPIRY-ALIAS", "open", future),
+    )
+    conn.commit()
+    executor = PaperExecutor(FakeClient(), conn, starting_cash=1000.0)
+    seconds = executor._seconds_to_close("KX-EXPIRY-ALIAS")
+    assert seconds is not None and 29 * 60 < seconds <= 30 * 60
+
+    state_view = MarketState(
+        ticker="KX-EXPIRY-ALIAS", ts=dt.datetime.now(dt.UTC),
+        yes_bid=0.4, yes_ask=0.5, last=0.45,
+        meta={"expected_expiration_time": future},
+    )
+    hours = state_view.hours_to_close()
+    assert hours is not None and 0.49 < hours < 0.51
 
 
 def test_validated_model_blocks_negative_net_entry_below_high_price_threshold():

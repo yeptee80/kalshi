@@ -6,7 +6,7 @@ import asyncio
 from kalshi_bot.execution import state
 from kalshi_bot.execution.intelligence import (
     FEATURE_NAMES, extract_market_features, market_supports_learning_observation,
-    predict_yes, record_feature_sample, resolve_feature_sample, train_candidate,
+    market_feature_report, predict_yes, record_feature_sample, resolve_feature_sample, train_candidate,
     training_samples_from_database,
 )
 from kalshi_bot.execution.util import parse_orderbook
@@ -36,6 +36,30 @@ def test_missing_or_crossed_book_blocks_entries():
     result = extract_market_features(crossed, [], observed_at=1200)
     assert result["entry_allowed"] is False
     assert "crossed_book" in result["rejection_reasons"]
+
+
+def test_candlestick_learning_uses_explicit_directions_and_excludes_neutral_hits(tmp_path):
+    conn = state.connect(tmp_path / "pattern-report.db")
+    def resolved(ticker, pattern, result):
+        record_feature_sample(conn, ticker, {
+            "observation_allowed": True, "observed_at": 1_800_000_000,
+            "candlestick_context": {"market": {"by_timeframe": {
+                "1": {"patterns": [pattern]},
+            }}},
+        }, "2026-12-01T00:00:00+00:00")
+        assert resolve_feature_sample(conn, ticker, result)
+
+    resolved("DOWN-CONT", "downtrend_continuation", "no")
+    resolved("FALSE-UP", "false_breakout_up", "no")
+    resolved("DOJI", "doji", "yes")
+    report = market_feature_report(conn)["candlestick_learning"]
+    assert report["1m:downtrend_continuation"]["directional_hit_rate"] == 1.0
+    assert report["1m:false_breakout_up"]["directional_hit_rate"] == 1.0
+    doji = report["1m:doji"]
+    assert doji["samples"] == 1
+    assert doji["directional_samples"] == 0
+    assert doji["directional_hit_rate"] is None
+    conn.close()
 
 
 def test_feature_samples_persist_and_get_labeled_once(tmp_path):
