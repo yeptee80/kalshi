@@ -124,6 +124,18 @@ def test_shadow_exit_cost_stress_and_expiry_grid_are_reported(tmp_path):
     conn.close()
 
 
+def test_shadow_market_category_is_inferred_after_scan_cache_eviction(tmp_path):
+    conn = state.connect(tmp_path / "shadow-category-inference.db")
+    signal = Signal("KXNCAAMBGAME-TEST", "yes", 1, 0.7, strategy="sport-shadow")
+    record_shadow_signal(conn, signal, 0.5, observed_at=dt.datetime.now(dt.UTC))
+    settle_shadow_trades(conn, signal.ticker, "yes")
+
+    report = shadow_research_report(conn)
+
+    assert report["market_specific_shadow"][0]["category"] == "Sports"
+    conn.close()
+
+
 @pytest.mark.asyncio
 async def test_shadow_only_market_is_resolved_without_a_real_position(tmp_path):
     conn = state.connect(tmp_path / "shadow-settle.db")
