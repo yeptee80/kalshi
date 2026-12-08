@@ -14,6 +14,7 @@ QUICK_EXIT_NET = 0.05
 TRAIL_ACTIVATION_NET = 0.20
 TRAIL_GIVEBACK_NET = 0.05
 MIN_TRAIL_EXIT_NET = 0.01
+SHADOW_EXIT_SLIPPAGE_PER_CONTRACT = 0.01
 
 
 def record_shadow_signal(
@@ -167,8 +168,11 @@ def shadow_research_report(conn: sqlite3.Connection) -> dict:
     """
     rows = conn.execute(
         "SELECT t.id,t.strategy,t.ticker,t.side,t.entry_price,t.entry_fee,t.hold_pnl,"
-        "t.market_result,t.signal_bucket,t.created_at,COALESCE(NULLIF(m.event_ticker,''),t.ticker) event_key "
+        "t.quick_exit_pnl,t.trailing_exit_pnl,t.market_result,t.signal_bucket,t.created_at,"
+        "t.market_close_time,COALESCE(NULLIF(m.event_ticker,''),t.ticker) event_key,"
+        "COALESCE(NULLIF(s.category,''),'unknown') category "
         "FROM bot_shadow_trades t LEFT JOIN markets m ON m.ticker=t.ticker "
+        "LEFT JOIN bot_market_scan_state s ON s.ticker=t.ticker "
         "WHERE t.status='settled' AND t.market_result IN ('yes','no') "
         "AND t.hold_pnl IS NOT NULL AND t.entry_price IS NOT NULL "
         "ORDER BY t.created_at,t.signal_bucket,t.id"
@@ -205,7 +209,68 @@ def shadow_research_report(conn: sqlite3.Connection) -> dict:
         per_strategy.setdefault(strategy, []).append(row)
     strategy_report = []
     for strategy, sample_rows in sorted(per_strategy.items()):
-        strategy_report.append({"strategy": strategy, **summarize(sample_rows)})
+        exit_metrics = {}
+        for method, column in (("hold_to_settlement", "hold_pnl"),
+                               ("quick_exit", "quick_exit_pnl"),
+                               ("trailing_exit", "trailing_exit_pnl")):
+            values = [float(row[column]) for row in sample_rows if row[column] is not None]
+            exit_metrics[method] = {
+                "samples": len(values),
+                "net_after_fees": round(sum(values), 4),
+                "mean_net_after_fees": round(sum(values) / len(values), 6) if values else None,
+                "wins": sum(value > 0 for value in values),
+                "losses": sum(value < 0 for value in values),
+                # Shadow exit quotes use executable best bid/ask and both taker
+                # fees; subtract one more tick on the exit to stress unmodeled
+                # queue position and depth slippage.
+                "net_after_fees_and_1c_exit_slippage": round(
+                    sum(values) - len(values) * SHADOW_EXIT_SLIPPAGE_PER_CONTRACT, 4),
+            }
+        strategy_report.append({"strategy": strategy, **summarize(sample_rows),
+                                "exit_methods": exit_metrics})
+
+    # Replay the actual settled expiry_convergence shadow observations using
+    # only information available at the recorded entry. Each event contributes
+    # its first observation, avoiding repeated-minute/sibling-market inflation.
+    expiry_rows = per_strategy.get("expiry_convergence", [])
+    expiry_grid = []
+    for min_price, max_price, max_hours in (
+        (0.90, 0.985, 6.0), (0.93, 0.985, 6.0), (0.95, 0.985, 6.0),
+        (0.90, 0.985, 3.0), (0.90, 0.985, 1.0),
+    ):
+        eligible = []
+        for row in expiry_rows:
+            try:
+                entry_at = dt.datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+                close_at = dt.datetime.fromisoformat(str(row["market_close_time"]).replace("Z", "+00:00"))
+                hours_left = (close_at - entry_at).total_seconds() / 3600.0
+            except (TypeError, ValueError, AttributeError):
+                continue
+            price = float(row["entry_price"])
+            if min_price <= price <= max_price and 0 <= hours_left <= max_hours:
+                eligible.append(row)
+        net = sum(float(row["hold_pnl"]) for row in eligible)
+        expiry_grid.append({
+            "entry_price_min": min_price, "entry_price_max": max_price,
+            "hours_to_close_max": max_hours, "events": len(eligible),
+            "wins": sum(float(row["hold_pnl"]) > 0 for row in eligible),
+            "losses": sum(float(row["hold_pnl"]) < 0 for row in eligible),
+            "net_after_entry_fees": round(net, 4),
+            "net_after_entry_fees_and_1c_entry_slippage": round(
+                net - len(eligible) * 0.01, 4),
+        })
+
+    market_specific: dict[tuple[str, str], list] = {}
+    for (strategy, _event), row in strategy_event_first.items():
+        market_specific.setdefault((strategy, str(row["category"] or "unknown")), []).append(row)
+    market_report = []
+    for (strategy, category), sample_rows in sorted(market_specific.items()):
+        values = [float(row["hold_pnl"]) for row in sample_rows]
+        market_report.append({"strategy": strategy, "category": category,
+                              "events": len(values), "hold_net_after_fees": round(sum(values), 4),
+                              "mean_net_after_fees": round(sum(values) / len(values), 6),
+                              "wins": sum(value > 0 for value in values),
+                              "losses": sum(value < 0 for value in values)})
     return {
         "raw_observations": len(rows),
         "deduplicated_events": len(event_first),
@@ -213,4 +278,10 @@ def shadow_research_report(conn: sqlite3.Connection) -> dict:
         "deduplicated_hold_net": sum(float(row["hold_pnl"]) for row in event_first.values()),
         "market_implied_brier": summarize(list(event_first.values()))["market_implied_brier"],
         "strategies": strategy_report,
+        "market_specific_shadow": market_report,
+        "expiry_convergence_backtest": {
+            "source": "settled expiry_convergence shadow rows; first row per event",
+            "execution_cost_note": "reported P/L includes recorded entry taker fees; stress adds 1 cent per contract at entry; historical depth beyond top quote is unavailable",
+            "grid": expiry_grid,
+        },
     }

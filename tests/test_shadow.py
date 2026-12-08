@@ -92,6 +92,38 @@ def test_shadow_research_deduplicates_repeated_contracts_by_event(tmp_path):
     conn.close()
 
 
+def test_shadow_exit_cost_stress_and_expiry_grid_are_reported(tmp_path):
+    conn = state.connect(tmp_path / "shadow-costs.db")
+    closed = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    opened = closed - dt.timedelta(minutes=30)
+    conn.execute(
+        "INSERT INTO markets(ticker,event_ticker,status,result) VALUES(?,?,?,?)",
+        ("KXEXPIRY", "EXPIRY-EVENT", "settled", "yes"),
+    )
+    signal = Signal("KXEXPIRY", "yes", 1, 0.98, strategy="expiry_convergence")
+    record_shadow_signal(conn, signal, 0.94, observed_at=opened)
+    settle_shadow_trades(conn, "KXEXPIRY", "yes", market_close_time=closed.isoformat())
+    conn.execute(
+        "INSERT INTO bot_market_scan_state(ticker,category,first_seen_at,last_discovered_at,updated_at) "
+        "VALUES('KXEXPIRY','Crypto',0,0,0)"
+    )
+    conn.execute("UPDATE bot_shadow_trades SET quick_exit_pnl=0.03,trailing_exit_pnl=0.06")
+    conn.commit()
+
+    report = shadow_research_report(conn)
+    expiry = report["expiry_convergence_backtest"]["grid"][0]
+    exits = report["strategies"][0]["exit_methods"]
+
+    assert expiry["events"] == 1
+    assert expiry["net_after_entry_fees_and_1c_entry_slippage"] == pytest.approx(
+        expiry["net_after_entry_fees"] - 0.01
+    )
+    assert exits["quick_exit"]["net_after_fees_and_1c_exit_slippage"] == pytest.approx(0.02)
+    assert exits["trailing_exit"]["net_after_fees_and_1c_exit_slippage"] == pytest.approx(0.05)
+    assert report["market_specific_shadow"][0]["category"] == "Crypto"
+    conn.close()
+
+
 @pytest.mark.asyncio
 async def test_shadow_only_market_is_resolved_without_a_real_position(tmp_path):
     conn = state.connect(tmp_path / "shadow-settle.db")

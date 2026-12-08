@@ -89,6 +89,36 @@ def test_competition_sizes_to_visible_liquidity_before_rejecting(tmp_path):
     conn.close()
 
 
+def test_leaderboard_groups_rejections_by_strategy_and_reason(tmp_path):
+    conn = state.connect(tmp_path / "competition-rejection-breakdown.db")
+    arena = CompetitionArena(conn)
+    decisions = [
+        ("original_champion", "A", 1, "uncertainty margin leaves too little expected net edge", "cross_market_candles"),
+        ("original_champion", "B", 0, "fees and slippage erase estimated edge", "cross_market_candles"),
+        ("original_champion", "C", 1, "fees and slippage erase estimated edge", "sportsbook_consensus"),
+    ]
+    for idx, (engine, ticker, side, reason, strategy) in enumerate(decisions):
+        conn.execute(
+            "INSERT INTO bot_competition_decisions"
+            "(engine,ticker,time_bucket,side,strategy,allowed,reason,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (engine, ticker, idx, "yes", strategy, 0, reason, "2026-12-07T00:00:00+00:00"),
+        )
+    conn.commit()
+
+    leaderboard = arena.leaderboard({})
+    breakdown = leaderboard["original_champion"]["rejection_reasons_by_strategy"]
+
+    assert breakdown["cross_market_candles"] == [
+        {"reason": "fees and slippage erase estimated edge", "count": 1},
+        {"reason": "uncertainty margin leaves too little expected net edge", "count": 1},
+    ]
+    assert breakdown["sportsbook_consensus"] == [
+        {"reason": "fees and slippage erase estimated edge", "count": 1},
+    ]
+    conn.close()
+
+
 def test_same_shared_market_feed_and_both_entry_quotes_reach_every_engine(tmp_path):
     conn = state.connect(tmp_path / "competition-shared-feed.db")
     arena = CompetitionArena(conn)
