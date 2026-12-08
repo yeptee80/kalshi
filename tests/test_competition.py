@@ -211,6 +211,58 @@ def test_unfiltered_experiment_tests_rejected_signals_without_touching_bot_cash(
     conn.close()
 
 
+def test_champion_and_technical_research_sets_expand_without_changing_adaptive(tmp_path):
+    sets = CompetitionArena.strategy_sets([PositiveEdge()])
+    assert {item.name for item in sets["original_champion"]} >= {
+        "test_positive_edge", "cross_market_candles", "perception_gap", "tail_seller",
+    }
+    assert {item.name for item in sets["technical_quant"]} >= {
+        "cross_market_candles", "expiry_convergence", "long_horizon_carry", "theta_harvest",
+    }
+    assert {item.name for item in sets["adaptive_intelligence"]} == {
+        "perception_gap", "sports_devig", "options_rv",
+    }
+
+
+def test_both_engines_run_isolated_candle_book_and_probability_experiments(tmp_path):
+    conn = state.connect(tmp_path / "competition-independent-research.db")
+    arena = CompetitionArena(conn)
+    candidate = market()
+    candidate.meta["_paper_intelligence"] = {
+        "depth_imbalance": 0.6,
+        "candle_bullish_score": 0.8,
+        "candle_bearish_score": 0.1,
+        "active_model_yes_probability": 0.85,
+    }
+    book = Book(bids=[(0.35, 20)], asks=[(0.36, 20)])
+    before = {row[0]: row[1] for row in conn.execute(
+        "SELECT engine,cash FROM bot_competition_accounts"
+    )}
+    report = arena.run([candidate], {candidate.ticker: book}, Context(), [], {})
+    after = {row[0]: row[1] for row in conn.execute(
+        "SELECT engine,cash FROM bot_competition_accounts"
+    )}
+
+    assert before == after
+    assert report["engines"]["original_champion"]["unfiltered_shadow_executable"] >= 6
+    assert report["engines"]["technical_quant"]["unfiltered_shadow_executable"] >= 6
+    for engine in ("original_champion", "technical_quant"):
+        strategies = {row[0] for row in conn.execute(
+            "SELECT DISTINCT strategy FROM bot_competition_experiments WHERE engine=?", (engine,)
+        )}
+        assert {
+            "experiment_order_book_imbalance",
+            "experiment_candlestick_reversal",
+            "experiment_probability_model",
+        } <= strategies
+        sides = {row[0] for row in conn.execute(
+            "SELECT DISTINCT side FROM bot_competition_experiments WHERE engine=?", (engine,)
+        )}
+        assert sides == {"yes", "no"}
+    assert conn.execute("SELECT COUNT(*) FROM bot_competition_trades").fetchone()[0] == 0
+    conn.close()
+
+
 def test_shadow_exits_apply_fees_slippage_and_resolve_rejected_opportunities(tmp_path):
     conn = state.connect(tmp_path / "competition-shadow-exits.db")
     arena = CompetitionArena(conn)
