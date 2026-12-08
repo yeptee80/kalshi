@@ -21,6 +21,11 @@ from collections import Counter
 from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.execution.decision_review import review_candidate
 from kalshi_bot.execution.intelligence import predict_yes
+from kalshi_bot.execution.technical_memory import (
+    MIN_SHADOW_EDGE as TECHNICAL_MEMORY_MIN_EDGE,
+    TechnicalQuantMemory,
+    river_memory_strategy_signal,
+)
 from kalshi_bot.execution.util import Book, market_close_time, now_iso
 from kalshi_bot.strategies import STRATEGIES
 from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
@@ -216,6 +221,15 @@ class _ProbabilityModelExperiment(Strategy):
         return [Signal(state.ticker, "yes", 1, probability,
                        reason="shadow precomputed model probability; both sides scored",
                        strategy=self.name)]
+
+
+class _TechnicalQuantMemoryExperiment(Strategy):
+    """Technical Quant-only, resolved-outcome River model shadow strategy."""
+    name = "experiment_technical_quant_river_memory"
+
+    def generate_signals(self, state: MarketState, ctx: Context) -> list[Signal]:
+        signal = river_memory_strategy_signal(state, TECHNICAL_MEMORY_MIN_EDGE)
+        return [signal] if signal is not None else []
 
 
 def _duration(state: MarketState) -> str:
@@ -465,7 +479,8 @@ class CompetitionArena:
         result = {
             "original_champion": original + copy.deepcopy(common),
             "adaptive_intelligence": copy.deepcopy(filtered["adaptive_intelligence"]),
-            "technical_quant": technical + copy.deepcopy(common),
+            "technical_quant": technical + copy.deepcopy(common)
+            + [_TechnicalQuantMemoryExperiment()],
             # Shadow observations let Master evaluate every candidate family
             # independently; they never count as its validation trades.
             "master_brain": copy.deepcopy(filtered.get("master_brain", [])),
@@ -1061,7 +1076,7 @@ class CompetitionArena:
         )
         return status
 
-    def _experiment_report(self) -> dict:
+    def _experiment_report(self, technical_memory: dict | None = None) -> dict:
         performance = {}
         for row in self.conn.execute(
             "WITH resolved AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY engine,strategy,category,"
@@ -1218,6 +1233,7 @@ class CompetitionArena:
                 "adaptive_matched_exit_comparison": paired_exits.get("adaptive_intelligence", {}),
                 "paired_exit_comparison_by_engine": paired_exits,
                 "entry_timing_comparison_by_engine": entry_timing,
+                "technical_quant_learning": technical_memory or {},
                 "adaptive_exit_activation": "disabled; comparison is shadow-only"}
 
     def run(self, states: list[MarketState], books: dict[str, Book], context: Context,
@@ -1237,6 +1253,8 @@ class CompetitionArena:
                             for name in (strategy.name,)})
             sets["master_brain"] = [STRATEGIES[name]() for name in names if name in STRATEGIES]
         unfiltered_sets = self.experimental_strategy_sets(sets)
+        technical_memory = TechnicalQuantMemory(self.conn)
+        technical_memory_report = technical_memory.build(now_iso())
         approved_master = set(self._master_validated())
         summary = {engine: {"signals": 0, "entries": 0, "rejected": 0,
                             "reason_counts": Counter(), "paused_after_loss_streak": {},
@@ -1271,11 +1289,37 @@ class CompetitionArena:
                 book = books.get(market.ticker)
                 if book is None or market.meta.get("_paper_position_only"):
                     continue
+                research_market = market
+                if engine == "technical_quant":
+                    # Feed only Technical Quant's shadow model a forecast built
+                    # from outcomes resolved before this cycle. The benchmark
+                    # bots and every funded entry path see the original object.
+                    research_market = copy.copy(market)
+                    research_market.meta = dict(market.meta)
+                    research_features = dict(market.meta.get("_paper_intelligence") or {})
+                    fair_yes = research_features.get("active_model_yes_probability")
+                    if fair_yes is None:
+                        fair_yes = market.mid if market.mid is not None else 0.5
+                    fair_yes = min(0.99, max(0.01, float(fair_yes)))
+                    entry_quote = _entry_price(book, "yes")
+                    context_snapshot = _shadow_exit_context(
+                        market, book, "yes", fair_yes,
+                        entry_quote if entry_quote is not None else fair_yes,
+                    )
+                    memory_probability = technical_memory.predict_yes(
+                        fair_yes, market.mid, context_snapshot, _market_category(market),
+                    )
+                    research_features["technical_quant_river_probability"] = memory_probability
+                    validation = technical_memory_report["walk_forward_validation"]
+                    research_features["technical_quant_river_validation"] = (
+                        "passed" if validation["validated"] else "exploratory_unvalidated"
+                    )
+                    research_market.meta["_paper_intelligence"] = research_features
                 for sig, fair, _ in self._candidates(
-                    engine, market, book, unfiltered_sets[engine], ctx, active_model,
+                    engine, research_market, book, unfiltered_sets[engine], ctx, active_model,
                     approved_master, None, use_learning=False, relax_strategy_filters=True,
                 ):
-                    unfiltered_proposals.append((market, book, sig, fair))
+                    unfiltered_proposals.append((research_market, book, sig, fair))
                 for sig, fair, model_probability in self._candidates(
                     engine, market, book, sets[engine], ctx, active_model, approved_master,
                     summary[engine]["candlestick_effects"],
@@ -1450,7 +1494,7 @@ class CompetitionArena:
                 "engines": {name: {**item, "reason_counts": dict(item["reason_counts"])}
                             for name, item in summary.items()},
                 "shared_market_feed": shared_feed,
-                "unfiltered_shadow": self._experiment_report(),
+                "unfiltered_shadow": self._experiment_report(technical_memory_report),
                 "leaderboard": self.leaderboard(books, shared_feed)}
 
     def leaderboard(self, books: dict[str, Book], shared_feed: dict | None = None) -> dict:

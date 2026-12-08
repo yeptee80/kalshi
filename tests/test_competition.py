@@ -482,6 +482,85 @@ def test_all_bot_exit_variants_share_shadow_path_and_record_reasons(tmp_path):
     conn.close()
 
 
+def test_technical_river_memory_is_technical_only_and_walk_forward(tmp_path):
+    conn = state.connect(tmp_path / "technical-river-memory.db")
+    arena = CompetitionArena(conn)
+    for index in range(60):
+        ticker = f"KXTECH-MEM-{index}"
+        result = "yes" if index % 2 else "no"
+        momentum = 1.0 if result == "yes" else -1.0
+        conn.execute(
+            "INSERT INTO markets(ticker,event_ticker,result) VALUES(?,?,?)",
+            (ticker, f"TECH-MEM-EVENT-{index}", result),
+        )
+        conn.execute(
+            "INSERT INTO bot_competition_experiments"
+            "(engine,ticker,side,strategy,category,event_ticker,time_bucket,raw_fair_value_yes,"
+            "learned_fair_value_yes,entry_quote,entry_fill_price,entry_fee,entry_slippage,"
+            "visible_contracts,filtered_reason,market_result,status,created_at,resolved_at,"
+            "entry_context_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("technical_quant", ticker, "yes", "experiment_probability_model", "Crypto",
+             f"TECH-MEM-EVENT-{index}", index, 0.5, 0.5, 0.5, 0.51, 0.01, 0.01, 20,
+             "fees and slippage erase estimated edge", result, "settled",
+             f"2026-01-{(index % 28) + 1:02}T00:00:00+00:00",
+             f"2026-01-{(index % 28) + 1:02}T00:01:00+00:00",
+             __import__("json").dumps({"quote_mid": 0.5, "momentum_3": momentum,
+                                       "momentum_10": momentum, "side": "yes"})),
+        )
+    # A settled row from another engine and a future-resolution Technical row
+    # must not leak into the model's available training sample.
+    for engine, ticker, resolved in (
+        ("adaptive_intelligence", "KXOTHER-MEM", "2026-01-01T00:01:00+00:00"),
+        ("technical_quant", "KXFUTURE-MEM", "2999-01-01T00:01:00+00:00"),
+    ):
+        conn.execute(
+            "INSERT INTO bot_competition_experiments"
+            "(engine,ticker,side,strategy,category,event_ticker,time_bucket,raw_fair_value_yes,"
+            "learned_fair_value_yes,entry_quote,entry_fill_price,entry_fee,entry_slippage,"
+            "visible_contracts,filtered_reason,market_result,status,created_at,resolved_at,"
+            "entry_context_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (engine, ticker, "yes", "experiment_probability_model", "Crypto", ticker, 0,
+             0.99, 0.99, 0.5, 0.51, 0.01, 0.01, 20, "eligible", "yes", "settled",
+             "2026-01-01T00:00:00+00:00", resolved, '{"quote_mid":0.5}'),
+        )
+    conn.commit()
+
+    candidate = market()
+    candidate.meta["_paper_intelligence"] = {
+        "active_model_yes_probability": 0.5, "momentum_3": 1.0, "momentum_10": 1.0,
+    }
+    report = arena.run([candidate], {"KXTEST-EVENT": Book(
+        bids=[(0.35, 20)], asks=[(0.36, 20)],
+    )}, Context(), [], {})
+    memory = report["unfiltered_shadow"]["technical_quant_learning"]
+    validation = memory["walk_forward_validation"]
+    assert validation["independent_events"] == 60
+    assert validation["train_events"] == 42
+    assert validation["holdout_events"] == 18
+    assert memory["actual_entry_path_changed"] is False
+    assert memory["forward_shadow_predictions"] == "shadow_validated"
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine='technical_quant' "
+        "AND strategy='experiment_technical_quant_river_memory'"
+    ).fetchone()[0] >= 1
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE strategy="
+        "'experiment_technical_quant_river_memory'"
+    ).fetchone()[0] == 0
+    # All competitor accounts and live trade paths remain unaffected by this
+    # shadow-only learner; the added model is not among other bots' variants.
+    filtered = arena.strategy_sets([])
+    experimental = arena.experimental_strategy_sets(filtered)
+    assert "experiment_technical_quant_river_memory" in {
+        strategy.name for strategy in experimental["technical_quant"]
+    }
+    for engine in ("original_champion", "adaptive_intelligence", "master_brain"):
+        assert "experiment_technical_quant_river_memory" not in {
+            strategy.name for strategy in experimental[engine]
+        }
+    conn.close()
+
+
 def test_rejected_opportunities_calibrate_only_their_own_engine(tmp_path):
     conn = state.connect(tmp_path / "competition-rejected-learning.db")
     arena = CompetitionArena(conn)
