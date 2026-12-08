@@ -827,4 +827,80 @@ class CompetitionArena:
             report[engine] = {
                 "equity": round(equity, 4), "realized_net": round(float(account[1]), 4),
                 "unrealized_net_estimate": round(equity - float(account[0]) - float(account[1]), 4),
-                "feeswç~6¶‰žËkºwµç@Àè(€€€€€€€€€€€€€€€€€€€É•ÑÕÉ¸(€€€€€€€€€€€•á•ÁÐY…±Õ•ÉÉ½Èè(€€€€€€€€€€€€€€€Á…ÍÌ(€€€€€€€ÕÉÍ½È€ô9½¹”(€€€€€€€Á…•Ì€ô€À(€€€€€€€ÕÁ‘…Ñ•€ô€À(€€€€€€€Ý¡¥±”Á…•Ì€ð€Ôè(€€€€€€€€€€€ÑÉäè(€€€€€€€€€€€€€€€É•ÍÁ½¹Í”€ô…Ý…¥ÐÍ•±˜¹±¥•¹Ð¹•Ñ}µÕ±Ñ¥Ù…É¥…Ñ•}•Ù•¹ÑÌ (€€€€€€€€€€€€€€€€€€€Ý¥Ñ¡}¹•ÍÑ•‘}µ…É­•ÑÌõQÉÕ”°±¥µ¥ÐôÈÀÀ°ÕÉÍ½ÈõÕÉÍ½È°(€€€€€€€€€€€€€€€€¤(€€€€€€€€€€€•á•ÁÐá•ÁÑ¥½¸è(€€€€€€€€€€€€€€€±½œ¹•á•ÁÑ¥½¸ ‰±¥ÍÑ•½µ‰¼µ…É­•ÐÉ•™É•Í ™…¥±•ˆ¤(€€€€€€€€€€€€€€€É•ÑÕÉ¸(€€€€€€€€€€€•Ù•¹ÑÌ€ôÉ•ÍÁ½¹Í”¹•Ð ‰•Ù•¹ÑÌˆ¤½Èmt(€€€€€€€€€€€½‰Í•ÉÙ•€ô¹½Ü¹¥Í½™½Éµ…Ð ¤(€€€€€€€€€€€™½È•Ù•¹Ð¥¸•Ù•¹ÑÌè(€€€€€€€€€€€€€€€™½Èµ…É­•Ð¥¸•Ù•¹Ð¹•Ð ‰µ…É­•ÑÌˆ¤½Èmtè(€€€€€€€€€€€€€€€€€€€Í•±•Ñ•€ôµ…É­•Ð¹•Ð ‰µÙ•}Í•±•Ñ•‘}±•Ìˆ¤½Èmt(€€€€€€€€€€€€€€€€€€€¹½Éµ…±¥é•€ômt(€€€€€€€€€€€€€€€€€€€™½È±•œ¥¸Í•±•Ñ•è(€€€€€€€€€€€€€€€€€€€€€€€Ñ¥­•È€ô±•œ¹•Ð ‰µ…É­•Ñ}Ñ¥­•Èˆ¤½È±•œ¹•Ð ‰Ñ¥­•Èˆ¤(€€€€€€€€€€€€€€€€€€€€€€€Í¥‘”€ôÍÑÈ¡±•œ¹•Ð ‰Í¥‘”ˆ¤½È€ˆˆ¤¹±½Ý•È ¤(€€€€€€€€€€€€€€€€€€€€€€€¥˜Ñ¥­•È…¹Í¥‘”¥¸€ ‰å•Ìˆ°€‰¹¼ˆ¤è(€€€€€€€€€€€€€€€€€€€€€€€€€€€¹½Éµ…±¥é•¹…ÁÁ•¹¡ì‰µ…É­•Ñ}Ñ¥­•ÈˆèÑ¥­•È°€‰Í¥‘”ˆèÍ¥‘•ô¤(€€€€€€€€€€€€€€€€€€€¥˜±•¸¡¹½Éµ…±¥é•¤€ð€È½È¹½Ðµ…É­•Ð¹•Ð ‰Ñ¥­•Èˆ¤è(€€€€€€€€€€€€€€€€€€€€€€€½¹Ñ¥¹Õ”(€€€€€€€€€€€€€€€€€€€¹½Éµ…±¥é•¹Í½ÉÐ¡­•äõ±…µ‰‘„¥Ñ•´è€¡¥Ñ•µl‰µ…É­•Ñ}Ñ¥­•È‰t°¥Ñ•µl‰Í¥‘”‰t¤¤(€€€€€€€€€€€€€€€€€€€å•Í}‰¥€ô‘½±±…ÉÌ¡µ…É­•Ð¹•Ð ‰å•Í}‰¥‘}‘½±±…ÉÌˆ°µ…É­•Ð¹•Ð ‰å•Í}‰¥ˆ¤¤¤(€€€€€€€€€€€€€€€€€€€å•Í}…Í¬€ô‘½±±…ÉÌ¡µ…É­•Ð¹•Ð ‰å•Í}…Í­}‘½±±…ÉÌˆ°µ…É­•Ð¹•Ð ‰å•Í}…Í¬ˆ¤¤¤(€€€€€€€€€€€€€€€€€€€Í•±˜¹½¹¸¹•á•ÕÑ” (€€€€€€€€€€€€€€€€€€€€€€€€‰%9MIP%9Q<‰½Ñ}­…±Í¡¥}½µ‰½}µ…É­•ÑÌ¡Ñ¥­•È±Í•±•Ñ•‘}±•Í}©Í½¸±å•Í}‰¥±å•Í}…Í¬±ÕÁ‘…Ñ•‘}…Ð¤€ˆ(€€€€€€€€€€€€€€€€€€€€€€€€‰Y1UL ü°ü°ü°ü°ü¤=8=91%P¡Ñ¥­•È¤<UAQMP€ˆ(€€€€€€€€€€€€€€€€€€€€€€€€‰Í•±•Ñ•‘}±•Í}©Í½¸õ•á±Õ‘•¹Í•±•Ñ•‘}±•Í}©Í½¸±å•Í}‰¥õ•á±Õ‘•¹å•Í}‰¥°ˆ(€€€€€€€€€€€€€€€€€€€€€€€€‰å•Í}…Í¬õ•á±Õ‘•¹å•Í}…Í¬±ÕÁ‘…Ñ•‘}…Ðõ•á±Õ‘•¹ÕÁ‘…Ñ•‘}…Ðˆ°(€€€€€€€€€€€€€€€€€€€€€€€€¡µ…É­•Ñl‰Ñ¥­•È‰t°©Í½¸¹‘ÕµÁÌ¡¹½Éµ…±¥é•°Í•Á…É…Ñ½ÉÌô ˆ°ˆ°€ˆèˆ¤¤°å•Í}‰¥°å•Í}…Í¬°½‰Í•ÉÙ•¤°(€€€€€€€€€€€€€€€€€€€€¤(€€€€€€€€€€€€€€€€€€€ÕÁ‘…Ñ•€¬ô€Ä(€€€€€€€€€€€Á…•Ì€¬ô€Ä(€€€€€€€€€€€ÕÉÍ½È€ôÉ•ÍÁ½¹Í”¹•Ð ‰ÕÉÍ½Èˆ¤(€€€€€€€€€€€¥˜¹½ÐÕÉÍ½È½È¹½Ð•Ù•¹ÑÌè(€€€€€€€€€€€€€€€‰É•…¬(€€€€€€€ÍÑ…Ñ”¹Í•Ñ}ÍÑ…ÑÕÌ¡Í•±˜¹½¹¸°€‰±¥ÍÑ•‘}½µ‰½}±…ÍÑ}É•™É•Í ˆ°¹½Ü¹¥Í½™½Éµ…Ð ¤¤(€€€€€€€ÍÑ…Ñ”¹Í•Ñ}ÍÑ…ÑÕÌ¡Í•±˜¹½¹¸°€‰±¥ÍÑ•‘}½µ‰½}µ…É­•ÑÍ}Í••¸ˆ°ÍÑÈ¡ÕÁ‘…Ñ•¤¤(€€€€€€€Í•±˜¹½¹¸¹½µµ¥Ð ¤(()‘•˜}˜¡Ù…±Õ”¤€´ø™±½…Ðð9½¹”è(€€€ÑÉäè(€€€€€€€É•ÑÕÉ¸€ (€€€€€€€€€€€™±½…Ð¡Ù…±Õ”¤(€€€€€€€€€€€¥˜Ù…±Õ”¥Ì¹½Ð9½¹”(€€€€€€€€€€€•±Í”9½¹”(€€€€€€€€¤(€€€•á•ÁÐ€¡QåÁ•ÉÉ½È°Y…±Õ•ÉÉ½È¤è(€€€€€€€É•ÑÕÉ¸9½¹”(()‘•˜‰Õ¥± (€€€…ÉÌè…ÉÁ…ÉÍ”¹9…µ•ÍÁ…”°(€€€Í•ÑÑ¥¹ÌèM•ÑÑ¥¹Ì°(¤€´øá•ÕÑ¥½¹¹¥¹”è(€€€µ½‘”€ô…ÉÌ¹µ½‘”½ÈÍ•ÑÑ¥¹Ì¹ÑÉ…‘¥¹}µ½‘”¹Ù…±Õ”((€€€¥˜µ½‘”€„ô€‰Á…Á•Èˆè(€€€€€€€É…¥Í”IÕ¹Ñ¥µ•ÉÉ½È (€€€€€€€€€€€€‰IUMèÑ¡¥Ì•¹¥¹”ÍÕÁÁ½ÉÑÌ€ˆ(€€€€€€€€€€€€‰Á…Á•ÈÑÉ…‘¥¹œ½¹±äˆ(€€€€€€€€¤((€€€€ŒMÑ…ÉÑÕÀ¥ÌÉ•…µ½¹±äÕ¹Ñ¥°‘…Ñ…‰…Í”¥¹Ñ•É¥Ñä°Á…Á•È…½Õ¹Ñ¥¹œ°…¹(€€€€Œµ¥¹¥µÕ´™É•”µÍÁ…”¡•­ÌÁ…ÍÌ¸I•Á±…•µ•¹Ð½½µÁ…Ñ¥½¸¥Ì…¸•áÁ±¥¥Ð(€€€€Œ½™™±¥¹”½Á•É…Ñ¥½¸…¹¥Ì¹•Ù•ÈÉÕ¸…ÌÁ…ÉÐ½˜…¸…ÕÑ½µ…Ñ¥ŒÉ•ÍÑ…ÉÐ¸(€€€ÍÑ½É…”¹ÍÑ…ÉÑÕÁ}¡•…±Ñ¡}¡•¬¡	}AQ ¤(€€€½¹¸€ôÍÑ…Ñ”¹½¹¹•Ð ¤((€€€€ŒAÕ‰±¥Œµ…É­•Ð‘…Ñ„½¹±ä¸9¼A$É•‘•¹Ñ¥…±Ì¸(€€€±¥•¹Ð€ô-…±Í¡¥±¥•¹Ð¡‰…Í•}ÕÉ°õAI=}	M¤((€€€•á•ÕÑ½È€ôA…Á•Éá•ÕÑ½È (€€€€€€€±¥•¹Ð°(€€€€€€€½¹¸°(€€€€€€€ÍÑ…ÉÑ¥¹}…Í õ…ÉÌ¹‰…¹­É½±°°(€€€€¤((€€€ÍÑÉ…Ñ•¥•Ì€ôl(€€€€€€€MQIQ%Mm¹…µ•t ¤(€€€€€€€™½È¹…µ”¥¸…ÉÌ¹ÍÑÉ…Ñ•¥•Ì(€€€t((€€€Í…¹}Í•É¥•Ì€ô±¥ÍÐ¡‘¥Ð¹™É½µ­•åÌ¡l©…ÉÌ¹Í•É¥•Ì°€‰UQ<‰t¤¤((€€€É•ÑÕÉ¸á•ÕÑ¥½¹¹¥¹” (€€€€€€€Í•ÑÑ¥¹ÌõÍ•ÑÑ¥¹Ì°(€€€€€€€µ½‘”ô‰Á…Á•Èˆ°(€€€€€€€ÍÑÉ…Ñ•¥•ÌõÍÑÉ…Ñ•¥•Ì°(€€€€€€€Í•É¥•ÌõÍ…¹}Í•É¥•Ì°(€€€€€€€±¥•¹Ðõ±¥•¹Ð°(€€€€€€€•á•ÕÑ½Èõ•á•ÕÑ½È°(€€€€€€€½¹¸õ½¹¸°(€€€€€€€¥¹Ñ•ÉÙ…°õ…ÉÌ¹¥¹Ñ•ÉÙ…°°(€€€€€€€‰…¹­É½±°õ…ÉÌ¹‰…¹­É½±°°(€€€€¤(()‘•˜µ…¥¸ ¤€´ø9½¹”è(€€€±½¥¹œ¹‰…Í¥½¹™¥œ (€€€€€€€±•Ù•°õ±½¥¹œ¹%9<°(€€€€€€€™½Éµ…Ðô (€€€€€€€€€€€€ˆ”¡…ÍÑ¥µ”¥Ì€”¡±•Ù•±¹…µ”¥Ì€ˆ(€€€€€€€€€€€€ˆ”¡¹…µ”¥Ì€”¡µ•ÍÍ…”¥Ìˆ(€€€€€€€€¤°(€€€€¤((€€€Á…ÉÍ•È€ô…ÉÁ…ÉÍ”¹ÉÕµ•¹ÑA…ÉÍ•È (€€€€€€€‘•ÍÉ¥ÁÑ¥½¸ô‰-…±Í¡¤Á…Á•ÈµÑÉ…‘¥¹œ•¹¥¹”ˆ(€€€€¤((€€€Á…ÉÍ•È¹…‘‘}…ÉÕµ•¹Ð (€€€€€€€€ˆ´µµ½‘”ˆ°(€€€€€€€¡½¥•Ìõl‰Á…Á•È‰t°(€€€€€€€‘•™…Õ±Ðô‰Á…Á•Èˆ°(€€€€¤((€€€Á…ÉÍ•È¹…‘‘}…ÉÕµ•¹Ð (€€€€€€€€ˆ´µÍÑÉ…Ñ•¥•Ìˆ°(€€€€€€€¹…ÉÌôˆ¬ˆ°(€€€€€€€‘•™…Õ±ÐõU1Q}MQIQ%L°(€€€€€€€¡½¥•ÌõÍ½ÉÑ•¡MQIQ%L¤°(€€€€¤((€€€Á…ÉÍ•È¹…‘‘}…ÉÕµ•¹Ð (€€€€€€€€ˆ´µÍ•É¥•Ìˆ°(€€€€€€€¹…ÉÌôˆ¬ˆ°(€€€€€€€‘•™…Õ±ÐõU1Q}MI%L°(€€€€¤((€€€Á…ÉÍ•È¹…‘‘}…ÉÕµ•¹Ð (€€€€€€€€ˆ´µ¥¹Ñ•ÉÙ…°ˆ°(€€€€€€€ÑåÁ”õ™±½…Ð°(€€€€€€€‘•™…Õ±ÐôØÀ¸À°(€€€€¤((€€€Á…ÉÍ•È¹…‘‘}…ÉÕµ•¹Ð (€€€€€€€€ˆ´µ‰…¹­É½±°ˆ°(€€€€€€€ÑåÁ”õ™±½…Ð°(€€€€€€€‘•™…Õ±ÐôÄÀÀÀ¸À°(€€€€¤((€€€Á…ÉÍ•È¹…‘‘}…ÉÕµ•¹Ð (€€€€€€€€ˆ´µ‘ÕÉ…Ñ¥½¸ˆ°(€€€€€€€ÑåÁ”õ™±½…Ð°(€€€€€€€‘•™…Õ±Ðõ9½¹”°(€€€€¤((€€€…ÉÌ€ôÁ…ÉÍ•È¹Á…ÉÍ•}…ÉÌ ¤((€€€Í•ÑÑ¥¹Ì€ô•Ñ}Í•ÑÑ¥¹Ì ¤(€€€•¹¥¹”€ô‰Õ¥±¡…ÉÌ°Í•ÑÑ¥¹Ì¤((€€€…Íå¹Œ‘•˜}ÉÕ¸ ¤€´ø9½¹”è(€€€€€€€ÑÉäè(€€€€€€€€€€€…Ý…¥Ð•¹¥¹”¹ÉÕ¸ (€€€€€€€€€€€€€€€µ…á}Í•½¹‘Ìõ…ÉÌ¹‘ÕÉ…Ñ¥½¸(€€€€€€€€€€€€¤(€€€€€€€™¥¹…±±äè(€€€€€€€€€€€…Ý…¥Ð•¹¥¹”¹±¥•¹Ð¹…±½Í” ¤(€€€€€€€€€€€•¹¥¹”¹½¹¸¹±½Í” ¤((€€€…Íå¹¥¼¹ÉÕ¸¡}ÉÕ¸ ¤¤(()¥˜}}¹…µ•}|€ôô€‰}}µ…¥¹}|ˆè(€€€µ…¥¸ ¤
+                "fees_paid": round(float(account[2]), 4), "open_exposure": round(exposure, 4),
+                "open_exposure_limit": round(open_exposure_limit, 4),
+                "exposure_within_current_limit": exposure <= open_exposure_limit + 1e-8,
+                "shared_market_feed": shared_feed or {},
+                "trailing_positions_activated": int(trailing[0] or 0),
+                "trailing_open_positions": int(trailing[1] or 0),
+                "trailing_exits_completed": int(trailing[2] or 0),
+                "open_positions": int(self.conn.execute(
+                    "SELECT COUNT(*) FROM bot_competition_trades WHERE engine=? AND status='open'",
+                    (engine,),
+                ).fetchone()[0]),
+                "closed_trades": int(completed[0] or 0), "wins": int(completed[1] or 0),
+                "losses": int(completed[2] or 0), "average_win": completed[3],
+                "average_loss": completed[4],
+                "profit_factor": (float(completed[5] or 0) / float(completed[6])
+                                  if completed[6] else None),
+                "max_drawdown_from_realized_path": self._max_drawdown(engine),
+                "daily_net": daily, "weekly_net": weekly, "monthly_net": monthly,
+                "rejected_decisions": int(decisions[1] or 0),
+                "decision_count": int(decisions[0] or 0),
+                "yes_opportunities_evaluated": int(decisions[2] or 0),
+                "no_opportunities_evaluated": int(decisions[3] or 0),
+                "unique_markets_evaluated": int(decisions[4] or 0),
+                "settled_predictions": len(brier_rows), "prediction_accuracy": accuracy,
+                "prediction_brier": model_brier, "market_implied_brier": market_brier,
+                "learning_improvement_brier": learning_improvement,
+                "performance_by_category": by_category,
+                "performance_by_duration": by_duration,
+                "strategy_performance": strategy_results,
+                "strategy_probability_learning": probability_learning,
+                "strategy_validation_results": {
+                    name: {"closed_trades": value["closed"], "net_pnl_after_fees": value["net_pnl"],
+                           "wins": value["wins"], "losses": value["losses"],
+                           "master_eligible": name in self._master_validated()}
+                    for name, value in strategy_results.items()
+                },
+                "missed_profitable_opportunities": missed_profitable,
+                "recurring_rejection_reasons": recurring,
+                "rejection_reasons_by_strategy": rejection_by_strategy,
+                "master_training_not_promoted_without_20_positive_distinct_markets": True,
+            }
+        return report
+
+    def _pnl_groups(self, engine: str, key: str) -> dict:
+        # key is an internal allowlisted column name.
+        if key not in {"category", "duration_bucket", "strategy"}:
+            return {}
+        return {
+            str(row[0]): {"closed": int(row[1] or 0), "net_pnl": round(float(row[2] or 0), 4),
+                          "wins": int(row[3] or 0), "losses": int(row[4] or 0)}
+            for row in self.conn.execute(
+                f"SELECT {key},COUNT(*),SUM(realized_net),SUM(realized_net>0),SUM(realized_net<0) "
+                "FROM bot_competition_trades WHERE engine=? AND status='closed' GROUP BY " + key,
+                (engine,),
+            )
+        }
+
+    def _period_net(self, engine: str, days: int) -> float:
+        return float(self.conn.execute(
+            "SELECT COALESCE(SUM(realized_net),0) FROM bot_competition_trades "
+            "WHERE engine=? AND status='closed' AND closed_at>=datetime('now',?)",
+            (engine, f"-{int(days)} days"),
+        ).fetchone()[0])
+
+    def _max_drawdown(self, engine: str) -> float:
+        rows = self.conn.execute(
+            "SELECT realized_net FROM bot_competition_trades WHERE engine=? AND status='closed' "
+            "ORDER BY closed_at,id", (engine,),
+        )
+        equity = peak = STARTING_CASH
+        worst = 0.0
+        for (net,) in rows:
+            equity += float(net or 0.0)
+            peak = max(peak, equity)
+            worst = max(worst, (peak - equity) / peak if peak else 0.0)
+        return round(worst, 6)
+
