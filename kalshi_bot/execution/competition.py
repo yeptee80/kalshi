@@ -1150,13 +1150,13 @@ class CompetitionArena:
                           "signal_invalidation", "adaptive_trailing")]
         selects = [
             "SELECT engine,strategy,category,COALESCE(NULLIF(event_ticker,''),ticker) event_key,"
-            f"'{name}' method,{value_sql} exit_net,hold_net,created_at,id "
+            f"ticker,side,'{name}' method,{value_sql} exit_net,hold_net,created_at,id "
             "FROM bot_competition_experiments WHERE status='settled'"
             for name, value_sql in variant_sql
         ]
         for row in self.conn.execute(
             "WITH choices AS (" + " UNION ALL ".join(selects) + "), ranked AS ("
-            "SELECT *,ROW_NUMBER() OVER (PARTITION BY engine,strategy,category,method,event_key "
+            "SELECT *,ROW_NUMBER() OVER (PARTITION BY engine,strategy,category,method,event_key,ticker,side "
             "ORDER BY created_at,id) AS event_rank FROM choices WHERE exit_net IS NOT NULL) "
             "SELECT engine,strategy,category,method,COUNT(*),AVG(exit_net),AVG(hold_net),"
             "AVG(exit_net-hold_net),SUM(exit_net),SUM(hold_net) FROM ranked WHERE event_rank=1 "

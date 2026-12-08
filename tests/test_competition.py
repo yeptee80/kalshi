@@ -468,9 +468,9 @@ def test_all_bot_exit_variants_share_shadow_path_and_record_reasons(tmp_path):
         assert variants["signal_invalidation"]["reason"] == "model_probability_fell_at_least_10_points"
         paired = report["unfiltered_shadow"]["paired_exit_comparison_by_engine"][engine][
             "test_weak_edge"]["Other"]
-        assert paired["fixed_10c"]["same_opportunity_samples"] == 1
-        assert paired["fixed_20c"]["same_opportunity_samples"] == 1
-        assert paired["dynamic_stop"]["same_opportunity_samples"] == 1
+        assert paired["fixed_10c"]["same_opportunity_samples"] == 2
+        assert paired["fixed_20c"]["same_opportunity_samples"] == 2
+        assert paired["dynamic_stop"]["same_opportunity_samples"] == 2
         timing = report["unfiltered_shadow"]["entry_timing_comparison_by_engine"][engine][
             "test_weak_edge"]["Other"]
         assert timing["same_event_side_samples"] == 2
