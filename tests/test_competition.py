@@ -306,6 +306,8 @@ def test_competition_trailing_activation_and_reversal_are_reported(tmp_path):
     report = arena.leaderboard({})["original_champion"]
     assert report["trailing_positions_activated"] == 1
     assert report["trailing_exits_completed"] == 1
+    assert report["returns_by_exit_type"]["trailing_exit"]["closed_trades"] == 1
+    assert report["returns_by_exit_type"]["trailing_exit"]["net_pnl_after_fees"] > 0
     conn.close()
 
 
