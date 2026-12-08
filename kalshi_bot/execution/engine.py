@@ -1734,7 +1734,8 @@ class ExecutionEngine:
                 "missed_profitable_opportunities": score.get("missed_profitable_opportunities"),
                 "filtered_performance_by_category": score.get("performance_by_requested_category"),
                 "recent_trade_records": score.get("recent_trade_records"),
-                "unfiltered_shadow_activity": {
+                "unfiltered_shadow_activity": {\n                    "mode": "isolated one-contract shadow; no bot balance or actual order path",
+                    "mode": "isolated one-contract shadow; no bot balance or actual order path",
                     "signals": activity.get("unfiltered_shadow_signals"),
                     "executable": activity.get("unfiltered_shadow_executable"),
                     "blocked": activity.get("unfiltered_shadow_blocked"),
