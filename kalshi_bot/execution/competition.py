@@ -64,6 +64,29 @@ def _exit_price(book: Book, side: str) -> float | None:
     return 1.0 - book.best_ask if book.best_ask is not None else None
 
 
+def _market_category(market: MarketState) -> str:
+    """Use persisted category metadata, then infer a broad audit label by series."""
+    raw = str(market.meta.get("_paper_category") or market.meta.get("category") or "").strip()
+    if raw and raw.lower() not in {"other", "unknown", "uncategorized"}:
+        return raw
+    series = str(market.meta.get("series_ticker") or market.ticker.split("-", 1)[0]).upper()
+    if series.startswith((
+        "KXNBA", "KXNFL", "KXMLB", "KXNHL", "KXWNBA", "KXNCAAB", "KXNCAAM",
+        "KXNCAAF", "KXATP", "KXWTA", "KXUFC", "KXMMA", "KXEPL", "KXMLS",
+        "KXSOCCER", "KXCRICKET", "KXTENNIS",
+    )):
+        return "Sports"
+    if series.startswith(("KXBTC", "KXETH", "KXSOL", "KXZEC", "KXDOGE", "KXXRP", "KXADA")):
+        return "Crypto"
+    if series.startswith(("KXHIGH", "KXLOW", "KXWEATHER", "KXRAIN", "KXSNOW", "KXHURRICANE")):
+        return "Climate and Weather"
+    if series.startswith(("KXGOLD", "KXSILVER", "KXWTI", "KXOIL", "KXNG")):
+        return "Commodities"
+    if series.startswith(("KXSP", "KXNASDAQ", "KXDOW", "KXRUSSELL", "KXINX", "KXSTOCK")):
+        return "Financials"
+    return raw or "Other"
+
+
 class CompetitionArena:
     """Four separately funded virtual traders; the account has paper only."""
 
@@ -346,8 +369,7 @@ class CompetitionArena:
             no_quote = _entry_price(book, "no") is not None
             if not (yes_quote or no_quote):
                 continue
-            category = str(market.meta.get("_paper_category") or
-                           market.meta.get("category") or "Other")
+            category = _market_category(market)
             feed[str(market.ticker)] = (category, yes_quote, no_quote)
         category_counts = Counter(row[0] for row in feed.values())
         tickers = sorted(feed)
@@ -678,7 +700,7 @@ class CompetitionArena:
                             "duration_bucket,event_ticker,fair_value_yes,entry_market_yes,close_time,opened_at,status) "
                             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open')",
                             (engine, market.ticker, sig.side, contracts, price, fee, sig.strategy,
-                             str(market.meta.get("_paper_category") or market.meta.get("category") or "Other"),
+                             _market_category(market),
                              _duration(market), str(market.meta.get("event_ticker") or ""), fair,
                              (book.best_bid + book.best_ask) / 2
                              if book.best_bid is not None and book.best_ask is not None else None,

@@ -93,9 +93,11 @@ def test_same_shared_market_feed_and_both_entry_quotes_reach_every_engine(tmp_pa
     conn = state.connect(tmp_path / "competition-shared-feed.db")
     arena = CompetitionArena(conn)
     first = market()
+    first.meta.update({"series_ticker": "KXBTC15M", "_paper_category": "Other"})
     second = MarketState(
-        ticker="KXTEST-SECOND", ts=first.ts, yes_bid=0.40, yes_ask=0.41, last=0.40,
-        volume=20, meta={**first.meta, "event_ticker": "KXTEST-SECOND"},
+        ticker="KXNBAGAME-SECOND", ts=first.ts, yes_bid=0.40, yes_ask=0.41, last=0.40,
+        volume=20, meta={"series_ticker": "KXNBAGAME", "_paper_category": "Other",
+                         "event_ticker": "KXNBAGAME-SECOND"},
     )
     books = {
         first.ticker: Book(bids=[(0.35, 20)], asks=[(0.36, 20)]),
@@ -107,6 +109,7 @@ def test_same_shared_market_feed_and_both_entry_quotes_reach_every_engine(tmp_pa
     assert feed["unique_markets"] == 2
     assert feed["yes_entry_quotes"] == feed["no_entry_quotes"] == 2
     assert feed["both_sides_quoted"] == 2
+    assert feed["categories"] == {"Crypto": 1, "Sports": 1}
     for engine in ENGINES:
         assert report["leaderboard"][engine]["shared_market_feed"] == feed
     # The shared quote summary is aggregate-only and does not inflate durable rows.
