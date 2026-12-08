@@ -877,1218 +877,502 @@ class ExecutionEngine:
             "daily_completed_trades": len(daily_outcomes),
             "daily_wins": sum(float(row["realized_pnl"]) > 0 for row in daily_outcomes),
             "daily_losses": sum(float(row["realized_pnl"]) < 0 for row in daily_outcomes),
-            "completed_trades": len(outcomes),
-            "wins": wins,
-            "losses": losses,
-            "win_rate": wins / len(outcomes) if outcomes else None,
-            "maximum_drawdown_fraction": max_drawdown,
-            "average_trade_duration_seconds": sum(durations) / len(durations) if durations else None,
-            "duration_sample_count": len(durations),
-            "performance_by_strategy": by_strategy,
-            "performance_by_market": by_market,
-            "performance_by_market_category": by_category,
-            "performance_by_entry_price_range": by_entry_price,
-            "exit_method_counts": exit_method,
-            "close_timing": self._close_timing_counts(day),
-            "shadow_strategy_results": shadow,
-            "shadow_performance_by_entry_price_range": shadow_entry_ranges,
-            "settlement_status": settlement_progress,
-            "learning": {
-                "market_model": diagnostics.get("adaptive_model", {}),
-                "strategy_learning": diagnostics.get("learning", {}),
-                "exit_learning": diagnostics.get("exit_learning", {}),
-                "activation_requires_out_of_sample_improvement": True,
-            },
-            "accounting": {
-                "reconciliation_difference": accounting.get("cash_reconciliation_difference"),
-                "accounting_halt": state.get_status(self.conn, "paper_accounting_halt", "on"),
-                "risk_halt": state.get_status(self.conn, "kill_switch", "off"),
-                "risk_limits": diagnostics.get("risk_limits", {}),
-                "open_positions": accounting.get("open_position_count", 0),
-            },
-            "data_coverage": {
-                "markets": diagnostics.get("markets", 0),
-                "orderbooks": diagnostics.get("books", 0),
-                "market_data_quality": diagnostics.get("market_data_quality", {}),
-                "source_health": health,
-                "errors": diagnostics.get("orderbook_failures", {}),
-                "feature_samples": diagnostics.get("feature_coverage", {}),
-            },
-            "processing": {
-                "cycle_seconds": diagnostics.get("cycle_duration_seconds"),
-                "position_monitor": diagnostics.get("position_monitor", {}),
-                "api_request_stats": diagnostics.get("api_request_stats", {}),
-            },
-        }
-
-    def _close_timing_counts(self, day: str | None = None) -> dict:
-        """Count actual early-close outcome events and expiration settlements."""
-        params = ()
-        early_filter = "mode='paper' AND (outcome LIKE '%trailing_exit%' OR outcome LIKE '%quick_exit%')"
-        settle_filter = "mode='paper'"
-        if day:
-            early_filter = f"({early_filter}) AND substr(ts,1,10)=?"
-            settle_filter += " AND substr(ts,1,10)=?"
-            params = (day,)
-        early = self.conn.execute(
-            f"SELECT COUNT(*) FROM bot_trade_outcomes WHERE {early_filter}", params,
-        ).fetchone()[0]
-        settlements = self.conn.execute(
-            f"SELECT COUNT(*) FROM bot_settlements WHERE {settle_filter}", params,
-        ).fetchone()[0]
-        return {
-            "period_utc": day or "all_time",
-            "early_close_events": int(early),
-            "expiration_settlement_events": int(settlements),
-            "note": "Counts close events; partial exits and later settlement can both occur for one position.",
-        }
-
-    async def cycle(self) -> None:
-        # Reserve the shared Kalshi request lane for live positions, open orders,
-        # and this cycle's paper decisions. Background catalog work yields here.
-        self.client.discovery_paused = True
-        try:
-            await self._cycle_impl()
-        finally:
-            self.client.discovery_paused = False
-
-    async def _cycle_impl(self) -> None:
-        cycle_started = asyncio.get_running_loop().time()
-        self.risk.begin_cycle()
-        now = dt.datetime.now(dt.UTC)
-        book_budget_seconds = 30.0
-
-        state.set_status(
-            self.conn, "last_heartbeat", now_iso()
-        )
-        state.set_status(
-            self.conn, "engine_running", "true"
-        )
-        state.set_status(
-            self.conn, "mode", "paper"
-        )
-
-        # Rebuild runtime cash from the durable ledger on each trade cycle.
-        # The settlement worker runs independently and only exposes committed
-        # payouts here; no in-memory or uncommitted payout is trusted.
-        runtime_cash_before_recovery = float(self.executor.cash)
-        recovered_cash = state.recover_paper_cash(self.conn, self.settings.starting_balance)
-        if abs(runtime_cash_before_recovery - recovered_cash) >= 0.005:
-            recovery_reason = "runtime cash refreshed from committed ledger flows; reconciliation gate remains authoritative"
-            recovery_event = {
-                "at": now_iso(),
-                "runtime_cash_before": runtime_cash_before_recovery,
-                "ledger_cash_after": recovered_cash,
-                "difference": recovered_cash - runtime_cash_before_recovery,
-                "reason": recovery_reason,
-                "source": "committed paper cash ledger; no correction ledger row is written",
-            }
-            state.set_status(self.conn, "paper_cash_recovery_event", json.dumps(recovery_event, sort_keys=True))
-            recovery_count = int(state.get_status(self.conn, "paper_cash_recovery_count", "0") or 0) + 1
-            state.set_status(self.conn, "paper_cash_recovery_count", str(recovery_count))
-            log.warning(
-                "PAPER CASH RECONCILIATION event=%d before=%.2f after=%.2f delta=%+.2f "
-                "reason=%s",
-                recovery_count, runtime_cash_before_recovery, recovered_cash,
-                recovered_cash - runtime_cash_before_recovery, recovery_reason,
-            )
-        self.executor.cash = recovered_cash
-        _refresh_accounting_gate(self.conn, self.executor.cash)
-
-        # Trade from the latest persisted/cache snapshot. Discovery runs in its
-        # own task, so a full catalog scan can never gate this paper cycle.
-        positions = state.get_positions(self.conn, "paper")
-        resting = state.load_resting_orders(self.conn)
-        competition_tickers = self.competition.open_tickers()
-        required_tickers = (set(positions) | competition_tickers
-                            | {str(row.get("ticker")) for row in resting if row.get("ticker")})
-        markets = self.discovery.cycle_batch(required_tickers, limit=60)
-        markets = list({m["ticker"]: m for m in markets if m.get("ticker")}.values())
-        market_counts = Counter(
-            m.get("_paper_market_type", "other") for m in markets
-        )
-        selected_market_coverage = Counter(
-            f"{m.get('_paper_category') or m.get('category') or 'Other'}|"
-            f"{m.get('_paper_duration_bucket') or 'unknown'}"
-            for m in markets
-        )
-        state.set_status(
-            self.conn, "market_counts", json.dumps(dict(market_counts), sort_keys=True)
-        )
-        crypto_markets = [m for m in markets if any(
-            word in " ".join(str(m.get(k) or "") for k in ("ticker", "title", "subtitle", "yes_sub_title")).lower()
-            for word in ("btc", "bitcoin", "eth", "ethereum")
-        )]
-        crypto_15m = [m for m in crypto_markets if m.get("_paper_market_type") == "15_minute"]
-        log.info(
-            "paper scan batch: analyzed=%d types=%s crypto_analyzed=%d crypto_15m_analyzed=%d btc_eth_tickers=%s",
-            len(markets), dict(market_counts), len(crypto_markets), len(crypto_15m),
-            [m.get("ticker") for m in crypto_markets[:20]],
-        )
-        discovery_report = dict(self.discovery.report)
-        if discovery_report:
-            state.set_status(self.conn, "market_discovery_report",
-                             json.dumps(discovery_report, sort_keys=True))
-            log.info(
-                "MARKET DISCOVERY unique_discovered_last_iteration=%d rows_seen_last_iteration=%d "
-                "filtered_last_iteration=%d eligible_unique_last_iteration=%d eligible_cached=%d analyzed_batch=%d categories_cached=%s "
-                "types_cached=%s duration_cached=%s coverage_last_iteration=%s scan_age_coverage=%s "
-                "reasons=%s upcoming=%d newly_opened=%d",
-                discovery_report.get("total_discovered_last_iteration", 0),
-                discovery_report.get("rows_seen_last_iteration", 0),
-                discovery_report.get("filtered_last_iteration", 0),
-                discovery_report.get("eligible_last_iteration", 0),
-                discovery_report.get("eligible_cached_markets", 0), len(markets),
-                discovery_report.get("category_counts", {}),
-                discovery_report.get("market_type_counts", {}),
-                discovery_report.get("duration_counts", {}),
-                discovery_report.get("market_coverage_last_iteration", {}),
-                discovery_report.get("market_scan_coverage", {}),
-                discovery_report.get("last_scan_counts", {}),
-                discovery_report.get("upcoming_last_iteration", 0),
-                discovery_report.get("newly_opened_markets", 0),
-            )
-            state.set_status(
-                self.conn, "upcoming_market_count",
-                str(discovery_report.get("upcoming_markets", 0)),
-            )
-            state.set_status(
-                self.conn, "newly_opened_market_count",
-                str(discovery_report.get("newly_opened_markets", 0)),
-            )
-
-        # Read-only public exchange/cross-market data; no credentials or orders.
-        try:
-            external_status = await asyncio.wait_for(refresh_public_market_sources(self.conn), timeout=8.0)
-            if external_status.get("updated"):
-                log.info("external public data refresh: sources=%s history_bootstrap=%s",
-                         external_status.get("sources"), external_status.get("history_bootstrap", {}))
-        except Exception:
-            log.exception("external public data refresh failed; continuing paper scan")
-
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(self._refresh_listed_combo_markets(), timeout=5.0)
-        try:
-            combo_settlements = await asyncio.wait_for(
-                settle_simulated_combos(self.conn, self.client), timeout=5.0,
-            )
-            if combo_settlements["resolved_legs"]:
-                log.info("paper sports combos resolved: %s", combo_settlements)
-        except Exception:
-            log.exception("paper combo outcome observation failed")
-
-        # Optional sportsbook data. Budgeted requests are public GETs only and
-        # are skipped unless the user supplies their own API key.
-        if self.settings.odds_api_key:
-            try:
-                odds_status = await asyncio.wait_for(update_market_references(
-                    self.conn, self.settings.odds_api_key, markets,
-                    daily_credit_limit=self.settings.sports_odds_daily_credits,
-                ), timeout=8.0)
-                log.info(
-                    "sportsbook refresh: status=%s reason=%s sports_market_candidates=%d sports_requested=%d api_calls=%d "
-                    "matched_markets=%d credits_used_today=%s daily_credit_limit=%d",
-                    "updated" if odds_status.get("updated") else "skipped",
-                    odds_status.get("reason", "completed"),
-                    odds_status.get("sports_market_candidates", 0),
-                    len(odds_status.get("sports", [])),
-                    len(odds_status.get("requests", [])),
-                    odds_status.get("matched_markets", 0),
-                    odds_status.get("credits_used", "unknown"),
-                    self.settings.sports_odds_daily_credits,
-                )
-                self.conn.execute(
-                    "INSERT INTO bot_external_source_health(source,checked_at,status,detail) VALUES(?,?,?,?) "
-                    "ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,status=excluded.status,detail=excluded.detail",
-                    ("the_odds_api", now.isoformat(), "ok" if odds_status.get("updated") else "skipped",
-                     str(odds_status.get("reason") or f"matched {odds_status.get('matched_markets', 0)} markets")[:180]),
-                )
-                self.conn.commit()
-            except httpx.HTTPStatusError as exc:
-                # Never log request URLs: The Odds API key is passed as a query parameter.
-                log.error("sportsbook reference request failed: HTTP %s; key value redacted", exc.response.status_code)
-                state.set_status(self.conn, "sports_odds_last_refresh", now.isoformat())
-                self.conn.execute(
-                    "INSERT INTO bot_external_source_health(source,checked_at,status,detail) VALUES(?,?,?,?) "
-                    "ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,status=excluded.status,detail=excluded.detail",
-                    ("the_odds_api", now.isoformat(), "error", f"HTTP {exc.response.status_code}; key value redacted"),
-                )
-                self.conn.commit()
-            except Exception as exc:
-                log.error("sportsbook reference refresh failed (%s); continuing paper scan; details redacted", type(exc).__name__)
-                state.set_status(self.conn, "sports_odds_last_refresh", now.isoformat())
-                self.conn.execute(
-                    "INSERT INTO bot_external_source_health(source,checked_at,status,detail) VALUES(?,?,?,?) "
-                    "ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,status=excluded.status,detail=excluded.detail",
-                    ("the_odds_api", now.isoformat(), "error", "Provider request failed; see engine log"),
-                )
-                self.conn.commit()
-        else:
-            log.info("sportsbook refresh skipped: ODDS_API_KEY is not configured in the running service environment")
-
-        # Build market states from public orderbooks.
-        books: dict[str, Book] = {}
-        states: list[MarketState] = []
-        marks: dict[str, float] = {}
-        feature_quality_counts = Counter()
-        candlestick_coverage = Counter()
-        candlestick_pattern_counts = Counter()
-        underlying_candle_cache: dict[str, list[dict]] = {}
-        underlying_report_cache: dict[str, dict] = {}
-        # Keep the underlying feed audit independent from the current Kalshi
-        # market batch, which may contain no crypto contracts at all.
-        underlying_asset_reports = {}
-        for supported_asset in ("BTC", "ETH", "SOL", "ZEC"):
-            rows = _historical_crypto_candles(
-                self.conn, supported_asset, int(now.timestamp()), hours=24,
-            )
-            report = analyze_candles(rows, observed_at=now.timestamp())
-            underlying_candle_cache[supported_asset] = rows
-            underlying_report_cache[supported_asset] = report
-            by_timeframe = report.get("by_timeframe") or {}
-            underlying_asset_reports[supported_asset] = {
-                "minute_bars": len(rows),
-                "consensus_minute_bars": sum(bool(row.get("consensus")) for row in rows),
-                "last_candle_age_seconds": (max(0.0, now.timestamp() - float(rows[-1]["end_ts"]) - 60)
-                                             if rows else None),
-                "timeframes": {
-                    str(frame): int((by_timeframe.get(str(frame)) or {}).get("bar_count") or 0)
-                    for frame in (1, 5, 15, 60, 240)
-                },
-            }
-        active_model_raw = state.get_status(self.conn, "adaptive_market_model", "{}") or "{}"
-        try:
-            active_model = json.loads(active_model_raw)
-        except (TypeError, ValueError):
-            active_model = {}
-
-        book_failures = Counter()
-        market_book_unavailable = Counter()
-        analyzed_market_coverage = Counter()
-        skipped_books_budget = 0
-        books_started = asyncio.get_running_loop().time()
-        for market in markets:
-            ticker = market["ticker"]
-
-            # Protect the cycle's completion time. Required position/resting
-            # tickers are ordered first; remaining catalog candidates yield when
-            # the bounded quote window is exhausted.
-            if asyncio.get_running_loop().time() - books_started >= book_budget_seconds:
-                skipped_books_budget += 1
-                continue
-
-            try:
-                remaining_budget = max(
-                    0.25,
-                    book_budget_seconds - (asyncio.get_running_loop().time() - books_started),
-                )
-                book = parse_orderbook(await asyncio.wait_for(
-                    self.client.get_orderbook(ticker),
-                    timeout=min(ORDERBOOK_REQUEST_TIMEOUT_SECONDS, remaining_budget),
-                ))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                book_failures[type(exc).__name__] += 1
-                market_book_unavailable[
-                    f"{market.get('_paper_category') or market.get('category') or 'Other'}|"
-                    f"{market.get('_paper_duration_bucket') or 'unknown'}|{type(exc).__name__}"
-                ] += 1
-                log.warning(
-                    "paper orderbook unavailable for %s (%s)", ticker, type(exc).__name__,
-                )
-                continue
-
-            if book.empty:
-                market_book_unavailable[
-                    f"{market.get('_paper_category') or market.get('category') or 'Other'}|"
-                    f"{market.get('_paper_duration_bucket') or 'unknown'}|empty_orderbook"
-                ] += 1
-                continue
-
-            books[ticker] = book
-
-            position = positions.get(ticker)
-            if position:
-                # A long YES is liquidated at the YES bid; a long NO is
-                # liquidated at the NO bid, represented by 1 - YES ask.
-                liquidation_mark = book.best_bid if position["contracts"] > 0 else book.best_ask
-                if liquidation_mark is not None:
-                    marks[ticker] = liquidation_mark
-            elif book.best_bid is not None:
-                marks[ticker] = book.best_bid
-
-            if not self.storage_monitor.collection_throttled:
-                state.record_live_candle(
-                    self.conn, market, int(now.timestamp()),
-                    book.best_bid, book.best_ask,
-                )
-            recent_candles = state.recent_live_candles(
-                self.conn, int(now.timestamp()) - 4 * 3600, ticker=ticker,
-            ).get(ticker, [])
-            asset, spot = _fresh_crypto_spot(self.conn, market, int(now.timestamp()))
-            if asset and asset not in underlying_candle_cache:
-                underlying_candle_cache[asset] = _historical_crypto_candles(
-                    self.conn, asset, int(now.timestamp()), hours=24,
-                )
-                underlying_report_cache[asset] = analyze_candles(
-                    underlying_candle_cache[asset], observed_at=now.timestamp(),
-                )
-            underlying_candles = underlying_candle_cache.get(asset or "", [])
-            underlying_candle_report = underlying_report_cache.get(asset or "")
-            threshold = _contract_threshold(market)
-            try:
-                volume = float(market.get("volume_24h_fp") or market.get("volume_fp") or market.get("volume") or 0.0)
-            except (TypeError, ValueError):
-                volume = 0.0
-            features = extract_market_features(
-                book, recent_candles, observed_at=now.timestamp(), spot=spot,
-                market_volume=volume, threshold=threshold,
-                underlying_candles=underlying_candles,
-                underlying_candle_report=underlying_candle_report,
-                category=str(market.get("_paper_category") or market.get("category") or "unknown"),
-            )
-            if spot is not None and threshold is not None:
-                features["contract_threshold"] = threshold
-                features["spot_threshold_distance_pct"] = (spot - threshold) / threshold
-            features["underlying_asset"] = asset
-            features["active_model_yes_probability"] = predict_yes(active_model, features)
-            self.discovery.mark_analyzed(ticker, now.timestamp())
-            analyzed_market_coverage[
-                f"{market.get('_paper_category') or market.get('category') or 'Other'}|"
-                f"{market.get('_paper_duration_bucket') or 'unknown'}"
-            ] += 1
-            market["_paper_intelligence"] = features
-            feature_quality_counts[features["quality"]] += 1
-            candle_context = features.get("candlestick_context") or {}
-            candle_market = candle_context.get("market") or {}
-            candle_underlying = candle_context.get("underlying") or {}
-            candlestick_coverage["market_series"] += int(bool(candle_market.get("available")))
-            candlestick_coverage["underlying_series"] += int(bool(candle_underlying.get("available")))
-            for frame in candle_market.get("timeframes_minutes") or []:
-                candlestick_coverage[f"market_{frame}m"] += 1
-            for frame in candle_underlying.get("timeframes_minutes") or []:
-                candlestick_coverage[f"underlying_{frame}m"] += 1
-            for pattern in candle_market.get("patterns") or []:
-                candlestick_pattern_counts[pattern] += 1
-            if asset:
-                candle_rows = underlying_candle_cache.get(asset, [])
-                if candle_rows:
-                    candlestick_coverage[f"underlying_asset:{asset}"] = len(candle_rows)
-                    candlestick_coverage[f"underlying_consensus_bars:{asset}"] = sum(
-                        bool(row.get("consensus")) for row in candle_rows
-                    )
-                for frame in candle_underlying.get("timeframes_minutes") or []:
-                    bars = (candle_underlying.get("by_timeframe") or {}).get(str(frame), {})
-                    candlestick_coverage[f"underlying_{asset}_{frame}m"] = int(bars.get("bar_count") or 0)
-            if market_supports_learning_observation(market):
-                record_feature_sample(self.conn, ticker, features, now.isoformat(),
-                                      event_ticker=market.get("event_ticker"))
-            resolved_result = str(market.get("result") or "").lower()
-            if resolved_result in ("yes", "no", "void"):
-                resolve_feature_sample(self.conn, ticker, resolved_result)
-
-            if market.get("_paper_position_only") and ticker not in competition_tickers:
-                continue
-            states.append(
-                MarketState(
-                    ticker=ticker,
-                    ts=now,
-                    yes_bid=book.best_bid,
-                    yes_ask=book.best_ask,
-                    last=_f(
-                        market.get("last_price_dollars")
-                    ),
-                    volume=float(
-                        market.get("volume_fp")
-                        or market.get("volume")
-                        or 0
-                    ),
-                    open_interest=float(
-                        market.get("open_interest_fp")
-                        or market.get("open_interest")
-                        or 0
-                    ),
-                    meta=market,
-                )
-            )
-
-            observe_shadow_quotes(
-                self.conn, ticker, book.best_bid, book.best_ask,
-            )
-
-        # Keep the local rolling candle window small while retaining enough
-        # history for a 15-minute cross-market signal and crash recovery.
-        self.conn.execute(
-            "DELETE FROM bot_live_candles WHERE end_ts < ?",
-            (int(now.timestamp()) - 4 * 3600,),
-        )
-        self.conn.commit()
-
-        # Check existing simulated resting orders.
-        self.risk.refresh_expired_daily_halt()
-        killed = self.risk.kill_switch_on()
-
-        accounting_blocked = (state.get_status(self.conn, "paper_accounting_halt", "off") or "off").lower() in ("on", "true", "1")
-        if not killed and not accounting_blocked:
-            for fill in self.executor.check_resting(
-                books, active_tickers={m["ticker"] for m in markets}
-            ):
-                log.info(
-                    "paper resting fill: %s %s x%.1f",
-                    fill.ticker,
-                    fill.side,
-                    fill.contracts,
-                )
-
-        # Evaluate existing positions before opening new ones.
-        closed = self.executor.take_quick_profits(books)
-        for item in closed:
-            log.info("paper profit exit: %s estimated net=%.2f", item["ticker"], item["estimated_net_profit"])
-
-        # Update equity and daily P/L.
-        equity = self.executor.snapshot_equity(marks)
-        accounting_raw = state.get_status(self.conn, "paper_accounting_diagnostics", "{}") or "{}"
-        try:
-            accounting = json.loads(accounting_raw)
-            log.info(
-                "paper accounting audit: equity=%.2f cycle_delta=%+.2f cash=%.2f cash_delta=%+.2f "
-                "open_mark_delta=%+.2f open_positions=%d basis=%.2f marked=%.2f "
-                "unrealized_gross=%+.2f realized_net=%+.2f fees=%.2f shadow_hold_pnl=%+.2f "
-                "cash_reconciliation=%+.4f",
-                accounting.get("equity", equity),
-                accounting.get("equity_change_since_previous_snapshot") or 0.0,
-                accounting.get("cash", 0.0),
-                accounting.get("cash_change_since_previous_snapshot") or 0.0,
-                accounting.get("open_mark_change_since_previous_snapshot") or 0.0,
-                accounting.get("open_position_count", 0),
-                accounting.get("open_cost_basis", 0.0), accounting.get("open_marked_value", 0.0),
-                accounting.get("unrealized_gross_pnl", 0.0), accounting.get("realized_trade_net_pnl", 0.0),
-                accounting.get("fees_recorded_in_fills", 0.0),
-                accounting.get("shadow", {}).get("hold_pnl", 0.0),
-                accounting.get("cash_reconciliation_difference", 0.0),
-            )
-        except (TypeError, ValueError):
-            log.warning("paper accounting diagnostic unavailable; status row was malformed")
-
-        # Recheck after settlement/exit fills and before considering new signals.
-        _refresh_accounting_gate(self.conn, self.executor.cash)
-
-        day_start = state.equity_at_day_start(
-            self.conn,
-            "paper",
-            today_utc(),
-        )
-
-        daily_pnl = (
-            equity - day_start
-            if day_start is not None
-            else 0.0
-        )
-
-        state.set_status(
-            self.conn,
-            "daily_pnl",
-            f"{daily_pnl:.2f}",
-        )
-        daily_loss_threshold = -max(0.0, equity) * 0.10
-        state.set_status(self.conn, "daily_loss_limit_amount", f"{daily_loss_threshold:.2f}")
-        state.set_status(self.conn, "daily_loss_limit_basis_equity", f"{equity:.2f}")
-        try:
-            current_accounting = json.loads(
-                state.get_status(self.conn, "paper_accounting_diagnostics", "{}") or "{}"
-            )
-        except (TypeError, ValueError):
-            current_accounting = {}
-        if self.risk.clear_proven_stale_accounting_halt(
-            equity, daily_pnl, current_accounting,
-        ):
-            log.warning(
-                "cleared legacy daily-loss halt after proving same-day ledger mismatch caused a false breach; "
-                "equity=%.2f daily_pnl=%.2f limit=%.2f cash_reconciliation=%+.4f",
-                equity, daily_pnl, daily_loss_threshold,
-                current_accounting.get("cash_reconciliation_difference", 0.0),
-            )
-        # The stale-halt check is deliberately after live accounting and risk
-        # metrics are refreshed. A cleared switch can resume new paper signals
-        # this cycle; resting orders skipped earlier in the cycle wait until the
-        # next cycle, so no order is replayed as a side effect of recovery.
-        killed = self.risk.kill_switch_on()
-        if self.risk.kill_switch_on():
-            log.warning(
-                "paper kill switch remains on: reason=%s trigger_type=%s triggered_at=%s "
-                "daily_pnl=%.2f current_dynamic_threshold=%.2f halt_day=%s",
-                state.get_status(self.conn, "halt_reason", "") or "unspecified",
-                state.get_status(self.conn, "kill_switch_trigger_type", "unknown") or "unknown",
-                state.get_status(self.conn, "kill_switch_triggered_at", "unknown") or "unknown",
-                daily_pnl, daily_loss_threshold,
-                state.get_status(self.conn, "daily_loss_halt_day", "") or "",
-            )
-
-        # Update bankroll for dynamic position sizing.
-        self.risk.bankroll = equity
-
-        # Generate signals and simulate approved trades.
-        ctx = load_context(self.conn)
-
-        ctx.positions = {
-            ticker: position["contracts"]
-            for ticker, position in state.get_positions(
-                self.conn, "paper"
-            ).items()
-        }
-
-        n_signals = 0
-        n_acted = 0
-        n_shadow_signals = 0
-        risk_blocks = Counter()
-        no_signal_counts = Counter()
-
-        # Gather and rank paper opportunities before spending any remaining
-        # exposure. Score uses sourced strategy probabilities, current ask/bid,
-        # fee model, visible top-five liquidity, time-to-close, data quality,
-        # and validated strategy shrinkage. No probability is synthesized here.
-        ranked_signals = []
-        for market_state in states:
-            book = books.get(market_state.ticker)
-            if book is None:
-                continue
-            features = market_state.meta.get("_paper_intelligence") or {}
-            for strategy in self.strategies:
-                signals = strategy.generate_signals(market_state, ctx)
-                if not signals:
-                    no_signal_counts[strategy.name] += 1
-                for sig in signals:
-                    n_signals += 1
-                    independent_strategy_fair_value = min(0.99, max(0.01, float(sig.fair_value)))
-                    model_probability = predict_yes(
-                        active_model,
-                        {**features, "strategy_probability": independent_strategy_fair_value},
-                    )
-                    features["active_model_yes_probability"] = model_probability
-                    if model_probability is not None:
-                        sig.fair_value = min(0.99, max(0.01,
-                            0.80 * float(sig.fair_value) + 0.20 * float(model_probability)))
-                        sig.reason = (sig.reason + f" | validated_model_yes={float(model_probability):.4f}")[:500]
-                    market_quote = book.best_ask if sig.side == "yes" else book.best_bid
-                    side_price = market_quote if sig.side == "yes" else (1.0 - market_quote if market_quote is not None else None)
-                    probability = sig.fair_value if sig.side == "yes" else 1.0 - sig.fair_value
-                    edge = probability - side_price - taker_fee(side_price, 1.0) if side_price is not None else -1.0
-                    decision_review = review_candidate(
-                        side=sig.side,
-                        strategy_yes_probability=independent_strategy_fair_value,
-                        model_yes_probability=model_probability,
-                        book=book,
-                        requested_contracts=float(sig.contracts),
-                    )
-                    high_price_review = None
-                    model_entry_review = None
-                    if side_price is not None and model_probability is not None:
-                        model_side_probability = (
-                            model_probability if sig.side == "yes" else 1.0 - model_probability
-                        )
-                        model_entry_review = review_validated_model_entry(
-                            sig.side, side_price, model_side_probability,
-                        )
-                    if side_price is not None and side_price >= HIGH_PRICE_ENTRY_THRESHOLD:
-                        model_side_probability = (
-                            model_probability if sig.side == "yes"
-                            else (1.0 - model_probability if model_probability is not None else None)
-                        )
-                        high_price_review = review_high_price_entry(
-                            sig.side, side_price,
-                            independent_strategy_fair_value if sig.side == "yes" else 1.0 - independent_strategy_fair_value,
-                            model_side_probability,
-                        )
-                    depth_levels = book.asks if sig.side == "yes" else book.bids
-                    visible = sum(max(0.0, float(size)) for _, size in depth_levels[:5])
-                    liquidity_factor = min(1.0, visible / max(1.0, float(sig.contracts)))
-                    data_factor = 1.0 if features.get("entry_allowed") is True else 0.0
-                    try:
-                        hours = market_state.hours_to_close()
-                    except (TypeError, ValueError):
-                        hours = None
-                    time_factor = 0.75 if hours is None else 1.0 / (1.0 + max(0.0, hours - 24.0) / 24.0)
-                    learning = self.risk.learning(sig.strategy)
-                    risk_factor = float(learning.get("risk_multiplier", 1.0))
-                    decision_edge = float(decision_review.get("conservative_net_per_contract")
-                                          if decision_review.get("conservative_net_per_contract") is not None
-                                          else -1.0)
-                    priority = decision_edge * liquidity_factor * data_factor * time_factor * risk_factor
-                    ranked_signals.append((priority, decision_edge, liquidity_factor, time_factor, risk_factor,
-                                           high_price_review, model_entry_review, decision_review,
-                                           market_state, book, sig))
-
-        ranked_signals.sort(key=lambda row: row[0], reverse=True)
-        for priority, rank_edge, liquidity_factor, time_factor, risk_factor, high_price_review, model_entry_review, decision_review, market_state, book, sig in ranked_signals:
-            features = market_state.meta.get("_paper_intelligence") or {}
-            exec_price = book.best_ask if sig.side == "yes" else book.best_bid
-
-            acted = False
-            fill = None
-            decision_contracts = sig.contracts
-
-            if self.storage_monitor.observe()["entries_blocked"]:
-                reason = "storage protection active; new paper entries paused"
-
-            elif (
-                killed
-                or self.risk.kill_switch_on()
-            ):
-                reason = "kill_switch on"
-
-            elif (state.get_status(self.conn, "paper_accounting_halt", "off") or "off").lower() in ("on", "true", "1"):
-                reason = "accounting reconciliation halt"
-
-            elif exec_price is None:
-                reason = "no opposing liquidity"
-
-            elif high_price_review is not None and not high_price_review["allowed"]:
-                reason = (
-                    f"high-priced contract rejected: {high_price_review['reason']}; "
-                    f"expected_net={high_price_review['expected_net_per_contract']}; "
-                    f"upside={high_price_review['maximum_upside_after_fee']:.4f}; "
-                    f"downside={high_price_review['downside_risk_with_fee']:.4f}"
-                )
-
-            elif model_entry_review is not None and not model_entry_review["allowed"]:
-                reason = (
-                    "validated-model expected net after entry fee and slippage buffer below minimum; "
-                    f"expected_net={model_entry_review['expected_net_per_contract']:+.5f}; "
-                    f"probability={model_entry_review['probability']:.4f}; "
-                    f"price={model_entry_review['price']:.4f}; "
-                    f"fee={model_entry_review['entry_fee']:.4f}; "
-                    f"slippage_buffer={model_entry_review['slippage_buffer']:.4f}"
-                )
-
-            elif not decision_review["allowed"]:
-                reason = "independent quantitative review rejected: " + "; ".join(
-                    decision_review.get("failure_modes") or ["conservative net edge below threshold"]
-                )
-
-            elif not (features.get("entry_allowed") is True):
-                reason = "unreliable market data: " + ",".join(features.get("rejection_reasons") or ["unknown"])
-
-            elif ("candle" in sig.strategy and features.get("candle_age_seconds") is not None
-                  and float(features["candle_age_seconds"]) > 120):
-                reason = "stale candle data"
-
-            else:
-                decision = self.risk.check(
-                    sig, exec_price
-                )
-                reason = decision.reason
-                decision_contracts = decision.contracts
-
-                if decision.allowed:
-                    fill = await self.executor.execute(
-                        sig,
-                        decision.contracts,
-                        book,
-                    )
-                    acted = fill is not None
-                    if not acted:
-                        reason = "paper executor did not fill"
-
-            side_current_price = (
-                exec_price if sig.side == "yes" else
-                (1.0 - exec_price if exec_price is not None else None)
-            )
-            if fill is not None and not fill.resting:
-                entry_price = float(fill.price)
-                trade_fee = float(fill.fee)
-                decision_name = "filled"
-                contracts_for_log = float(fill.contracts)
-                net_for_log = -trade_fee
-            elif fill is not None and fill.resting:
-                entry_price = float(sig.limit_price if sig.side == "yes" else 1.0 - sig.limit_price)
-                trade_fee = taker_fee(entry_price, float(fill.contracts))
-                decision_name = "queued"
-                contracts_for_log = float(fill.contracts)
-                net_for_log = -trade_fee
-            else:
-                entry_price = side_current_price
-                trade_fee = taker_fee(entry_price, float(decision_contracts)) if entry_price is not None and decision_contracts else 0.0
-                decision_name = "blocked"
-                contracts_for_log = float(decision_contracts or sig.contracts)
-                net_for_log = -trade_fee if entry_price is not None else None
-            log.info(
-                "PAPER BUY decision=%s contract=%s category=%s name=%r side=%s contracts=%.2f "
-                "entry_price=%s current_price=%s exit_price=n/a fees=%s "
-                "net_pnl_after_fees=%s conservative_net_edge_per_contract=%+.5f liquidity_factor=%.3f "
-                "time_factor=%.3f learned_risk_factor=%.3f high_price_expected_net=%s "
-                "high_price_upside=%s high_price_downside=%s reason=%s",
-                decision_name, sig.ticker,
-                market_state.meta.get("_paper_category") or market_state.meta.get("category") or "unknown",
-                str(market_state.meta.get("title") or market_state.meta.get("subtitle") or sig.ticker)[:120],
-                sig.side, contracts_for_log,
-                f"{entry_price:.4f}" if entry_price is not None else "unavailable",
-                f"{side_current_price:.4f}" if side_current_price is not None else "unavailable",
-                f"{trade_fee:.4f}" if fill is not None and not fill.resting else f"estimated:{trade_fee:.4f}",
-                f"{net_for_log:+.4f}" if net_for_log is not None else "unavailable",
-                rank_edge, liquidity_factor, time_factor, risk_factor,
-                f"{high_price_review['expected_net_per_contract']:+.4f}"
-                if high_price_review and high_price_review["expected_net_per_contract"] is not None else "n/a",
-                f"{high_price_review['maximum_upside_after_fee']:.4f}" if high_price_review else "n/a",
-                f"{high_price_review['downside_risk_with_fee']:.4f}" if high_price_review else "n/a",
-                f"{sig.reason}; {reason}; independent_review={json.dumps(decision_review, sort_keys=True)}",
-            )
-
-            state.record_signal(
-                self.conn,
-                sig.strategy,
-                sig.ticker,
-                sig.side,
-                sig.contracts,
-                sig.fair_value,
-                exec_price,
-                (
-                    f"{sig.reason} "
-                    f"| risk: {reason}"
-                ),
-                acted,
-            )
-            shadow_entry_price = None
-            if exec_price is not None:
-                shadow_entry_price = exec_price if sig.side == "yes" else 1.0 - exec_price
-            if not acted:
-                risk_blocks[reason] += 1
-            n_shadow_signals += int(record_shadow_signal(
-                self.conn, sig, shadow_entry_price, observed_at=now,
-                acted=acted, skip_reason=reason,
-                market_context={**(market_state.meta.get("_paper_intelligence") or {}),
-                                "independent_decision_review": decision_review},
-            ))
-
-            n_acted += int(acted)
-        for market_state in states:
-            book = books.get(market_state.ticker)
-            if book is None:
-                continue
-
-            # Run every non-selected strategy as an independent paper-only
-            # shadow. It writes observations and never reaches the executor.
-            for strategy in self.shadow_strategies:
-                try:
-                    signals = strategy.generate_signals(market_state, ctx)
-                except Exception:
-                    log.exception("shadow strategy failed: %s", strategy.name)
-                    continue
-                if not signals:
-                    no_signal_counts[strategy.name] += 1
-                for sig in signals:
-                    entry_quote = book.best_ask if sig.side == "yes" else book.best_bid
-                    entry_price = (
-                        entry_quote if sig.side == "yes"
-                        else (1.0 - entry_quote if entry_quote is not None else None)
-                    )
-                    if record_shadow_signal(
-                        self.conn, sig, entry_price, observed_at=now,
-                        acted=False, skip_reason="parallel shadow only",
-                        market_context=market_state.meta.get("_paper_intelligence") or {},
-                    ):
-                        n_shadow_signals += 1
-
-        # Four isolated competitors share only the already-fetched market
-        # states and books. Their cash, fills and risk checks live in separate
-        # tables; this path cannot submit through the original paper executor.
-        competition_report = self.competition.run(
-            states, books, ctx, self.strategies, active_model,
-        )
-        competition_scores = competition_report.get("leaderboard", {})
-        competition_activity = competition_report.get("engines", {})
-        compact_competition = {}
-        for engine_name in ("original_champion", "adaptive_intelligence", "technical_quant", "master_brain"):
-            score = competition_scores.get(engine_name, {})
-            activity = competition_activity.get(engine_name, {})
-            compact_competition[engine_name] = {
-                "equity": score.get("equity"),
-                "realized_net": score.get("realized_net"),
-                "fees": score.get("fees_paid"),
-                "closed": score.get("closed_trades"),
-                "wins": score.get("wins"),
-                "losses": score.get("losses"),
-                "open": score.get("open_positions"),
-                "open_exposure": score.get("open_exposure"),
-                "open_exposure_limit": score.get("open_exposure_limit"),
-                "exposure_within_current_limit": score.get("exposure_within_current_limit"),
-                "signals": activity.get("signals"),
-                "entries": activity.get("entries"),
-                "rejected": activity.get("rejected"),
-                "paused_after_loss_streak": activity.get("paused_after_loss_streak"),
-                "candlestick_effects": activity.get("candlestick_effects"),
-                "trailing_positions_activated": score.get("trailing_positions_activated"),
-                "trailing_open_positions": score.get("trailing_open_positions"),
-                "trailing_exits_completed": score.get("trailing_exits_completed"),
-                "settled_predictions": score.get("settled_predictions"),
-                "yes_evaluated": score.get("yes_opportunities_evaluated"),
-                "no_evaluated": score.get("no_opportunities_evaluated"),
-                "unique_markets": score.get("unique_markets_evaluated"),
-                "rejection_reasons": score.get("recurring_rejection_reasons"),
-                "strategy_validation": score.get("strategy_validation_results"),
-                "missed_profitable_opportunities": score.get("missed_profitable_opportunities"),
-            }
-        log.info(
-            "PAPER COMPETITION paper_only=%s master_status=%s validated_strategies=%d "
-            "shared_market_feed=%s engines=%s",
-            bool(competition_report.get("paper_only")),
-            competition_report.get("master_status", "unknown"),
-            len(competition_report.get("master_validated_strategies", [])),
-            competition_report.get("shared_market_feed", {}),
-            compact_competition,
-        )
-
-        feature_coverage = market_feature_report(self.conn)
-        shadow_research = shadow_research_report(self.conn)
-        trade_audit = trade_outcome_audit(self.conn)
-        try:
-            training_status = json.loads(
-                state.get_status(self.conn, "adaptive_market_model_training", "{}") or "{}"
-            )
-        except (TypeError, ValueError):
-            training_status = {"status": "unavailable"}
-        model_samples = int(feature_coverage.get("resolved_training_markets", 0) or 0)
-        diagnostics = {
-            "cycle_number": self._cycle_number + 1,
-            "completed_at": now_iso(),
-            "cycle_duration_seconds": round(asyncio.get_running_loop().time() - cycle_started, 3),
-            "markets": len(markets),
-            "markets_selected_for_analysis": len(markets),
-            "eligible_markets_cached": int(self.discovery.report.get("eligible_cached_markets", len(self.discovery.market_cache))),
-            "markets_discovered_last_iteration": int(self.discovery.report.get("total_discovered_last_iteration", 0)),
-            "markets_filtered_last_iteration": int(self.discovery.report.get("filtered_last_iteration", 0)),
-            "market_categories_cached": self.discovery.report.get("category_counts", {}),
-            "market_duration_cached": self.discovery.report.get("duration_counts", {}),
-            "market_coverage": {
-                "discovery_last_iteration": self.discovery.report.get("market_coverage_last_iteration", {}),
-                "eligible_scan_ages": self.discovery.report.get("market_scan_coverage", {}),
-                "selected_this_cycle": dict(selected_market_coverage),
-                "analyzed_this_cycle": dict(analyzed_market_coverage),
-                "orderbook_unavailable_this_cycle": dict(market_book_unavailable),
-                "rejected_last_iteration": self.discovery.report.get("last_scan_counts", {}),
-            },
-            "opportunity_ranking": {
-                "method": "fee-adjusted strategy edge x visible liquidity x time-to-close x validated risk shrinkage",
-                "candidates": len(ranked_signals),
-                "top_candidates": [
-                    {"ticker": row[8].ticker, "strategy": row[10].strategy,
-                     "rank_score": round(float(row[0]), 6), "expected_net_edge_per_contract": round(float(row[1]), 6),
-                     "visible_liquidity_factor": round(float(row[2]), 4),
-                     "high_price_review": row[5], "validated_model_review": row[6],
-                     "independent_review": row[7]}
-                    for row in ranked_signals[:10]
-                ],
-            },
-            "books": len(books),
-            "orderbook_failures": dict(book_failures),
-            "books_skipped_cycle_budget": skipped_books_budget,
-            "market_data_quality": dict(feature_quality_counts),
-            "candlestick_analysis": {
-                "available_series": dict(candlestick_coverage),
-                "latest_market_patterns": dict(candlestick_pattern_counts),
-                "timeframes_minutes": [1, 5, 15, 60, 240],
-                "source_interval_minutes": 1,
-                "uses_completed_bars_only": True,
-                "external_underlying_by_asset": underlying_asset_reports,
-            },
-            "feature_coverage": feature_coverage,
-            "shadow_research": shadow_research,
-            "competition": competition_report,
-            "historical_trade_audit": trade_audit,
-            "adaptive_model": {
-                "active": bool(active_model.get("validated")),
-                "sample_count": active_model.get("sample_count", 0),
-                "available_training_samples": model_samples,
-                "minimum_samples": 100,
-                "training_progress": min(1.0, model_samples / 100.0),
-                "validation_brier": active_model.get("validation_brier"),
-                "training_status": training_status,
-            },
-            "close_timing": self._close_timing_counts(),
-            "position_monitor": dict(self.position_monitor_stats),
-            "discovery": dict(self.discovery.report),
-            "active_signals": n_signals,
-            "opportunities": n_signals + n_shadow_signals,
-            "paper_actions": n_acted,
-            "simulated_trades": n_acted,
-            "new_shadow_signals": n_shadow_signals,
-            "parallel_shadow_strategies": len(self.shadow_strategies),
-            "risk_block_reasons": dict(risk_blocks),
-            "no_signal_by_strategy": dict(no_signal_counts),
-            "learning": {
-                strategy.name: self.risk.learning(strategy.name)
-                for strategy in self.strategies + self.shadow_strategies
-            },
-            "exit_learning": {
-                strategy.name: state.exit_policy_learning(self.conn, strategy.name)
-                for strategy in self.strategies + self.shadow_strategies
-            },
-            "api_request_stats": dict(getattr(self.client, "request_stats", {})),
-            "risk_limits": {
-                "protected_reserve_rate": 0.20,
-                "per_trade_rate_of_available": 0.03,
-                "total_exposure_rate_of_available": 0.10,
-                "daily_loss_rate_of_equity": 0.10,
-            },
-        }
-        state.set_status(self.conn, "paper_cycle_diagnostics", json.dumps(diagnostics, sort_keys=True))
-        log.info(
-            "MARKET ANALYSIS selected_by_category_duration=%s analyzed_by_category_duration=%s "
-            "orderbook_unavailable=%s eligible_age_coverage=%s",
-            dict(selected_market_coverage), dict(analyzed_market_coverage),
-            dict(market_book_unavailable), self.discovery.report.get("market_scan_coverage", {}),
-        )
-        log.info(
-            "PAPER LEARNING samples=%d minimum=100 active=%s active_samples=%s "
-            "training_status=%s validation_brier=%s",
-            model_samples, diagnostics["adaptive_model"]["active"],
-            diagnostics["adaptive_model"]["sample_count"], training_status.get("status", "unknown"),
-            diagnostics["adaptive_model"]["validation_brier"],
-        )
-        log.info(
-            "CANDLE ANALYSIS market_series=%d underlying_series=%d coverage=%s patterns=%s "
-            "resolved_pattern_learning=%s",
-            candlestick_coverage.get("market_series", 0),
-            candlestick_coverage.get("underlying_series", 0),
-            {key: value for key, value in candlestick_coverage.items()
-             if key not in ("market_series", "underlying_series")},
-            dict(candlestick_pattern_counts),
-            feature_coverage.get("candlestick_learning", {}),
-        )
-        log.info("UNDERLYING CANDLE ANALYSIS by_asset=%s", underlying_asset_reports)
-        state.set_status(self.conn, "shadow_strategy_performance", json.dumps(shadow_performance(self.conn), sort_keys=True))
-        state.set_status(self.conn, "shadow_research_report", json.dumps(shadow_research, sort_keys=True))
-        state.set_status(self.conn, "competition_leaderboard", json.dumps(
-            competition_report.get("leaderboard", {}), sort_keys=True,
-        ))
-        state.set_status(self.conn, "competition_status", json.dumps(competition_report, sort_keys=True))
-        log.info(
-            "SHADOW RESEARCH raw_observations=%d raw_hold_net=%+.2f "
-            "deduplicated_events=%d deduplicated_hold_net=%+.2f market_implied_brier=%s",
-            shadow_research["raw_observations"], shadow_research["raw_hold_net"],
-            shadow_research["deduplicated_events"], shadow_research["deduplicated_hold_net"],
-            shadow_research["market_implied_brier"],
-        )
-        log.info(
-            "TRADE AUDIT trades=%d wins=%d losses=%d net_after_fees=%+.2f fees=%.2f "
-            "max_drawdown=%.2f market_implied_brier=%s loss_reasons=%s",
-            trade_audit["trades"], trade_audit["wins"], trade_audit["losses"],
-            trade_audit["net_after_fees"], trade_audit["fees"], trade_audit["max_drawdown"],
-            trade_audit["market_implied_brier"], trade_audit["loss_reasons"],
-        )
-        state.set_status(self.conn, "paper_trade_audit", json.dumps(trade_audit, sort_keys=True))
-        self._cycle_number += 1
-        state.set_status(self.conn, "paper_cycle_count", str(self._cycle_number))
-        state.set_status(self.conn, "paper_last_completed_cycle", json.dumps(diagnostics, sort_keys=True))
-        daily_report = self._build_daily_report(equity, diagnostics)
-        daily_key = f"paper_daily_report:{today_utc()}"
-        state.set_status(self.conn, daily_key, json.dumps(daily_report, sort_keys=True))
-        state.set_status(self.conn, "paper_daily_report_latest", json.dumps(daily_report, sort_keys=True))
-
-        log.info(
-            "paper cycle completed #%d: %d cached markets, %d books, "
-            "%d signals, %d simulated actions, %d new shadow observations, "
-            "equity=%.2f daily_pnl=%.2f%s",
-            self._cycle_number,
-            len(markets),
-            len(books),
-            n_signals,
-            n_acted,
-            n_shadow_signals,
-            equity,
-            daily_pnl,
-            (
-                " [KILL SWITCH ON]"
-                if self.risk.kill_switch_on()
-                else ""
-            ),
-        )
-        if n_acted == 0:
-            if n_signals:
-                log.info("paper scan inactivity: signals were blocked or could not fill; reasons=%s", dict(risk_blocks))
-            elif not books:
-                log.info("paper scan inactivity: no usable order books; no trades forced")
-            else:
-                log.info("paper scan inactivity: strategies found no fee-aware entry; no trades forced")
-
-    async def _refresh_listed_combo_markets(self) -> None:
-        """Cache publicly listed Kalshi combo legs and quotes with read-only GETs."""
-        previous = state.get_status(self.conn, "listed_combo_last_refresh", "") or ""
-        now = dt.datetime.now(dt.UTC)
-        if previous:
-            try:
-                if (now - dt.datetime.fromisoformat(previous.replace("Z", "+00:00"))).total_seconds() < 1800:
-                    return
-            except ValueError:
-                pass
-        cursor = None
-        pages = 0
-        updated = 0
-        while pages < 5:
-            try:
-                response = await self.client.get_multivariate_events(
-                    with_nested_markets=True, limit=200, cursor=cursor,
-                )
-            except Exception:
-                log.exception("listed combo market refresh failed")
-                return
-            events = response.get("events") or []
-            observed = now.isoformat()
-            for event in events:
-                for market in event.get("markets") or []:
-                    selected = market.get("mve_selected_legs") or []
-                    normalized = []
-                    for leg in selected:
-                        ticker = leg.get("market_ticker") or leg.get("ticker")
-                        side = str(leg.get("side") or "").lower()
-                        if ticker and side in ("yes", "no"):
-                            normalized.append({"market_ticker": ticker, "side": side})
-                    if len(normalized) < 2 or not market.get("ticker"):
-                        continue
-                    normalized.sort(key=lambda item: (item["market_ticker"], item["side"]))
-                    yes_bid = dollars(market.get("yes_bid_dollars", market.get("yes_bid")))
-                    yes_ask = dollars(market.get("yes_ask_dollars", market.get("yes_ask")))
-                    self.conn.execute(
-                        "INSERT INTO bot_kalshi_combo_markets(ticker,selected_legs_json,yes_bid,yes_ask,updated_at) "
-                        "VALUES(?,?,?,?,?) ON CONFLICT(ticker) DO UPDATE SET "
-                        "selected_legs_json=excluded.selected_legs_json,yes_bid=excluded.yes_bid,"
-                        "yes_ask=excluded.yes_ask,updated_at=excluded.updated_at",
-                        (market["ticker"], json.dumps(normalized, separators=(",", ":")), yes_bid, yes_ask, observed),
-                    )
-                    updated += 1
-            pages += 1
-            cursor = response.get("cursor")
-            if not cursor or not events:
-                break
-        state.set_status(self.conn, "listed_combo_last_refresh", now.isoformat())
-        state.set_status(self.conn, "listed_combo_markets_seen", str(updated))
-        self.conn.commit()
-
-
-def _f(value) -> float | None:
-    try:
-        return (
-            float(value)
-            if value is not None
-            else None
-        )
-    except (TypeError, ValueError):
-        return None
-
-
-def build(
-    args: argparse.Namespace,
-    settings: Settings,
-) -> ExecutionEngine:
-    mode = args.mode or settings.trading_mode.value
-
-    if mode != "paper":
-        raise RuntimeError(
-            "REFUSED: this engine supports "
-            "paper trading only"
-        )
-
-    # Startup is read-only until database integrity, paper accounting, and
-    # minimum free-space checks pass. Replacement/compaction is an explicit
-    # offline operation and is never run as part of an automatic restart.
-    storage.startup_health_check(DB_PATH)
-    conn = state.connect()
-
-    # Public market data only. No API credentials.
-    client = KalshiClient(base_url=PROD_BASE)
-
-    executor = PaperExecutor(
-        client,
-        conn,
-        starting_cash=args.bankroll,
-    )
-
-    strategies = [
-        STRATEGIES[name]()
-        for name in args.strategies
-    ]
-
-    scan_series = list(dict.fromkeys([*args.series, "AUTO"]))
-
-    return ExecutionEngine(
-        settings=settings,
-        mode="paper",
-        strategies=strategies,
-        series=scan_series,
-        client=client,
-        executor=executor,
-        conn=conn,
-        interval=args.interval,
-        bankroll=args.bankroll,
-    )
-
-
-def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format=(
-            "%(asctime)s %(levelname)s "
-            "%(name)s %(message)s"
-        ),
-    )
-
-    parser = argparse.ArgumentParser(
-        description="Kalshi paper-trading engine"
-    )
-
-    parser.add_argument(
-        "--mode",
-        choices=["paper"],
-        default="paper",
-    )
-
-    parser.add_argument(
-        "--strategies",
-        nargs="+",
-        default=DEFAULT_STRATEGIES,
-        choices=sorted(STRATEGIES),
-    )
-
-    parser.add_argument(
-        "--series",
-        nargs="+",
-        default=DEFAULT_SERIES,
-    )
-
-    parser.add_argument(
-        "--interval",
-        type=float,
-        default=60.0,
-    )
-
-    parser.add_argument(
-        "--bankroll",
-        type=float,
-        default=1000.0,
-    )
-
-    parser.add_argument(
-        "--duration",
-        type=float,
-        default=None,
-    )
-
-    args = parser.parse_args()
-
-    settings = get_settings()
-    engine = build(args, settings)
-
-    async def _run() -> None:
-        try:
-            await engine.run(
-                max_seconds=args.duration
-            )
-        finally:
-            await engine.client.aclose()
-            engine.conn.close()
-
-    asyncio.run(_run())
-
-
-if __name__ == "__main__":
-    main()
+            "completed_trades": len(зџ|¶‰ћЛkєwµз\›ЫЪК]ШZ]\Ю[Ъ[ЛќШZ]Щ›ЬЉ€Щ[‹ЫY[ќ™Щ]ЫЬ™\›ЫЪКXЪЩ\ЉK€[Y[Э][Z[ЉФ‘Tђ“УТЧФ‘TUQTХХSQSХUФСPУУ‘Л™[XZ[љ[™ЧШќYЩ]
+K€
+JB€^Щ\\Ю[Ъ[ЛђШ[Щ[Y\њ›ЬЋ‚€Z\ЩB€^Щ\^Щ\[Ы€\И^О‚€›ЫЪЧЩZ[\™\ЦЭ\J^КK—ЧЫ[YWЧЧH
+ПHB€X\љЩ]Ш›ЫЪЧЭ[]Z[X›VВ€€ћЫX\љЩ]™Щ]
+	ЧЬ\\—ШШ]YЫЬћIКHЬ€X\љЩ]™Щ]
+	ШШ]YЫЬћIКHЬ€	УЭ\‰Я_‚€€ћЫX\љЩ]™Щ]
+	ЧЬ\\—Щ\][Ы—ШќXЪЩ]	КHЬ€	Э[љЫ›ЭЫ‰Я_Э\J^КK—ЧЫ[YWЧЯH‚€H
+ПHB€ЩЛќШ\›љ[™К€њ\\€Ь™\›ЫЪИ[]Z[X›H›Ь€	\И
+	\КH‹XЪЩ\‹\J^КK—ЧЫ[YWЧЛ€
+B€ЫЫќ[ќYB‚€Y€›ЫЪЛ™[\N‚€X\љЩ]Ш›ЫЪЧЭ[]Z[X›VВ€€ћЫX\љЩ]™Щ]
+	ЧЬ\\—ШШ]YЫЬћIКHЬ€X\љЩ]™Щ]
+	ШШ]YЫЬћIКHЬ€	УЭ\‰Я_‚€€ћЫX\љЩ]™Щ]
+	ЧЬ\\—Щ\][Ы—ШќXЪЩ]	КHЬ€	Э[љЫ›ЭЫ‰Я_[\WЫЬ™\›ЫЪИ‚€H
+ПHB€ЫЫќ[ќYB‚€›ЫЪЬЦЭXЪЩ\—HH›ЫЪВ‚€ЬЪ][Ы€HЬЪ][ЫњЛ™Щ]
+XЪЩ\ЉB€Y€ЬЪ][ЫЋ‚€ИHЫ™ИQTИ\И\]ZY]Y]HQTИљYИHЫ™И“И\В€И\]ZY]Y]H“ИљY™\™\Щ[ќYћHHHQTИ\ЪЛ‚€\]ZY][Ы—ЫX\љИH›ЫЪЛ™\ЭШљYY€ЬЪ][Ы–ИЫЫќXЭИ—H€[ЩH›ЫЪЛ™\ЭШ\ЪВ€Y€\]ZY][Ы—ЫX\љИ\И›Э›Ы™N‚€X\љЬЦЭXЪЩ\—HH\]ZY][Ы—ЫX\љВ€[Y€›ЫЪЛ™\ЭШљY\И›Э›Ы™N‚€X\љЬЦЭXЪЩ\—HH›ЫЪЛ™\ЭШљY‚€Y€›ЭЩ[‹њЭЬYЩWЫ[Ыљ]Ь‹ЫЫXЭ[Ы—Э›ЭY‚€Э]Kњ™XЫЬ™Ы]™WШШ[™J€Щ[‹ЫЫ›‹X\љЩ][ќ
+›ЭЛќ[Y\Э[\
+
+JK€›ЫЪЛ™\ЭШљY›ЫЪЛ™\ЭШ\ЪЛ€
+B€™XЩ[ќШШ[™\ИHЭ]Kњ™XЩ[ќЫ]™WШШ[™\К€Щ[‹ЫЫ›‹[ќ
+›ЭЛќ[Y\Э[\
+
+JHH
+€НЊXЪЩ\Џ]XЪЩ\‹€
+K™Щ]
+XЪЩ\‹ЧJB€\ЬЩ]ЬЭHЩњ™\ЪШЬћ\ЧЬЬЭ
+Щ[‹ЫЫ›‹X\љЩ][ќ
+›ЭЛќ[Y\Э[\
+
+JJB€Y€\ЬЩ][™\ЬЩ]›Э[€[™\›Z[™ЧШШ[™WШШXЪN‚€[™\›Z[™ЧШШ[™WШШXЪVШ\ЬЩ]HHЪ\ЭЬљXШ[ШЬћ\ЧШШ[™\К€Щ[‹ЫЫ›‹\ЬЩ][ќ
+›ЭЛќ[Y\Э[\
+
+JKЭ\њПLЌ€
+B€[™\›Z[™ЧЬ™\ЬќШШXЪVШ\ЬЩ]HH[[^™WШШ[™\К€[™\›Z[™ЧШШ[™WШШXЪVШ\ЬЩ]KШњЩ\ќ™YШ][›ЭЛќ[Y\Э[\
+
+K€
+B€[™\›Z[™ЧШШ[™\ИH[™\›Z[™ЧШШ[™WШШXЪK™Щ]
+\ЬЩ]Ь€€‹ЧJB€[™\›Z[™ЧШШ[™WЬ™\ЬќH[™\›Z[™ЧЬ™\ЬќШШXЪK™Щ]
+\ЬЩ]Ь€€ЉB€™\ЪЫHШЫЫќXЭЭ™\ЪЫ
+X\љЩ]
+B€ћN‚€›Ы[YHH›Ш]
+X\љЩ]™Щ]
+ќ›Ы[YWМЌЩњЉHЬ€X\љЩ]™Щ]
+ќ›Ы[YWЩњЉHЬ€X\љЩ]™Щ]
+ќ›Ы[YHЉHЬ€Њ
+B€^Щ\
+\Q\њ›Ь‹[YQ\њ›ЬЉN‚€›Ы[YHHЊ€™X]\™\ИH^XЭЫX\љЩ]Щ™X]\™\К€›ЫЪЛ™XЩ[ќШШ[™\ЛШњЩ\ќ™YШ][›ЭЛќ[Y\Э[\
+
+KЬЭ\ЬЭ€X\љЩ]Э›Ы[YO]›Ы[YK™\ЪЫ]™\ЪЫ€[™\›Z[™ЧШШ[™\П][™\›Z[™ЧШШ[™\Л€[™\›Z[™ЧШШ[™WЬ™\Ьќ][™\›Z[™ЧШШ[™WЬ™\Ьќ€Ш]YЫЬћO\ЭЉX\љЩ]™Щ]
+—Ь\\—ШШ]YЫЬћHЉHЬ€X\љЩ]™Щ]
+Ш]YЫЬћHЉHЬ€ќ[љЫ›ЭЫ€ЉK€
+B€Y€ЬЭ\И›Э›Ы™H[™™\ЪЫ\И›Э›Ы™N‚€™X]\™\ЦИЫЫќXЭЭ™\ЪЫ—HH™\ЪЫ€™X]\™\ЦИњЬЭЭ™\ЪЫЩ\Э[ЩWЬЭ—HH
+ЬЭH™\ЪЫ
+HИ™\ЪЫ€™X]\™\ЦИќ[™\›Z[™ЧШ\ЬЩ]—HH\ЬЩ]€™X]\™\ЦИXЭ]™WЫ[Щ[ЮY\ЧЬ›ШXљ[]H—HH™YXЭЮY\КXЭ]™WЫ[Щ[™X]\™\КB€Щ[‹™\ШЫЭ™\ћK›X\љЧШ[[^™Y
+XЪЩ\‹›ЭЛќ[Y\Э[\
+
+JB€[[^™YЫX\љЩ]ШЫЭ™\YЩVВ€€ћЫX\љЩ]™Щ]
+	ЧЬ\\—ШШ]YЫЬћIКHЬ€X\љЩ]™Щ]
+	ШШ]YЫЬћIКHЬ€	УЭ\‰Я_‚€€ћЫX\љЩ]™Щ]
+	ЧЬ\\—Щ\][Ы—ШќXЪЩ]	КHЬ€	Э[љЫ›ЭЫ‰ЯH‚€H
+ПHB€X\љЩ]И—Ь\\—Ъ[ќ[YЩ[ЩH—HH™X]\™\В€™X]\™WЬ]X[]WШЫЭ[ќЦЩ™X]\™\ЦИњ]X[]H—WH
+ПHB€Ш[™WШЫЫќ^H™X]\™\Л™Щ]
+Ш[™\ЭXЪЧШЫЫќ^ЉHЬ€ЯB€Ш[™WЫX\љЩ]HШ[™WШЫЫќ^™Щ]
+›X\љЩ]ЉHЬ€ЯB€Ш[™WЭ[™\›Z[™ИHШ[™WШЫЫќ^™Щ]
+ќ[™\›Z[™ИЉHЬ€ЯB€Ш[™\ЭXЪЧШЫЭ™\YЩVИ›X\љЩ]ЬЩ\љY\И—H
+ПH[ќ
+›ЫЫ
+Ш[™WЫX\љЩ]™Щ]
+]Z[X›HЉJJB€Ш[™\ЭXЪЧШЫЭ™\YЩVИќ[™\›Z[™ЧЬЩ\љY\И—H
+ПH[ќ
+›ЫЫ
+Ш[™WЭ[™\›Z[™Л™Щ]
+]Z[X›HЉJJB€›Ь€њ[YH[€Ш[™WЫX\љЩ]™Щ]
+ќ[YYњ[Y\ЧЫZ[ќ]\ИЉHЬ€ЧN‚€Ш[™\ЭXЪЧШЫЭ™\YЩVЩ€›X\љЩ]ЮЩњ[Y_[H—H
+ПHB€›Ь€њ[YH[€Ш[™WЭ[™\›Z[™Л™Щ]
+ќ[YYњ[Y\ЧЫZ[ќ]\ИЉHЬ€ЧN‚€Ш[™\ЭXЪЧШЫЭ™\YЩVЩ€ќ[™\›Z[™ЧЮЩњ[Y_[H—H
+ПHB€›Ь€]\›€[€Ш[™WЫX\љЩ]™Щ]
+њ]\›њИЉHЬ€ЧN‚€Ш[™\ЭXЪЧЬ]\›—ШЫЭ[ќЦЬ]\›—H
+ПHB€Y€\ЬЩ]‚€Ш[™WЬ›ЭЬИH[™\›Z[™ЧШШ[™WШШXЪK™Щ]
+\ЬЩ]ЧJB€Y€Ш[™WЬ›ЭЬО‚€Ш[™\ЭXЪЧШЫЭ™\YЩVЩ€ќ[™\›Z[™ЧШ\ЬЩ]ћШ\ЬЩ]H—HH[ЉШ[™WЬ›ЭЬКB€Ш[™\ЭXЪЧШЫЭ™\YЩVЩ€ќ[™\›Z[™ЧШЫЫњЩ[њЭ\ЧШ\њОћШ\ЬЩ]H—HHЭ[J€›ЫЫ
+›ЭЛ™Щ]
+ЫЫњЩ[њЭ\ИЉJH›Ь€›ЭИ[€Ш[™WЬ›ЭЬВ€
+B€›Ь€њ[YH[€Ш[™WЭ[™\›Z[™Л™Щ]
+ќ[YYњ[Y\ЧЫZ[ќ]\ИЉHЬ€ЧN‚€\њИH
+Ш[™WЭ[™\›Z[™Л™Щ]
+ћWЭ[YYњ[YHЉHЬ€ЯJK™Щ]
+ЭЉњ[YJKЯJB€Ш[™\ЭXЪЧШЫЭ™\YЩVЩ€ќ[™\›Z[™ЧЮШ\ЬЩ]WЮЩњ[Y_[H—HH[ќ
+\њЛ™Щ]
+\—ШЫЭ[ќЉHЬ€
+B€Y€X\љЩ]ЬЭ\ЬќЧЫX\›љ[™ЧЫШњЩ\ќ][ЫЉX\љЩ]
+N‚€™XЫЬ™Щ™X]\™WЬШ[\JЩ[‹ЫЫ›‹XЪЩ\‹™X]\™\Л›ЭЛљ\ЫЩ›Ь›X]
+
+K€]™[ќЭXЪЩ\Џ[X\љЩ]™Щ]
+™]™[ќЭXЪЩ\€ЉJB€™\ЫЫ™YЬ™\Э[HЭЉX\љЩ]™Щ]
+њ™\Э[ЉHЬ€€ЉK›ЭЩ\Љ
+B€Y€™\ЫЫ™YЬ™\Э[[€
+ћY\И‹››И‹ќ›ЪYЉN‚€™\ЫЫ™WЩ™X]\™WЬШ[\JЩ[‹ЫЫ›‹XЪЩ\‹™\ЫЫ™YЬ™\Э[
+B‚€Y€X\љЩ]™Щ]
+—Ь\\—ЬЬЪ][Ы—ЫЫ›HЉH[™XЪЩ\€›Э[€ЫЫ\]][Ы—ЭXЪЩ\њО‚€ЫЫќ[ќYB€Э]\Л\[™
+€X\љЩ]Э]J€XЪЩ\Џ]XЪЩ\‹€П[›ЭЛ€Y\ЧШљYX›ЫЪЛ™\ЭШљY€Y\ЧШ\ЪПX›ЫЪЛ™\ЭШ\ЪЛ€\ЭWЩЉ€X\љЩ]™Щ]
+›\ЭЬљXЩWЩЫ\њИЉB€
+K€›Ы[YOY›Ш]
+€X\љЩ]™Щ]
+ќ›Ы[YWЩњЉB€Ь€X\љЩ]™Щ]
+ќ›Ы[YHЉB€Ь€€
+K€Ь[—Ъ[ќ\™\ЭY›Ш]
+€X\љЩ]™Щ]
+›Ь[—Ъ[ќ\™\ЭЩњЉB€Ь€X\љЩ]™Щ]
+›Ь[—Ъ[ќ\™\ЭЉB€Ь€€
+K€Y]O[X\љЩ]€
+B€
+B‚€ШњЩ\ќ™WЬЪYЭЧЬ][Э\К€Щ[‹ЫЫ›‹XЪЩ\‹›ЫЪЛ™\ЭШљY›ЫЪЛ™\ЭШ\ЪЛ€
+B‚€ИЩY\HШШ[›Ы[™ИШ[™HЪ[™ЭИЫX[Ъ[H™]Z[љ[™И[›ЭYЪ€И\ЭЬћH›Ь€HMK[Z[ќ]HЬ›ЬЬЛ[X\љЩ]ЪYЫ[[™Ь\Ъ™XЫЭ™\ћK‚€Щ[‹ЫЫ›‹™^XЭ]J€‘SUH”“УH›ЭЫ]™WШШ[™\ИТT‘H[™ЭИИ‹€
+[ќ
+›ЭЛќ[Y\Э[\
+
+JHH
+€НЊ
+K€
+B€Щ[‹ЫЫ›‹ЫЫ[Z]
+
+B‚€ИЪXЪИ^\Э[™ИЪ[][]Y™\Э[™ИЬ™\њЛ‚€Щ[‹њљ\ЪЛњ™Yњ™\ЪЩ^\™YЩZ[WЪ[
+
+B€Ъ[YHЩ[‹њљ\ЪЛљЪ[ЬЭЪ]ЪЫЫЉ
+B‚€XШЫЭ[ќ[™ЧШ›ШЪЩYH
+Э]K™Щ]ЬЭ]\КЩ[‹ЫЫ›‹њ\\—ШXШЫЭ[ќ[™ЧЪ[‹›Щ™€ЉHЬ€›Щ™€ЉK›ЭЩ\Љ
+H[€
+›Ы€‹ќќYH‹ЊHЉB€Y€›ЭЪ[Y[™›ЭXШЫЭ[ќ[™ЧШ›ШЪЩY‚€›Ь€љ[[€Щ[‹™^XЭ]Ь‹ЪXЪЧЬ™\Э[™К€›ЫЪЬЛXЭ]™WЭXЪЩ\њП^ЫVИќXЪЩ\€—H›Ь€H[€X\љЩ]ЯB€
+N‚€ЩЛљ[™›К€њ\\€™\Э[™Иљ[€	\И	\И	KЊY€‹€љ[ќXЪЩ\‹€љ[њЪYK€љ[ЫЫќXЭЛ€
+B‚€И][X]H^\Э[™ИЬЪ][ЫњИ™Y›Ь™HЬ[љ[™И™]ИЫ™\Л‚€ЫЬЩYHЩ[‹™^XЭ]Ь‹ќZЩWЬ]ZXЪЧЬ›Щљ]К›ЫЪЬКB€›Ь€][H[€ЫЬЩY‚€ЩЛљ[™›Књ\\€›Щљ]^]€	\И\Э[X]Y™]IKЊ™€‹][VИќXЪЩ\€—K][VИ™\Э[X]YЫ™]Ь›Щљ]—JB‚€И\]H\]Z]H[™Z[HУ‚€\]Z]HHЩ[‹™^XЭ]Ь‹њЫ\ЪЭЩ\]Z]JX\љЬКB€XШЫЭ[ќ[™ЧЬ]ИHЭ]K™Щ]ЬЭ]\КЩ[‹ЫЫ›‹њ\\—ШXШЫЭ[ќ[™ЧЩXYЫ›ЬЭXЬИ‹ћЯHЉHЬ€ћЯH‚€ћN‚€XШЫЭ[ќ[™ИHњЫЫ‹›ШYКXШЫЭ[ќ[™ЧЬ]КB€ЩЛљ[™›К€њ\\€XШЫЭ[ќ[™И]Y]€\]Z]OIKЊ™€ЮXЫWЩ[OIJЛЊ™€Ш\ЪIKЊ™€Ш\ЪЩ[OIJЛЊ™€‚€›Ь[—ЫX\љЧЩ[OIJЛЊ™€Ь[—ЬЬЪ][ЫњПIY\Ъ\ПIKЊ™€X\љЩYIKЊ™€‚€ќ[њ™X[^™YЩЬ›ЬЬПIJЛЊ™€™X[^™YЫ™]IJЛЊ™€™Y\ПIKЊ™€ЪYЭЧЪЫЬ›IJЛЊ™€‚€Ш\ЪЬ™XЫЫЪ[X][ЫЏIJЛЌ€‹€XШЫЭ[ќ[™Л™Щ]
+™\]Z]H‹\]Z]JK€XШЫЭ[ќ[™Л™Щ]
+™\]Z]WШЪ[™ЩWЬЪ[ЩWЬ™]љ[Э\ЧЬЫ\ЪЭЉHЬ€Њ€XШЫЭ[ќ[™Л™Щ]
+Ш\Ъ‹Њ
+K€XШЫЭ[ќ[™Л™Щ]
+Ш\ЪШЪ[™ЩWЬЪ[ЩWЬ™]љ[Э\ЧЬЫ\ЪЭЉHЬ€Њ€XШЫЭ[ќ[™Л™Щ]
+›Ь[—ЫX\љЧШЪ[™ЩWЬЪ[ЩWЬ™]љ[Э\ЧЬЫ\ЪЭЉHЬ€Њ€XШЫЭ[ќ[™Л™Щ]
+›Ь[—ЬЬЪ][Ы—ШЫЭ[ќ‹
+K€XШЫЭ[ќ[™Л™Щ]
+›Ь[—ШЫЬЭШ\Ъ\И‹Њ
+KXШЫЭ[ќ[™Л™Щ]
+›Ь[—ЫX\љЩYЭ[YH‹Њ
+K€XШЫЭ[ќ[™Л™Щ]
+ќ[њ™X[^™YЩЬ›ЬЬЧЬ›‹Њ
+KXШЫЭ[ќ[™Л™Щ]
+њ™X[^™YЭYWЫ™]Ь›‹Њ
+K€XШЫЭ[ќ[™Л™Щ]
+™™Y\ЧЬ™XЫЬ™YЪ[—Щљ[И‹Њ
+K€XШЫЭ[ќ[™Л™Щ]
+њЪYЭИ‹ЯJK™Щ]
+љЫЬ›‹Њ
+K€XШЫЭ[ќ[™Л™Щ]
+Ш\ЪЬ™XЫЫЪ[X][Ы—ЩY™™\™[ЩH‹Њ
+K€
+B€^Щ\
+\Q\њ›Ь‹[YQ\њ›ЬЉN‚€ЩЛќШ\›љ[™Књ\\€XШЫЭ[ќ[™ИXYЫ›ЬЭXИ[]Z[X›NИЭ]\И›ЭИШ\ИX[›Ь›YYЉB‚€И™XЪXЪИYќ\€Щ][Y[ќЩ^]љ[И[™™Y›Ь™HЫЫњЪY\љ[™И™]ИЪYЫ[Л‚€Ь™Yњ™\ЪШXШЫЭ[ќ[™ЧЩШ]JЩ[‹ЫЫ›‹Щ[‹™^XЭ]Ь‹Ш\Ъ
+B‚€^WЬЭ\ќHЭ]K™\]Z]WШ]Щ^WЬЭ\ќ
+€Щ[‹ЫЫ›‹€њ\\€‹€Щ^WЭ]К
+K€
+B‚€Z[WЬ›H
+€\]Z]HH^WЬЭ\ќ€Y€^WЬЭ\ќ\И›Э›Ы™B€[ЩHЊ€
+B‚€Э]KњЩ]ЬЭ]\К€Щ[‹ЫЫ›‹€™Z[WЬ›‹€€ћЩZ[WЬ›‹Њ™џH‹€
+B€Z[WЫЬЬЧЭ™\ЪЫH[X^
+Њ\]Z]JH
+€ЊL€Э]KњЩ]ЬЭ]\КЩ[‹ЫЫ›‹™Z[WЫЬЬЧЫ[Z]Ш[[Э[ќ‹€ћЩZ[WЫЬЬЧЭ™\ЪЫ‹Њ™џHЉB€Э]KњЩ]ЬЭ]\КЩ[‹ЫЫ›‹™Z[WЫЬЬЧЫ[Z]Ш\Ъ\ЧЩ\]Z]H‹€ћЩ\]Z]N‹Њ™џHЉB€ћN‚€Э\њ™[ќШXШЫЭ[ќ[™ИHњЫЫ‹›ШYК€Э]K™Щ]ЬЭ]\КЩ[‹ЫЫ›‹њ\\—ШXШЫЭ[ќ[™ЧЩXYЫ›ЬЭXЬИ‹ћЯHЉHЬ€ћЯH‚€
+B€^Щ\
+\Q\њ›Ь‹[YQ\њ›ЬЉN‚€Э\њ™[ќШXШЫЭ[ќ[™ИHЯB€Y€Щ[‹њљ\ЪЛЫX\—Ь›Э™[—ЬЭ[WШXШЫЭ[ќ[™ЧЪ[
+€\]Z]KZ[WЬ›Э\њ™[ќШXШЫЭ[ќ[™Л€
+N‚€ЩЛќШ\›љ[™К€ЫX\™YYШXЮHZ[K[ЬЬИ[Yќ\€›Эљ[™ИШ[YKY^HYЩ\€Z\ЫX]ЪШ]\ЩYH[ЩHњ™XXЪИ‚€™\]Z]OIKЊ™€Z[WЬ›IKЊ™€[Z]IKЊ™€Ш\ЪЬ™XЫЫЪ[X][ЫЏIJЛЌ€‹€\]Z]KZ[WЬ›Z[WЫЬЬЧЭ™\ЪЫ€Э\њ™[ќШXШЫЭ[ќ[™Л™Щ]
+Ш\ЪЬ™XЫЫЪ[X][Ы—ЩY™™\™[ЩH‹Њ
+K€
+B€ИHЭ[KZ[ЪXЪИ\И[X™\][HYќ\€]™HXШЫЭ[ќ[™И[™љ\ЪВ€ИY]љXЬИ\™H™Yњ™\ЪY€HЫX\™YЭЪ]ЪШ[€™\Э[YH™]И\\€ЪYЫ[В€И\ИЮXЫNИ™\Э[™ИЬ™\њИЪЪ\YX\›Y\€[€HЮXЫHШZ][ќ[B€И™^ЮXЫKЫИ›ИЬ™\€\И™\^YY\ИHЪYHY™™XЭЩ€™XЫЭ™\ћK‚€Ъ[YHЩ[‹њљ\ЪЛљЪ[ЬЭЪ]ЪЫЫЉ
+B€Y€Щ[‹њљ\ЪЛљЪ[ЬЭЪ]ЪЫЫЉ
+N‚€ЩЛќШ\›љ[™К€њ\\€Ъ[ЭЪ]Ъ™[XZ[њИЫЋ€™X\ЫЫЏI\ИљYЩЩ\—Э\OI\ИљYЩЩ\™YШ]I\И‚€™Z[WЬ›IKЊ™€Э\њ™[ќЩ[[ZXЧЭ™\ЪЫIKЊ™€[Щ^OI\И‹€Э]K™Щ]ЬЭ]\КЩ[‹ЫЫ›‹љ[Ь™X\ЫЫ€‹€ЉHЬ€ќ[њЬXЪYљYY‹€Э]K™Щ]ЬЭ]\КЩ[‹ЫЫ›‹љЪ[ЬЭЪ]ЪЭљYЩЩ\—Э\H‹ќ[љЫ›ЭЫ€ЉHЬ€ќ[љЫ›ЭЫ€‹€Э]K™Щ]ЬЭ]\КЩ[‹ЫЫ›‹љЪ[ЬЭЪ]ЪЭљYЩЩ\™YШ]‹ќ[љЫ›ЭЫ€ЉHЬ€ќ[љЫ›ЭЫ€‹€Z[WЬ›Z[WЫЬЬЧЭ™\ЪЫ€Э]K™Щ]ЬЭ]\КЩ[‹ЫЫ›‹™Z[WЫЬЬЧЪ[Щ^H‹€ЉHЬ€€‹€
+B‚€И\]H[љЬ›Ы›Ь€[[ZXИЬЪ][Ы€Ъ^љ[™Л‚€Щ[‹њљ\ЪЛ[љЬ›ЫH\]Z]B‚€ИЩ[™\]HЪYЫ[И[™Ъ[][]H\›Э™YY\Л‚€ЭHШYШЫЫќ^
+Щ[‹ЫЫ›ЉB‚€ЭњЬЪ][ЫњИHВ€XЪЩ\Ћ€ЬЪ][Ы–ИЫЫќXЭИ—B€›Ь€XЪЩ\‹ЬЪ][Ы€[€Э]K™Щ]ЬЬЪ][ЫњК€Щ[‹ЫЫ›‹њ\\€‚€
+Kљ][\К
+B€B‚€—ЬЪYЫ[ИH€—ШXЭYH€—ЬЪYЭЧЬЪYЫ[ИH€љ\ЪЧШ›ШЪЬИHЫЭ[ќ\Љ
+B€›ЧЬЪYЫ[ШЫЭ[ќИHЫЭ[ќ\Љ
+B‚€ИШ]\€[™[љИ\\€ЬЬќ[љ]Y\И™Y›Ь™HЬ[™[™И[ћH™[XZ[љ[™В€И^ЬЭ\™K€ШЫЬ™H\Щ\ИЫЭ\ЩYЭ]YЮH›ШXљ[]Y\ЛЭ\њ™[ќ\ЪЛШљY€И™YH[Щ[љ\ЪX›HЬYљ]™H\]ZY]K[YK]ЛXЫЬЩK]H]X[]K€И[™[Y]YЭ]YЮHЪљ[љШYЩK€›И›ШXљ[]H\ИЮ[ќ\Ъ^™Y\™K‚€[љЩYЬЪYЫ[ИHЧB€›Ь€X\љЩ]ЬЭ]H[€Э]\О‚€›ЫЪИH›ЫЪЬЛ™Щ]
+X\љЩ]ЬЭ]KќXЪЩ\ЉB€Y€›ЫЪИ\И›Ы™N‚€ЫЫќ[ќYB€™X]\™\ИHX\љЩ]ЬЭ]K›Y]K™Щ]
+—Ь\\—Ъ[ќ[YЩ[ЩHЉHЬ€ЯB€›Ь€Э]YЮH[€Щ[‹њЭ]YЪY\О‚€ЪYЫ[ИHЭ]YЮK™Щ[™\]WЬЪYЫ[КX\љЩ]ЬЭ]KЭ
+B€Y€›ЭЪYЫ[О‚€›ЧЬЪYЫ[ШЫЭ[ќЦЬЭ]YЮK›[YWH
+ПHB€›Ь€ЪYИ[€ЪYЫ[О‚€—ЬЪYЫ[И
+ПHB€[™\[™[ќЬЭ]YЮWЩZ\—Э[YHHZ[ЉЋNKX^
+ЊK›Ш]
+ЪYЛ™Z\—Э[YJJJB€[Щ[Ь›ШXљ[]HH™YXЭЮY\К€XЭ]™WЫ[Щ[€КЉ™™X]\™\ЛњЭ]YЮWЬ›ШXљ[]HЋ€[™\[™[ќЬЭ]YЮWЩZ\—Э[Y_K€
+B€™X]\™\ЦИXЭ]™WЫ[Щ[ЮY\ЧЬ›ШXљ[]H—HH[Щ[Ь›ШXљ[]B€Y€[Щ[Ь›ШXљ[]H\И›Э›Ы™N‚€ЪYЛ™Z\—Э[YHHZ[ЉЋNKX^
+ЊK€Ћ
+€›Ш]
+ЪYЛ™Z\—Э[YJH
+ИЊЊ
+€›Ш]
+[Щ[Ь›ШXљ[]JJJB€ЪYЛњ™X\ЫЫ€H
+ЪYЛњ™X\ЫЫ€
+И€€[Y]YЫ[Щ[ЮY\П^Щ›Ш]
+[Щ[Ь›ШXљ[]JN‹ЌџHЉVОЌLB€X\љЩ]Ь][ЭHH›ЫЪЛ™\ЭШ\ЪИY€ЪYЛњЪYHOHћY\И€[ЩH›ЫЪЛ™\ЭШљY€ЪYWЬљXЩHHX\љЩ]Ь][ЭHY€ЪYЛњЪYHOHћY\И€[ЩH
+KЊHX\љЩ]Ь][ЭHY€X\љЩ]Ь][ЭH\И›Э›Ы™H[ЩH›Ы™JB€›ШXљ[]HHЪYЛ™Z\—Э[YHY€ЪYЛњЪYHOHћY\И€[ЩHKЊHЪYЛ™Z\—Э[YB€YЩHH›ШXљ[]HHЪYWЬљXЩHHZЩ\—Щ™YJЪYWЬљXЩKKЊ
+HY€ЪYWЬљXЩH\И›Э›Ы™H[ЩHLKЊ€XЪ\Ъ[Ы—Ь™]љY]ИH™]љY]ЧШШ[™Y]J€ЪYO\ЪYЛњЪYK€Э]YЮWЮY\ЧЬ›ШXљ[]OZ[™\[™[ќЬЭ]YЮWЩZ\—Э[YK€[Щ[ЮY\ЧЬ›ШXљ[]O[[Щ[Ь›ШXљ[]K€›ЫЪПX›ЫЪЛ€™\]Y\ЭYШЫЫќXЭПY›Ш]
+ЪYЛЫЫќXЭКK€
+B€YЪЬљXЩWЬ™]љY]ИH›Ы™B€[Щ[Щ[ќћWЬ™]љY]ИH›Ы™B€Y€ЪYWЬљXЩH\И›Э›Ы™H[™[Щ[Ь›ШXљ[]H\И›Э›Ы™N‚€[Щ[ЬЪYWЬ›ШXљ[]HH
+€[Щ[Ь›ШXљ[]HY€ЪYЛњЪYHOHћY\И€[ЩHKЊH[Щ[Ь›ШXљ[]B€
+B€[Щ[Щ[ќћWЬ™]љY]ИH™]љY]ЧЭ[Y]YЫ[Щ[Щ[ќћJ€ЪYЛњЪYKЪYWЬљXЩK[Щ[ЬЪYWЬ›ШXљ[]K€
+B€Y€ЪYWЬљXЩH\И›Э›Ы™H[™ЪYWЬљXЩHЏHQТФ’PСWСS•–WХ‘TТУ‚€[Щ[ЬЪYWЬ›ШXљ[]HH
+€[Щ[Ь›ШXљ[]HY€ЪYЛњЪYHOHћY\И‚€[ЩH
+KЊH[Щ[Ь›ШXљ[]HY€[Щ[Ь›ШXљ[]H\И›Э›Ы™H[ЩH›Ы™JB€
+B€YЪЬљXЩWЬ™]љY]ИH™]љY]ЧЪYЪЬљXЩWЩ[ќћJ€ЪYЛњЪYKЪYWЬљXЩK€[™\[™[ќЬЭ]YЮWЩZ\—Э[YHY€ЪYЛњЪYHOHћY\И€[ЩHKЊH[™\[™[ќЬЭ]YЮWЩZ\—Э[YK€[Щ[ЬЪYWЬ›ШXљ[]K€
+B€\Ы]™[ИH›ЫЪЛ\ЪЬИY€ЪYЛњЪYHOHћY\И€[ЩH›ЫЪЛљYВ€љ\ЪX›HHЭ[JX^
+Њ›Ш]
+Ъ^™JJH›Ь€ЛЪ^™H[€\Ы]™[ЦОЌWJB€\]ZY]WЩXЭЬ€HZ[ЉKЊљ\ЪX›HИX^
+KЊ›Ш]
+ЪYЛЫЫќXЭКJJB€]WЩXЭЬ€HKЊY€™X]\™\Л™Щ]
+™[ќћWШ[ЭЩYЉH\ИќYH[ЩHЊ€ћN‚€Э\њИHX\љЩ]ЬЭ]KљЭ\њЧЭЧШЫЬЩJ
+B€^Щ\
+\Q\њ›Ь‹[YQ\њ›ЬЉN‚€Э\њИH›Ы™B€[YWЩXЭЬ€HЌНHY€Э\њИ\И›Ы™H[ЩHKЊИ
+KЊ
+ИX^
+ЊЭ\њИHЌЊ
+HИЌЊ
+B€X\›љ[™ИHЩ[‹њљ\ЪЛ›X\›љ[™КЪYЛњЭ]YЮJB€љ\ЪЧЩXЭЬ€H›Ш]
+X\›љ[™Л™Щ]
+њљ\ЪЧЫ][\Y\€‹KЊ
+JB€XЪ\Ъ[Ы—ЩYЩHH›Ш]
+XЪ\Ъ[Ы—Ь™]љY]Л™Щ]
+ЫЫњЩ\ќ]]™WЫ™]Ь\—ШЫЫќXЭЉB€Y€XЪ\Ъ[Ы—Ь™]љY]Л™Щ]
+ЫЫњЩ\ќ]]™WЫ™]Ь\—ШЫЫќXЭЉH\И›Э›Ы™B€[ЩHLKЊ
+B€љ[Ьљ]HHXЪ\Ъ[Ы—ЩYЩH
+€\]ZY]WЩXЭЬ€
+€]WЩXЭЬ€
+€[YWЩXЭЬ€
+€љ\ЪЧЩXЭЬ‚€[љЩYЬЪYЫ[Л\[™
+
+љ[Ьљ]KXЪ\Ъ[Ы—ЩYЩK\]ZY]WЩXЭЬ‹[YWЩXЭЬ‹љ\ЪЧЩXЭЬ‹€YЪЬљXЩWЬ™]љY]Л[Щ[Щ[ќћWЬ™]љY]ЛXЪ\Ъ[Ы—Ь™]љY]Л€X\љЩ]ЬЭ]K›ЫЪЛЪYКJB‚€[љЩYЬЪYЫ[ЛњЫЬќ
+Щ^O[[X™H›ЭО€›ЭЦМK™]™\њЩOUќYJB€›Ь€љ[Ьљ]K[љЧЩYЩK\]ZY]WЩXЭЬ‹[YWЩXЭЬ‹љ\ЪЧЩXЭЬ‹YЪЬљXЩWЬ™]љY]Л[Щ[Щ[ќћWЬ™]љY]ЛXЪ\Ъ[Ы—Ь™]љY]ЛX\љЩ]ЬЭ]K›ЫЪЛЪYИ[€[љЩYЬЪYЫ[О‚€™X]\™\ИHX\љЩ]ЬЭ]K›Y]K™Щ]
+—Ь\\—Ъ[ќ[YЩ[ЩHЉHЬ€ЯB€^XЧЬљXЩHH›ЫЪЛ™\ЭШ\ЪИY€ЪYЛњЪYHOHћY\И€[ЩH›ЫЪЛ™\ЭШљY‚€XЭYH[ЩB€љ[H›Ы™B€XЪ\Ъ[Ы—ШЫЫќXЭИHЪYЛЫЫќXЭВ‚€Y€Щ[‹њЭЬYЩWЫ[Ыљ]Ь‹›ШњЩ\ќ™J
+VИ™[ќљY\ЧШ›ШЪЩY—N‚€™X\ЫЫ€HњЭЬYЩH›ЭXЭ[Ы€XЭ]™NИ™]И\\€[ќљY\И]\ЩY‚‚€[Y€
+€Ъ[Y€Ь€Щ[‹њљ\ЪЛљЪ[ЬЭЪ]ЪЫЫЉ
+B€
+N‚€™X\ЫЫ€HљЪ[ЬЭЪ]ЪЫ€‚‚€[Y€
+Э]K™Щ]ЬЭ]\КЩ[‹ЫЫ›‹њ\\—ШXШЫЭ[ќ[™ЧЪ[‹›Щ™€ЉHЬ€›Щ™€ЉK›ЭЩ\Љ
+H[€
+›Ы€‹ќќYH‹ЊHЉN‚€™X\ЫЫ€HXШЫЭ[ќ[™И™XЫЫЪ[X][Ы€[‚‚€[Y€^XЧЬљXЩH\И›Ы™N‚€™X\ЫЫ€H››ИЬЬЪ[™И\]ZY]H‚‚€[Y€YЪЬљXЩWЬ™]љY]И\И›Э›Ы™H[™›ЭYЪЬљXЩWЬ™]љY]ЦИ[ЭЩY—N‚€™X\ЫЫ€H
+€€љYЪ\љXЩYЫЫќXЭ™Z™XЭY€ЪYЪЬљXЩWЬ™]љY]ЦЙЬ™X\ЫЫ‰Ч_NИ‚€€™^XЭYЫ™]^ЪYЪЬљXЩWЬ™]љY]ЦЙЩ^XЭYЫ™]Ь\—ШЫЫќXЭ	Ч_NИ‚€€ќ\ЪYO^ЪYЪЬљXЩWЬ™]љY]ЦЙЫX^[][WЭ\ЪYWШYќ\—Щ™YIЧN‹ЌџNИ‚€€™ЭЫњЪYO^ЪYЪЬљXЩWЬ™]љY]ЦЙЩЭЫњЪYWЬљ\ЪЧЭЪ]Щ™YIЧN‹ЌџH‚€
+B‚€[Y€[Щ[Щ[ќћWЬ™]љY]И\И›Э›Ы™H[™›Э[Щ[Щ[ќћWЬ™]љY]ЦИ[ЭЩY—N‚€™X\ЫЫ€H
+€ќ[Y]Y[[Щ[^XЭY™]Yќ\€[ќћH™YH[™Ы\YЩHќY™™\€™[ЭИZ[љ[][NИ‚€€™^XЭYЫ™]^Ы[Щ[Щ[ќћWЬ™]љY]ЦЙЩ^XЭYЫ™]Ь\—ШЫЫќXЭ	ЧNЉЛЌYџNИ‚€€њ›ШXљ[]O^Ы[Щ[Щ[ќћWЬ™]љY]ЦЙЬ›ШXљ[]IЧN‹ЌџNИ‚€€њљXЩO^Ы[Щ[Щ[ќћWЬ™]љY]ЦЙЬљXЩIЧN‹ЌџNИ‚€€™™YO^Ы[Щ[Щ[ќћWЬ™]љY]ЦЙЩ[ќћWЩ™YIЧN‹ЌџNИ‚€€њЫ\YЩWШќY™™\Џ^Ы[Щ[Щ[ќћWЬ™]љY]ЦЙЬЫ\YЩWШќY™™\‰ЧN‹ЌџH‚€
+B‚€[Y€›ЭXЪ\Ъ[Ы—Ь™]љY]ЦИ[ЭЩY—N‚€™X\ЫЫ€Hљ[™\[™[ќ]X[ќ]]]™H™]љY]И™Z™XЭY€€
+ИЋИ‹љ›Ъ[Љ€XЪ\Ъ[Ы—Ь™]љY]Л™Щ]
+™Z[\™WЫ[Щ\ИЉHЬ€ИЫЫњЩ\ќ]]™H™]YЩH™[ЭИ™\ЪЫ—B€
+B‚€[Y€›Э
+™X]\™\Л™Щ]
+™[ќћWШ[ЭЩYЉH\ИќYJN‚€™X\ЫЫ€Hќ[њ™[XX›HX\љЩ]]N€€
+И‹‹љ›Ъ[Љ™X]\™\Л™Щ]
+њ™Z™XЭ[Ы—Ь™X\ЫЫњИЉHЬ€Иќ[љЫ›ЭЫ€—JB‚€[Y€
+Ш[™H€[€ЪYЛњЭ]YЮH[™™X]\™\Л™Щ]
+Ш[™WШYЩWЬЩXЫЫ™ИЉH\И›Э›Ы™B€[™›Ш]
+™X]\™\ЦИШ[™WШYЩWЬЩXЫЫ™И—JH€LЊ
+N‚€™X\ЫЫ€HњЭ[HШ[™H]H‚‚€[ЩN‚€XЪ\Ъ[Ы€HЩ[‹њљ\ЪЛЪXЪК€ЪYЛ^XЧЬљXЩB€
+B€™X\ЫЫ€HXЪ\Ъ[Ы‹њ™X\ЫЫ‚€XЪ\Ъ[Ы—ШЫЫќXЭИHXЪ\Ъ[Ы‹ЫЫќXЭВ‚€Y€XЪ\Ъ[Ы‹[ЭЩY‚€љ[H]ШZ]Щ[‹™^XЭ]Ь‹™^XЭ]J€ЪYЛ€XЪ\Ъ[Ы‹ЫЫќXЭЛ€›ЫЪЛ€
+B€XЭYHљ[\И›Э›Ы™B€Y€›ЭXЭY‚€™X\ЫЫ€Hњ\\€^XЭ]Ь€Y›Эљ[‚‚€ЪYWШЭ\њ™[ќЬљXЩHH
+€^XЧЬљXЩHY€ЪYЛњЪYHOHћY\И€[ЩB€
+KЊH^XЧЬљXЩHY€^XЧЬљXЩH\И›Э›Ы™H[ЩH›Ы™JB€
+B€Y€љ[\И›Э›Ы™H[™›Эљ[њ™\Э[™О‚€[ќћWЬљXЩHH›Ш]
+љ[њљXЩJB€YWЩ™YHH›Ш]
+љ[™™YJB€XЪ\Ъ[Ы—Ы[YHH™љ[Y‚€ЫЫќXЭЧЩ›Ь—ЫЩИH›Ш]
+љ[ЫЫќXЭКB€™]Щ›Ь—ЫЩИH]YWЩ™YB€[Y€љ[\И›Э›Ы™H[™љ[њ™\Э[™О‚€[ќћWЬљXЩHH›Ш]
+ЪYЛ›[Z]ЬљXЩHY€ЪYЛњЪYHOHћY\И€[ЩHKЊHЪYЛ›[Z]ЬљXЩJB€YWЩ™YHHZЩ\—Щ™YJ[ќћWЬљXЩK›Ш]
+љ[ЫЫќXЭКJB€XЪ\Ъ[Ы—Ы[YHHњ]Y]YY‚€ЫЫќXЭЧЩ›Ь—ЫЩИH›Ш]
+љ[ЫЫќXЭКB€™]Щ›Ь—ЫЩИH]YWЩ™YB€[ЩN‚€[ќћWЬљXЩHHЪYWШЭ\њ™[ќЬљXЩB€YWЩ™YHHZЩ\—Щ™YJ[ќћWЬљXЩK›Ш]
+XЪ\Ъ[Ы—ШЫЫќXЭКJHY€[ќћWЬљXЩH\И›Э›Ы™H[™XЪ\Ъ[Ы—ШЫЫќXЭИ[ЩHЊ€XЪ\Ъ[Ы—Ы[YHH›ШЪЩY‚€ЫЫќXЭЧЩ›Ь—ЫЩИH›Ш]
+XЪ\Ъ[Ы—ШЫЫќXЭИЬ€ЪYЛЫЫќXЭКB€™]Щ›Ь—ЫЩИH]YWЩ™YHY€[ќћWЬљXЩH\И›Э›Ы™H[ЩH›Ы™B€ЩЛљ[™›К€”TT€•VHXЪ\Ъ[ЫЏI\ИЫЫќXЭI\ИШ]YЫЬћOI\И[YOI\€ЪYOI\ИЫЫќXЭПIKЊ™€‚€™[ќћWЬљXЩOI\ИЭ\њ™[ќЬљXЩOI\И^]ЬљXЩO[‹ШH™Y\ПI\И‚€›™]Ь›ШYќ\—Щ™Y\ПI\ИЫЫњЩ\ќ]]™WЫ™]ЩYЩWЬ\—ШЫЫќXЭIJЛЌY€\]ZY]WЩXЭЬЏIKЊЩ€‚€ќ[YWЩXЭЬЏIKЊЩ€X\›™YЬљ\ЪЧЩXЭЬЏIKЊЩ€YЪЬљXЩWЩ^XЭYЫ™]I\И‚€љYЪЬљXЩWЭ\ЪYOI\ИYЪЬљXЩWЩЭЫњЪYOI\И™X\ЫЫЏI\И‹€XЪ\Ъ[Ы—Ы[YKЪYЛќXЪЩ\‹€X\љЩ]ЬЭ]K›Y]K™Щ]
+—Ь\\—ШШ]YЫЬћHЉHЬ€X\љЩ]ЬЭ]K›Y]K™Щ]
+Ш]YЫЬћHЉHЬ€ќ[љЫ›ЭЫ€‹€ЭЉX\љЩ]ЬЭ]K›Y]K™Щ]
+ќ]HЉHЬ€X\љЩ]ЬЭ]K›Y]K™Щ]
+њЭXќ]HЉHЬ€ЪYЛќXЪЩ\ЉVОЊLЊK€ЪYЛњЪYKЫЫќXЭЧЩ›Ь—ЫЩЛ€€ћЩ[ќћWЬљXЩN‹ЌџH€Y€[ќћWЬљXЩH\И›Э›Ы™H[ЩHќ[]Z[X›H‹€€ћЬЪYWШЭ\њ™[ќЬљXЩN‹ЌџH€Y€ЪYWШЭ\њ™[ќЬљXЩH\И›Э›Ы™H[ЩHќ[]Z[X›H‹€€ћЭYWЩ™YN‹ЌџH€Y€љ[\И›Э›Ы™H[™›Эљ[њ™\Э[™И[ЩH€™\Э[X]YћЭYWЩ™YN‹ЌџH‹€€ћЫ™]Щ›Ь—ЫЩОЉЛЌџH€Y€™]Щ›Ь—ЫЩИ\И›Э›Ы™H[ЩHќ[]Z[X›H‹€[љЧЩYЩK\]ZY]WЩXЭЬ‹[YWЩXЭЬ‹љ\ЪЧЩXЭЬ‹€€ћЪYЪЬљXЩWЬ™]љY]ЦЙЩ^XЭYЫ™]Ь\—ШЫЫќXЭ	ЧNЉЛЌџH‚€Y€YЪЬљXЩWЬ™]љY]И[™YЪЬљXЩWЬ™]љY]ЦИ™^XЭYЫ™]Ь\—ШЫЫќXЭ—H\И›Э›Ы™H[ЩH›‹ШH‹€€ћЪYЪЬљXЩWЬ™]љY]ЦЙЫX^[][WЭ\ЪYWШYќ\—Щ™YIЧN‹ЌџH€Y€YЪЬљXЩWЬ™]љY]И[ЩH›‹ШH‹€€ћЪYЪЬљXЩWЬ™]љY]ЦЙЩЭЫњЪYWЬљ\ЪЧЭЪ]Щ™YIЧN‹ЌџH€Y€YЪЬљXЩWЬ™]љY]И[ЩH›‹ШH‹€€ћЬЪYЛњ™X\ЫЫџNИЬ™X\ЫЫџNИ[™\[™[ќЬ™]љY]П^ЪњЫЫ‹™[\КXЪ\Ъ[Ы—Ь™]љY]ЛЫЬќЪЩ^\ПUќYJ_H‹€
+B‚€Э]Kњ™XЫЬ™ЬЪYЫ[
+€Щ[‹ЫЫ›‹€ЪYЛњЭ]YЮK€ЪYЛќXЪЩ\‹€ЪYЛњЪYK€ЪYЛЫЫќXЭЛ€ЪYЛ™Z\—Э[YK€^XЧЬљXЩK€
+€€ћЬЪYЛњ™X\ЫЫџH‚€€џљ\ЪО€Ь™X\ЫЫџH‚€
+K€XЭY€
+B€ЪYЭЧЩ[ќћWЬљXЩHH›Ы™B€Y€^XЧЬљXЩH\И›Э›Ы™N‚€ЪYЭЧЩ[ќћWЬљXЩHH^XЧЬљXЩHY€ЪYЛњЪYHOHћY\И€[ЩHKЊH^XЧЬљXЩB€Y€›ЭXЭY‚€љ\ЪЧШ›ШЪЬЦЬ™X\ЫЫ—H
+ПHB€—ЬЪYЭЧЬЪYЫ[И
+ПH[ќ
+™XЫЬ™ЬЪYЭЧЬЪYЫ[
+€Щ[‹ЫЫ›‹ЪYЛЪYЭЧЩ[ќћWЬљXЩKШњЩ\ќ™YШ][›ЭЛ€XЭYXXЭYЪЪ\Ь™X\ЫЫЏ\™X\ЫЫ‹€X\љЩ]ШЫЫќ^^КЉЉX\љЩ]ЬЭ]K›Y]K™Щ]
+—Ь\\—Ъ[ќ[YЩ[ЩHЉHЬ€ЯJK€љ[™\[™[ќЩXЪ\Ъ[Ы—Ь™]љY]ИЋ€XЪ\Ъ[Ы—Ь™]љY]ЯK€
+JB‚€—ШXЭY
+ПH[ќ
+XЭY
+B€›Ь€X\љЩ]ЬЭ]H[€Э]\О‚€›ЫЪИH›ЫЪЬЛ™Щ]
+X\љЩ]ЬЭ]KќXЪЩ\ЉB€Y€›ЫЪИ\И›Ы™N‚€ЫЫќ[ќYB‚€Иќ[€]™\ћH›Ы‹\Щ[XЭYЭ]YЮH\И[€[™\[™[ќ\\‹[Ы›B€ИЪYЭЛ€]Ьљ]\ИШњЩ\ќ][ЫњИ[™™]™\€™XXЪ\ИH^XЭ]Ь‹‚€›Ь€Э]YЮH[€Щ[‹њЪYЭЧЬЭ]YЪY\О‚€ћN‚€ЪYЫ[ИHЭ]YЮK™Щ[™\]WЬЪYЫ[КX\љЩ]ЬЭ]KЭ
+B€^Щ\^Щ\[ЫЋ‚€ЩЛ™^Щ\[ЫЉњЪYЭИЭ]YЮHZ[Y€	\И‹Э]YЮK›[YJB€ЫЫќ[ќYB€Y€›ЭЪYЫ[О‚€›ЧЬЪYЫ[ШЫЭ[ќЦЬЭ]YЮK›[YWH
+ПHB€›Ь€ЪYИ[€ЪYЫ[О‚€[ќћWЬ][ЭHH›ЫЪЛ™\ЭШ\ЪИY€ЪYЛњЪYHOHћY\И€[ЩH›ЫЪЛ™\ЭШљY€[ќћWЬљXЩHH
+€[ќћWЬ][ЭHY€ЪYЛњЪYHOHћY\И‚€[ЩH
+KЊH[ќћWЬ][ЭHY€[ќћWЬ][ЭH\И›Э›Ы™H[ЩH›Ы™JB€
+B€Y€™XЫЬ™ЬЪYЭЧЬЪYЫ[
+€Щ[‹ЫЫ›‹ЪYЛ[ќћWЬљXЩKШњЩ\ќ™YШ][›ЭЛ€XЭYQ[ЩKЪЪ\Ь™X\ЫЫЏHњ\[[ЪYЭИЫ›H‹€X\љЩ]ШЫЫќ^[X\љЩ]ЬЭ]K›Y]K™Щ]
+—Ь\\—Ъ[ќ[YЩ[ЩHЉHЬ€ЯK€
+N‚€—ЬЪYЭЧЬЪYЫ[И
+ПHB‚€И›Э\€\ЫЫ]YЫЫ\]]ЬњИЪ\™HЫ›HH[™XYKY™]ЪYX\љЩ]€ИЭ]\И[™›ЫЪЬЛ€Z\€Ш\Ъљ[И[™љ\ЪИЪXЪЬИ]™H[€Щ\\]B€ИX›\ОИ\И]Ш[››ЭЭX›Z]›ЭYЪHЬљYЪ[[\\€^XЭ]Ь‹‚€ЫЫ\]][Ы—Ь™\ЬќHЩ[‹ЫЫ\]][Ы‹њќ[Љ€Э]\Л›ЫЪЬЛЭЩ[‹њЭ]YЪY\ЛXЭ]™WЫ[Щ[€
+B€ЫЫ\]][Ы—ЬШЫЬ™\ИHЫЫ\]][Ы—Ь™\Ьќ™Щ]
+›XY\›Ш\™‹ЯJB€ЫЫ\]][Ы—ШXЭ]љ]HHЫЫ\]][Ы—Ь™\Ьќ™Щ]
+™[™Ъ[™\И‹ЯJB€ЫЫ\XЭШЫЫ\]][Ы€HЯB€›Ь€[™Ъ[™WЫ[YH[€
+›ЬљYЪ[[ШЪ[\[Ы€‹Y\]™WЪ[ќ[YЩ[ЩH‹ќXЪљXШ[Ь]X[ќ‹›X\Э\—ШњZ[€ЉN‚€ШЫЬ™HHЫЫ\]][Ы—ЬШЫЬ™\Л™Щ]
+[™Ъ[™WЫ[YKЯJB€XЭ]љ]HHЫЫ\]][Ы—ШXЭ]љ]K™Щ]
+[™Ъ[™WЫ[YKЯJB€ЫЫ\XЭШЫЫ\]][Ы–Щ[™Ъ[™WЫ[YWHHВ€™\]Z]HЋ€ШЫЬ™K™Щ]
+™\]Z]HЉK€њ™X[^™YЫ™]Ћ€ШЫЬ™K™Щ]
+њ™X[^™YЫ™]ЉK€™™Y\ИЋ€ШЫЬ™K™Щ]
+™™Y\ЧЬZYЉK€ЫЬЩYЋ€ШЫЬ™K™Щ]
+ЫЬЩYЭY\ИЉK€ќЪ[њИЋ€ШЫЬ™K™Щ]
+ќЪ[њИЉK€›ЬЬЩ\ИЋ€ШЫЬ™K™Щ]
+›ЬЬЩ\ИЉK€›Ь[€Ћ€ШЫЬ™K™Щ]
+›Ь[—ЬЬЪ][ЫњИЉK€›Ь[—Щ^ЬЭ\™HЋ€ШЫЬ™K™Щ]
+›Ь[—Щ^ЬЭ\™HЉK€›Ь[—Щ^ЬЭ\™WЫ[Z]Ћ€ШЫЬ™K™Щ]
+›Ь[—Щ^ЬЭ\™WЫ[Z]ЉK€™^ЬЭ\™WЭЪ][—ШЭ\њ™[ќЫ[Z]Ћ€ШЫЬ™K™Щ]
+™^ЬЭ\™WЭЪ][—ШЭ\њ™[ќЫ[Z]ЉK€њЪYЫ[ИЋ€XЭ]љ]K™Щ]
+њЪYЫ[ИЉK€™[ќљY\ИЋ€XЭ]љ]K™Щ]
+™[ќљY\ИЉK€њ™Z™XЭYЋ€XЭ]љ]K™Щ]
+њ™Z™XЭYЉK€њ]\ЩYШYќ\—ЫЬЬЧЬЭ™XZИЋ€XЭ]љ]K™Щ]
+њ]\ЩYШYќ\—ЫЬЬЧЬЭ™XZИЉK€Ш[™\ЭXЪЧЩY™™XЭИЋ€XЭ]љ]K™Щ]
+Ш[™\ЭXЪЧЩY™™XЭИЉK€ќZ[[™ЧЬЬЪ][ЫњЧШXЭ]]YЋ€ШЫЬ™K™Щ]
+ќZ[[™ЧЬЬЪ][ЫњЧШXЭ]]YЉK€ќZ[[™ЧЫЬ[—ЬЬЪ][ЫњИЋ€ШЫЬ™K™Щ]
+ќZ[[™ЧЫЬ[—ЬЬЪ][ЫњИЉK€ќZ[[™ЧЩ^]ЧШЫЫ\]YЋ€ШЫЬ™K™Щ]
+ќZ[[™ЧЩ^]ЧШЫЫ\]YЉK€њЩ]YЬ™YXЭ[ЫњИЋ€ШЫЬ™K™Щ]
+њЩ]YЬ™YXЭ[ЫњИЉK€ћY\ЧЩ][X]YЋ€ШЫЬ™K™Щ]
+ћY\ЧЫЬЬќ[љ]Y\ЧЩ][X]YЉK€››ЧЩ][X]YЋ€ШЫЬ™K™Щ]
+››ЧЫЬЬќ[љ]Y\ЧЩ][X]YЉK€ќ[љ\]YWЫX\љЩ]ИЋ€ШЫЬ™K™Щ]
+ќ[љ\]YWЫX\љЩ]ЧЩ][X]YЉK€њ™Z™XЭ[Ы—Ь™X\ЫЫњИЋ€ШЫЬ™K™Щ]
+њ™XЭ\њљ[™ЧЬ™Z™XЭ[Ы—Ь™X\ЫЫњИЉK€њ™Z™XЭ[Ы—Ь™X\ЫЫњЧШћWЬЭ]YЮHЋ€ШЫЬ™K™Щ]
+њ™Z™XЭ[Ы—Ь™X\ЫЫњЧШћWЬЭ]YЮHЉK€њЭ]YЮWЭ[Y][Ы€Ћ€ШЫЬ™K™Щ]
+њЭ]YЮWЭ[Y][Ы—Ь™\Э[ИЉK€›Z\ЬЩYЬ›Щљ]X›WЫЬЬќ[љ]Y\ИЋ€ШЫЬ™K™Щ]
+›Z\ЬЩYЬ›Щљ]X›WЫЬЬќ[љ]Y\ИЉK€B€ЩЛљ[™›К€”TT€УУTUUSУ€\\—ЫЫ›OI\ИX\Э\—ЬЭ]\ПI\И[Y]YЬЭ]YЪY\ПIY‚€њЪ\™YЫX\љЩ]Щ™YYI\И[™Ъ[™\ПI\И‹€›ЫЫ
+ЫЫ\]][Ы—Ь™\Ьќ™Щ]
+њ\\—ЫЫ›HЉJK€ЫЫ\]][Ы—Ь™\Ьќ™Щ]
+›X\Э\—ЬЭ]\И‹ќ[љЫ›ЭЫ€ЉK€[ЉЫЫ\]][Ы—Ь™\Ьќ™Щ]
+›X\Э\—Э[Y]YЬЭ]YЪY\И‹ЧJJK€ЫЫ\]][Ы—Ь™\Ьќ™Щ]
+њЪ\™YЫX\љЩ]Щ™YY‹ЯJK€ЫЫ\XЭШЫЫ\]][Ы‹€
+B‚€™X]\™WШЫЭ™\YЩHHX\љЩ]Щ™X]\™WЬ™\Ьќ
+Щ[‹ЫЫ›ЉB€ЪYЭЧЬ™\ЩX\ЪHЪYЭЧЬ™\ЩX\ЪЬ™\Ьќ
+Щ[‹ЫЫ›ЉB€YWШ]Y]HYWЫЭ]ЫЫYWШ]Y]
+Щ[‹ЫЫ›ЉB€ћN‚€Z[љ[™ЧЬЭ]\ИHњЫЫ‹›ШYК€Э]K™Щ]ЬЭ]\КЩ[‹ЫЫ›‹Y\]™WЫX\љЩ]Ы[Щ[ЭZ[љ[™И‹ћЯHЉHЬ€ћЯH‚€
+B€^Щ\
+\Q\њ›Ь‹[YQ\њ›ЬЉN‚€Z[љ[™ЧЬЭ]\ИHИњЭ]\ИЋ€ќ[]Z[X›HџB€[Щ[ЬШ[\\ИH[ќ
+™X]\™WШЫЭ™\YЩK™Щ]
+њ™\ЫЫ™YЭZ[љ[™ЧЫX\љЩ]И‹
+HЬ€
+B€XYЫ›ЬЭXЬИHВ€ЮXЫWЫќ[X™\€Ћ€Щ[‹—ШЮXЫWЫќ[X™\€
+ИK€ЫЫ\]YШ]Ћ€›ЭЧЪ\ЫК
+K€ЮXЫWЩ\][Ы—ЬЩXЫЫ™ИЋ€›Э[™
+\Ю[Ъ[Л™Щ]Ьќ[›љ[™ЧЫЫЬ
+
+Kќ[YJ
+HHЮXЫWЬЭ\ќYКK€›X\љЩ]ИЋ€[ЉX\љЩ]КK€›X\љЩ]ЧЬЩ[XЭYЩ›Ь—Ш[[\Ъ\ИЋ€[ЉX\љЩ]КK€™[YЪX›WЫX\љЩ]ЧШШXЪYЋ€[ќ
+Щ[‹™\ШЫЭ™\ћKњ™\Ьќ™Щ]
+™[YЪX›WШШXЪYЫX\љЩ]И‹[ЉЩ[‹™\ШЫЭ™\ћK›X\љЩ]ШШXЪJJJK€›X\љЩ]ЧЩ\ШЫЭ™\™YЫ\ЭЪ]\][Ы€Ћ€[ќ
+Щ[‹™\ШЫЭ™\ћKњ™\Ьќ™Щ]
+ќЭ[Щ\ШЫЭ™\™YЫ\ЭЪ]\][Ы€‹
+JK€›X\љЩ]ЧЩљ[\™YЫ\ЭЪ]\][Ы€Ћ€[ќ
+Щ[‹™\ШЫЭ™\ћKњ™\Ьќ™Щ]
+™љ[\™YЫ\ЭЪ]\][Ы€‹
+JK€›X\љЩ]ШШ]YЫЬљY\ЧШШXЪYЋ€Щ[‹™\ШЫЭ™\ћKњ™\Ьќ™Щ]
+Ш]YЫЬћWШЫЭ[ќИ‹ЯJK€›X\љЩ]Щ\][Ы—ШШXЪYЋ€Щ[‹™\ШЫЭ™\ћKњ™\Ьќ™Щ]
+™\][Ы—ШЫЭ[ќИ‹ЯJK€›X\љЩ]ШЫЭ™\YЩHЋ€В€™\ШЫЭ™\ћWЫ\ЭЪ]\][Ы€Ћ€Щ[‹™\ШЫЭ™\ћKњ™\Ьќ™Щ]
+›X\љЩ]ШЫЭ™\YЩWЫ\ЭЪ]\][Ы€‹ЯJK€™[YЪX›WЬШШ[—ШYЩ\ИЋ€Щ[‹™\ШЫЭ™\ћKњ™\Ьќ™Щ]
+›X\љЩ]ЬШШ[—ШЫЭ™\YЩH‹ЯJK€њЩ[XЭYЭ\ЧШЮXЫHЋ€XЭ
+Щ[XЭYЫX\љЩ]ШЫЭ™\YЩJK€[[^™YЭ\ЧШЮXЫHЋ€XЭ
+[[^™YЫX\љЩ]ШЫЭ™\YЩJK€›Ь™\›ЫЪЧЭ[]Z[X›WЭ\ЧШЮXЫHЋ€XЭ
+X\љЩ]Ш›ЫЪЧЭ[]Z[X›JK€њ™Z™XЭYЫ\ЭЪ]\][Ы€Ћ€Щ[‹™\ШЫЭ™\ћKњ™\Ьќ™Щ]
+›\ЭЬШШ[—ШЫЭ[ќИ‹ЯJK€K€›ЬЬќ[љ]WЬ[љЪ[™ИЋ€В€›Y]ЩЋ€™™YKXYќ\ЭYЭ]YЮHYЩHљ\ЪX›H\]ZY]H[YK]ЛXЫЬЩH[Y]Yљ\ЪИЪљ[љШYЩH‹€Ш[™Y]\ИЋ€[Љ[љЩYЬЪYЫ[КK€ќЬШШ[™Y]\ИЋ€В€ИќXЪЩ\€Ћ€›ЭЦОKќXЪЩ\‹њЭ]YЮHЋ€›ЭЦМLKњЭ]YЮK€њ[љЧЬШЫЬ™HЋ€›Э[™
+›Ш]
+›ЭЦМJKЉK™^XЭYЫ™]ЩYЩWЬ\—ШЫЫќXЭЋ€›Э[™
+›Ш]
+›ЭЦМWJKЉK€ќљ\ЪX›WЫ\]ZY]WЩXЭЬ€Ћ€›Э[™
+›Ш]
+›ЭЦМ—JK
+K€љYЪЬљXЩWЬ™]љY]ИЋ€›ЭЦНWKќ[Y]YЫ[Щ[Ь™]љY]ИЋ€›ЭЦН—K€љ[™\[™[ќЬ™]љY]ИЋ€›ЭЦНЧ_B€›Ь€›ЭИ[€[љЩYЬЪYЫ[ЦОЊLB€K€K€›ЫЪЬИЋ€[Љ›ЫЪЬКK€›Ь™\›ЫЪЧЩZ[\™\ИЋ€XЭ
+›ЫЪЧЩZ[\™\КK€›ЫЪЬЧЬЪЪ\YШЮXЫWШќYЩ]Ћ€ЪЪ\YШ›ЫЪЬЧШќYЩ]€›X\љЩ]Щ]WЬ]X[]HЋ€XЭ
+™X]\™WЬ]X[]WШЫЭ[ќКK€Ш[™\ЭXЪЧШ[[\Ъ\ИЋ€В€]Z[X›WЬЩ\љY\ИЋ€XЭ
+Ш[™\ЭXЪЧШЫЭ™\YЩJK€›]\ЭЫX\љЩ]Ь]\›њИЋ€XЭ
+Ш[™\ЭXЪЧЬ]\›—ШЫЭ[ќКK€ќ[YYњ[Y\ЧЫZ[ќ]\ИЋ€МKKMKЊЌK€њЫЭ\ЩWЪ[ќ\ќ[ЫZ[ќ]\ИЋ€K€ќ\Щ\ЧШЫЫ\]YШ\њЧЫЫ›HЋ€ќYK€™^\›[Э[™\›Z[™ЧШћWШ\ЬЩ]Ћ€[™\›Z[™ЧШ\ЬЩ]Ь™\ЬќЛ€K€™™X]\™WШЫЭ™\YЩHЋ€™X]\™WШЫЭ™\YЩK€њЪYЭЧЬ™\ЩX\ЪЋ€ЪYЭЧЬ™\ЩX\Ъ€ЫЫ\]][Ы€Ћ€ЫЫ\]][Ы—Ь™\Ьќ€љ\ЭЬљXШ[ЭYWШ]Y]Ћ€YWШ]Y]€Y\]™WЫ[Щ[Ћ€В€XЭ]™HЋ€›ЫЫ
+XЭ]™WЫ[Щ[™Щ]
+ќ[Y]YЉJK€њШ[\WШЫЭ[ќЋ€XЭ]™WЫ[Щ[™Щ]
+њШ[\WШЫЭ[ќ‹
+K€]Z[X›WЭZ[љ[™ЧЬШ[\\ИЋ€[Щ[ЬШ[\\Л€›Z[љ[][WЬШ[\\ИЋ€L€ќZ[љ[™ЧЬ›ЩЬ™\ЬИЋ€Z[ЉKЊ[Щ[ЬШ[\\ИИLЊ
+K€ќ[Y][Ы—ШњљY\€Ћ€XЭ]™WЫ[Щ[™Щ]
+ќ[Y][Ы—ШњљY\€ЉK€ќZ[љ[™ЧЬЭ]\ИЋ€Z[љ[™ЧЬЭ]\Л€K€ЫЬЩWЭ[Z[™ИЋ€Щ[‹—ШЫЬЩWЭ[Z[™ЧШЫЭ[ќК
+K€њЬЪ][Ы—Ы[Ыљ]Ь€Ћ€XЭ
+Щ[‹њЬЪ][Ы—Ы[Ыљ]Ь—ЬЭ]КK€™\ШЫЭ™\ћHЋ€XЭ
+Щ[‹™\ШЫЭ™\ћKњ™\Ьќ
+K€XЭ]™WЬЪYЫ[ИЋ€—ЬЪYЫ[Л€›ЬЬќ[љ]Y\ИЋ€—ЬЪYЫ[И
+И—ЬЪYЭЧЬЪYЫ[Л€њ\\—ШXЭ[ЫњИЋ€—ШXЭY€њЪ[][]YЭY\ИЋ€—ШXЭY€›™]ЧЬЪYЭЧЬЪYЫ[ИЋ€—ЬЪYЭЧЬЪYЫ[Л€њ\[[ЬЪYЭЧЬЭ]YЪY\ИЋ€[ЉЩ[‹њЪYЭЧЬЭ]YЪY\КK€њљ\ЪЧШ›ШЪЧЬ™X\ЫЫњИЋ€XЭ
+љ\ЪЧШ›ШЪЬКK€››ЧЬЪYЫ[ШћWЬЭ]YЮHЋ€XЭ
+›ЧЬЪYЫ[ШЫЭ[ќКK€›X\›љ[™ИЋ€В€Э]YЮK›[YN€Щ[‹њљ\ЪЛ›X\›љ[™КЭ]YЮK›[YJB€›Ь€Э]YЮH[€Щ[‹њЭ]YЪY\И
+ИЩ[‹њЪYЭЧЬЭ]YЪY\В€K€™^]ЫX\›љ[™ИЋ€В€Э]YЮK›[YN€Э]K™^]ЬЫXЮWЫX\›љ[™КЩ[‹ЫЫ›‹Э]YЮK›[YJB€›Ь€Э]YЮH[€Щ[‹њЭ]YЪY\И
+ИЩ[‹њЪYЭЧЬЭ]YЪY\В€K€\WЬ™\]Y\ЭЬЭ]ИЋ€XЭ
+Щ]]ЉЩ[‹ЫY[ќњ™\]Y\ЭЬЭ]И‹ЯJJK€њљ\ЪЧЫ[Z]ИЋ€В€њ›ЭXЭYЬ™\Щ\ќ™WЬ]HЋ€ЊЊ€њ\—ЭYWЬ]WЫЩ—Ш]Z[X›HЋ€ЊЛ€ќЭ[Щ^ЬЭ\™WЬ]WЫЩ—Ш]Z[X›HЋ€ЊL€™Z[WЫЬЬЧЬ]WЫЩ—Щ\]Z]HЋ€ЊL€K€B€Э]KњЩ]ЬЭ]\КЩ[‹ЫЫ›‹њ\\—ШЮXЫWЩXYЫ›ЬЭXЬИ‹њЫЫ‹™[\КXYЫ›ЬЭXЬЛЫЬќЪЩ^\ПUќYJJB€ЩЛљ[™›К€“PT’СUSђSTТTИЩ[XЭYШћWШШ]YЫЬћWЩ\][ЫЏI\И[[^™YШћWШШ]YЫЬћWЩ\][ЫЏI\И‚€›Ь™\›ЫЪЧЭ[]Z[X›OI\И[YЪX›WШYЩWШЫЭ™\YЩOI\И‹€XЭ
+Щ[XЭYЫX\љЩ]ШЫЭ™\YЩJKXЭ
+[[^™YЫX\љЩ]ШЫЭ™\YЩJK€XЭ
+X\љЩ]Ш›ЫЪЧЭ[]Z[X›JKЩ[‹™\ШЫЭ™\ћKњ™\Ьќ™Щ]
+›X\љЩ]ЬШШ[—ШЫЭ™\YЩH‹ЯJK€
+B€ЩЛљ[™›К€”TT€PT“’S‘ИШ[\\ПIYZ[љ[][OLLXЭ]™OI\ИXЭ]™WЬШ[\\ПI\И‚€ќZ[љ[™ЧЬЭ]\ПI\И[Y][Ы—ШњљY\ЏI\И‹€[Щ[ЬШ[\\ЛXYЫ›ЬЭXЬЦИY\]™WЫ[Щ[—VИXЭ]™H—K€XYЫ›ЬЭXЬЦИY\]™WЫ[Щ[—VИњШ[\WШЫЭ[ќ—KZ[љ[™ЧЬЭ]\Л™Щ]
+њЭ]\И‹ќ[љЫ›ЭЫ€ЉK€XYЫ›ЬЭXЬЦИY\]™WЫ[Щ[—VИќ[Y][Ы—ШњљY\€—K€
+B€ЩЛљ[™›К€ђРS‘HSђSTТTИX\љЩ]ЬЩ\љY\ПIY[™\›Z[™ЧЬЩ\љY\ПIYЫЭ™\YЩOI\И]\›њПI\И‚€њ™\ЫЫ™YЬ]\›—ЫX\›љ[™ПI\И‹€Ш[™\ЭXЪЧШЫЭ™\YЩK™Щ]
+›X\љЩ]ЬЩ\љY\И‹
+K€Ш[™\ЭXЪЧШЫЭ™\YЩK™Щ]
+ќ[™\›Z[™ЧЬЩ\љY\И‹
+K€ЪЩ^N€[YH›Ь€Щ^K[YH[€Ш[™\ЭXЪЧШЫЭ™\YЩKљ][\К
+B€Y€Щ^H›Э[€
+›X\љЩ]ЬЩ\љY\И‹ќ[™\›Z[™ЧЬЩ\љY\ИЉ_K€XЭ
+Ш[™\ЭXЪЧЬ]\›—ШЫЭ[ќКK€™X]\™WШЫЭ™\YЩK™Щ]
+Ш[™\ЭXЪЧЫX\›љ[™И‹ЯJK€
+B€ЩЛљ[™›К•S‘T“RS‘ИРS‘HSђSTТTИћWШ\ЬЩ]I\И‹[™\›Z[™ЧШ\ЬЩ]Ь™\ЬќКB€Э]KњЩ]ЬЭ]\КЩ[‹ЫЫ›‹њЪYЭЧЬЭ]YЮWЬ\™›Ь›X[ЩH‹њЫЫ‹™[\КЪYЭЧЬ\™›Ь›X[ЩJЩ[‹ЫЫ›ЉKЫЬќЪЩ^\ПUќYJJB€Э]KњЩ]ЬЭ]\КЩ[‹ЫЫ›‹њЪYЭЧЬ™\ЩX\ЪЬ™\Ьќ‹њЫЫ‹™[\КЪYЭЧЬ™\ЩX\ЪЫЬќЪЩ^\ПUќYJJB€Э]KњЩ]ЬЭ]\КЩ[‹ЫЫ›‹ЫЫ\]][Ы—ЫXY\›Ш\™‹њЫЫ‹™[\К€ЫЫ\]][Ы—Ь™\Ьќ™Щ]
+›XY\›Ш\™‹ЯJKЫЬќЪЩ^\ПUќYK€
+JB€Э]KњЩ]ЬЭ]\КЩ[‹ЫЫ›‹ЫЫ\]][Ы—ЬЭ]\И‹њЫЫ‹™[\КЫЫ\]][Ы—Ь™\ЬќЫЬќЪЩ^\ПUќYJJB€ЩЛљ[™›К€”ТQХИ‘TСPTђТ]ЧЫШњЩ\ќ][ЫњПIY]ЧЪЫЫ™]IJЛЊ™€‚€™Y\XШ]YЩ]™[ќПIYY\XШ]YЪЫЫ™]IJЛЊ™€X\љЩ]Ъ[\YYШњљY\ЏI\И‚€њЭ]YЮWЩ^]ПI\И^\ћWШЫЫќ™\™Щ[ЩWШXЪЭ\ЭI\ИX\љЩ]ЬЬXЪYљXПI\И‹€ЪYЭЧЬ™\ЩX\ЪИњ]ЧЫШњЩ\ќ][ЫњИ—KЪYЭЧЬ™\ЩX\ЪИњ]ЧЪЫЫ™]—K€ЪYЭЧЬ™\ЩX\ЪИ™Y\XШ]YЩ]™[ќИ—KЪYЭЧЬ™\ЩX\ЪИ™Y\XШ]YЪЫЫ™]—K€ЪYЭЧЬ™\ЩX\ЪИ›X\љЩ]Ъ[\YYШњљY\€—K€Ь›ЭЦИњЭ]YЮH—N€›ЭЦИ™^]ЫY]ЩИ—H›Ь€›ЭИ[€ЪYЭЧЬ™\ЩX\Ъ™Щ]
+њЭ]YЪY\И‹ЧJ_K€ЪYЭЧЬ™\ЩX\Ъ™Щ]
+™^\ћWШЫЫќ™\™Щ[ЩWШXЪЭ\Э‹ЯJK€ЪYЭЧЬ™\ЩX\Ъ™Щ]
+›X\љЩ]ЬЬXЪYљXЧЬЪYЭИ‹ЧJK€
+B€ЩЛљ[™›К€•ђQHUQUY\ПIYЪ[њПIYЬЬЩ\ПIY™]ШYќ\—Щ™Y\ПIJЛЊ™€™Y\ПIKЊ™€‚€›X^Щ]ЩЭЫЏIKЊ™€X\љЩ]Ъ[\YYШњљY\ЏI\ИЬЬЧЬ™X\ЫЫњПI\И‹€YWШ]Y]ИќY\И—KYWШ]Y]ИќЪ[њИ—KYWШ]Y]И›ЬЬЩ\И—K€YWШ]Y]И›™]ШYќ\—Щ™Y\И—KYWШ]Y]И™™Y\И—KYWШ]Y]И›X^Щ]ЩЭЫ€—K€YWШ]Y]И›X\љЩ]Ъ[\YYШњљY\€—KYWШ]Y]И›ЬЬЧЬ™X\ЫЫњИ—K€
+B€Э]KњЩ]ЬЭ]\КЩ[‹ЫЫ›‹њ\\—ЭYWШ]Y]‹њЫЫ‹™[\КYWШ]Y]ЫЬќЪЩ^\ПUќYJJB€Щ[‹—ШЮXЫWЫќ[X™\€
+ПHB€Э]KњЩ]ЬЭ]\КЩ[‹ЫЫ›‹њ\\—ШЮXЫWШЫЭ[ќ‹ЭЉЩ[‹—ШЮXЫWЫќ[X™\ЉJB€Э]KњЩ]ЬЭ]\КЩ[‹ЫЫ›‹њ\\—Ы\ЭШЫЫ\]YШЮXЫH‹њЫЫ‹™[\КXYЫ›ЬЭXЬЛЫЬќЪЩ^\ПUќYJJB€Z[WЬ™\ЬќHЩ[‹—ШќZ[ЩZ[WЬ™\Ьќ
+\]Z]KXYЫ›ЬЭXЬКB€Z[WЪЩ^HH€њ\\—ЩZ[WЬ™\ЬќћЭЩ^WЭ]К
+_H‚€Э]KњЩ]ЬЭ]\КЩ[‹ЫЫ›‹Z[WЪЩ^KњЫЫ‹™[\КZ[WЬ™\ЬќЫЬќЪЩ^\ПUќYJJB€Э]KњЩ]ЬЭ]\КЩ[‹ЫЫ›‹њ\\—ЩZ[WЬ™\ЬќЫ]\Э‹њЫЫ‹™[\КZ[WЬ™\ЬќЫЬќЪЩ^\ПUќYJJB‚€ЩЛљ[™›К€њ\\€ЮXЫHЫЫ\]YЙY€	YШXЪYX\љЩ]Л	Y›ЫЪЬЛ‚€‰YЪYЫ[Л	YЪ[][]YXЭ[ЫњЛ	Y™]ИЪYЭИШњЩ\ќ][ЫњЛ‚€™\]Z]OIKЊ™€Z[WЬ›IKЊ™‰\И‹€Щ[‹—ШЮXЫWЫќ[X™\‹€[ЉX\љЩ]КK€[Љ›ЫЪЬКK€—ЬЪYЫ[Л€—ШXЭY€—ЬЪYЭЧЬЪYЫ[Л€\]Z]K€Z[WЬ›€
+€€ТТSХТUТУ—H‚€Y€Щ[‹њљ\ЪЛљЪ[ЬЭЪ]ЪЫЫЉ
+B€[ЩH€‚€
+K€
+B€Y€—ШXЭYOH‚€Y€—ЬЪYЫ[О‚€ЩЛљ[™›Књ\\€ШШ[€[XЭ]љ]N€ЪYЫ[ИЩ\™H›ШЪЩYЬ€ЫЭ[›Эљ[И™X\ЫЫњПI\И‹XЭ
+љ\ЪЧШ›ШЪЬКJB€[Y€›Э›ЫЪЬО‚€ЩЛљ[™›Књ\\€ШШ[€[XЭ]љ]N€›И\ШX›HЬ™\€›ЫЪЬОИ›ИY\И›ЬЩYЉB€[ЩN‚€ЩЛљ[™›Књ\\€ШШ[€[XЭ]љ]N€Э]YЪY\И›Э[™›И™YKX]Ш\™H[ќћNИ›ИY\И›ЬЩYЉB‚€\Ю[ИY€Ь™Yњ™\ЪЫ\ЭYШЫЫX›ЧЫX\љЩ]КЩ[ЉHO€›Ы™N‚€€€ђШXЪHX›XЫH\ЭYШ[ЪHЫЫX›ИYЬИ[™][Э\ИЪ]™XY[Ы›HСUЛ€€€‚€™]љ[Э\ИHЭ]K™Щ]ЬЭ]\КЩ[‹ЫЫ›‹›\ЭYШЫЫX›ЧЫ\ЭЬ™Yњ™\Ъ‹€ЉHЬ€€‚€›ЭИH™]][YK››ЭК•UКB€Y€™]љ[Э\О‚€ћN‚€Y€
+›ЭИH™]][YK™њ›ЫZ\ЫЩ›Ь›X]
+™]љ[Э\Лњ™\XЩJ–€‹ЉМЊЉJJKќЭ[ЬЩXЫЫ™К
+HN‚€™]\›‚€^Щ\[YQ\њ›ЬЋ‚€\ЬВ€Э\њЫЬ€H›Ы™B€YЩ\ИH€\]YH€Ъ[HYЩ\ИN‚€ћN‚€™\ЬЫњЩHH]ШZ]Щ[‹ЫY[ќ™Щ]Ы][]\љX]WЩ]™[ќК€Ъ]Ы™\ЭYЫX\љЩ]ПUќYK[Z]LЊЭ\њЫЬЏXЭ\њЫЬ‹€
+B€^Щ\^Щ\[ЫЋ‚€ЩЛ™^Щ\[ЫЉ›\ЭYЫЫX›ИX\љЩ]™Yњ™\ЪZ[YЉB€™]\›‚€]™[ќИH™\ЬЫњЩK™Щ]
+™]™[ќИЉHЬ€ЧB€ШњЩ\ќ™YH›ЭЛљ\ЫЩ›Ь›X]
+
+B€›Ь€]™[ќ[€]™[ќО‚€›Ь€X\љЩ][€]™[ќ™Щ]
+›X\љЩ]ИЉHЬ€ЧN‚€Щ[XЭYHX\љЩ]™Щ]
+›]™WЬЩ[XЭYЫYЬИЉHЬ€ЧB€›Ь›X[^™YHЧB€›Ь€YИ[€Щ[XЭY‚€XЪЩ\€HYЛ™Щ]
+›X\љЩ]ЭXЪЩ\€ЉHЬ€YЛ™Щ]
+ќXЪЩ\€ЉB€ЪYHHЭЉYЛ™Щ]
+њЪYHЉHЬ€€ЉK›ЭЩ\Љ
+B€Y€XЪЩ\€[™ЪYH[€
+ћY\И‹››ИЉN‚€›Ь›X[^™Y\[™
+И›X\љЩ]ЭXЪЩ\€Ћ€XЪЩ\‹њЪYHЋ€ЪY_JB€Y€[Љ›Ь›X[^™Y
+H€Ь€›ЭX\љЩ]™Щ]
+ќXЪЩ\€ЉN‚€ЫЫќ[ќYB€›Ь›X[^™YњЫЬќ
+Щ^O[[X™H][N€
+][VИ›X\љЩ]ЭXЪЩ\€—K][VИњЪYH—JJB€Y\ЧШљYHЫ\њКX\љЩ]™Щ]
+ћY\ЧШљYЩЫ\њИ‹X\љЩ]™Щ]
+ћY\ЧШљYЉJJB€Y\ЧШ\ЪИHЫ\њКX\љЩ]™Щ]
+ћY\ЧШ\ЪЧЩЫ\њИ‹X\љЩ]™Щ]
+ћY\ЧШ\ЪИЉJJB€Щ[‹ЫЫ›‹™^XЭ]J€’S”СT•S•И›ЭЪШ[ЪWШЫЫX›ЧЫX\љЩ]КXЪЩ\‹Щ[XЭYЫYЬЧЪњЫЫ‹Y\ЧШљYY\ЧШ\ЪЛ\]YШ]
+H‚€•ђSQTКЛЛЛЛКHУ€УУ‘“PХ
+XЪЩ\ЉHИTUHСU‚€њЩ[XЭYЫYЬЧЪњЫЫЏY^ЫYYњЩ[XЭYЫYЬЧЪњЫЫ‹Y\ЧШљYY^ЫYYћY\ЧШљY‚€ћY\ЧШ\ЪПY^ЫYYћY\ЧШ\ЪЛ\]YШ]Y^ЫYYќ\]YШ]‹€
+X\љЩ]ИќXЪЩ\€—KњЫЫ‹™[\К›Ь›X[^™YЩ\\]ЬњПJ‹‹Ћ€ЉJKY\ЧШљYY\ЧШ\ЪЛШњЩ\ќ™Y
+K€
+B€\]Y
+ПHB€YЩ\И
+ПHB€Э\њЫЬ€H™\ЬЫњЩK™Щ]
+Э\њЫЬ€ЉB€Y€›ЭЭ\њЫЬ€Ь€›Э]™[ќО‚€њ™XZВ€Э]KњЩ]ЬЭ]\КЩ[‹ЫЫ›‹›\ЭYШЫЫX›ЧЫ\ЭЬ™Yњ™\Ъ‹›ЭЛљ\ЫЩ›Ь›X]
+
+JB€Э]KњЩ]ЬЭ]\КЩ[‹ЫЫ›‹›\ЭYШЫЫX›ЧЫX\љЩ]ЧЬЩY[€‹ЭЉ\]Y
+JB€Щ[‹ЫЫ›‹ЫЫ[Z]
+
+B‚‚™Y€ЩЉ[YJHO€›Ш]›Ы™N‚€ћN‚€™]\›€
+€›Ш]
+[YJB€Y€[YH\И›Э›Ы™B€[ЩH›Ы™B€
+B€^Щ\
+\Q\њ›Ь‹[YQ\њ›ЬЉN‚€™]\›€›Ы™B‚‚™Y€ќZ[
+€\™ЬО€\™Ь\њЩK“[Y\ЬXЩK€Щ][™ЬО€Щ][™ЬЛЉHO€^XЭ][Ы‘[™Ъ[™N‚€[ЩHH\™ЬЛ›[ЩHЬ€Щ][™ЬЛќY[™ЧЫ[ЩKќ[YB‚€Y€[ЩHOHњ\\€Ћ‚€Z\ЩHќ[ќ[YQ\њ›ЬЉ€”‘Q•TСQ€\И[™Ъ[™HЭ\ЬќИ‚€њ\\€Y[™ИЫ›H‚€
+B‚€ИЭ\ќ\\И™XY[Ы›H[ќ[]X\ЩH[ќYЬљ]K\\€XШЫЭ[ќ[™Л[™€ИZ[љ[][Hњ™YK\ЬXЩHЪXЪЬИ\ЬЛ€™\XЩ[Y[ќШЫЫ\XЭ[Ы€\И[€^XЪ]€ИЩ™›[™HЬ\][Ы€[™\И™]™\€ќ[€\И\ќЩ€[€]]ЫX]XИ™\Э\ќ‚€ЭЬYЩKњЭ\ќ\ЪX[ШЪXЪК—ФU
+B€ЫЫ›€HЭ]KЫЫ›™XЭ
+
+B‚€ИX›XИX\љЩ]]HЫ›K€›ИTHЬ™Y[ќX[Л‚€ЫY[ќHШ[ЪPЫY[ќ
+\ЩWЭ\›T“СРђTСJB‚€^XЭ]Ь€H\\‘^XЭ]ЬЉ€ЫY[ќ€ЫЫ›‹€Э\ќ[™ЧШШ\ЪX\™ЬЛ[љЬ›Ы€
+B‚€Э]YЪY\ИHВ€ХђUQТQTЦЫ[YWJ
+B€›Ь€[YH[€\™ЬЛњЭ]YЪY\В€B‚€ШШ[—ЬЩ\љY\ИH\Э
+XЭ™њ›ЫZЩ^\КК\™ЬЛњЩ\љY\ЛђUUИ—JJB‚€™]\›€^XЭ][Ы‘[™Ъ[™J€Щ][™ЬП\Щ][™ЬЛ€[ЩOHњ\\€‹€Э]YЪY\П\Э]YЪY\Л€Щ\љY\П\ШШ[—ЬЩ\љY\Л€ЫY[ќXЫY[ќ€^XЭ]ЬЏY^XЭ]Ь‹€ЫЫ›ЏXЫЫ›‹€[ќ\ќ[X\™ЬЛљ[ќ\ќ[€[љЬ›ЫX\™ЬЛ[љЬ›Ы€
+B‚‚™Y€XZ[Љ
+HO€›Ы™N‚€ЩЩЪ[™Л\ЪXРЫЫ™љYК€]™[[ЩЩЪ[™Л’S‘“Л€›Ь›X]J€‰J\ШЭ[YJ\И	J]™[[YJ\И‚€‰J[YJ\И	JY\ЬШYЩJ\И‚€
+K€
+B‚€\њЩ\€H\™Ь\њЩKђ\™Э[Y[ќ\њЩ\Љ€\ШЬљ\[ЫЏH’Ш[ЪH\\‹]Y[™И[™Ъ[™H‚€
+B‚€\њЩ\‹YШ\™Э[Y[ќ
+€‹K[[ЩH‹€ЪЪXЩ\ПVИњ\\€—K€Y][Hњ\\€‹€
+B‚€\њЩ\‹YШ\™Э[Y[ќ
+€‹K\Э]YЪY\И‹€\™ЬПHЉИ‹€Y][QQђUSФХђUQТQTЛ€ЪЪXЩ\П\ЫЬќY
+ХђUQТQTКK€
+B‚€\њЩ\‹YШ\™Э[Y[ќ
+€‹K\Щ\љY\И‹€\™ЬПHЉИ‹€Y][QQђUSФСT’QTЛ€
+B‚€\њЩ\‹YШ\™Э[Y[ќ
+€‹KZ[ќ\ќ[‹€\OY›Ш]€Y][MЊЊ€
+B‚€\њЩ\‹YШ\™Э[Y[ќ
+€‹KX[љЬ›Ы‹€\OY›Ш]€Y][LLЊ€
+B‚€\њЩ\‹YШ\™Э[Y[ќ
+€‹KY\][Ы€‹€\OY›Ш]€Y][S›Ы™K€
+B‚€\™ЬИH\њЩ\‹њ\њЩWШ\™ЬК
+B‚€Щ][™ЬИHЩ]ЬЩ][™ЬК
+B€[™Ъ[™HHќZ[
+\™ЬЛЩ][™ЬКB‚€\Ю[ИY€Ьќ[Љ
+HO€›Ы™N‚€ћN‚€]ШZ][™Ъ[™Kњќ[Љ€X^ЬЩXЫЫ™ПX\™ЬЛ™\][Ы‚€
+B€љ[[N‚€]ШZ][™Ъ[™KЫY[ќXЫЬЩJ
+B€[™Ъ[™KЫЫ›‹ЫЬЩJ
+B‚€\Ю[Ъ[Лњќ[ЉЬќ[Љ
+JB‚‚љY€ЧЫ[YWЧИOH—ЧЫXZ[—ЧИЋ‚€XZ[Љ
+B
