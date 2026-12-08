@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -32,6 +33,7 @@ TRADE_CAP_FRACTION = 0.03
 OPEN_CAP_FRACTION = 0.10
 DAILY_LOSS_FRACTION = 0.10
 TRAIL_ACTIVATION_NET_PER_CONTRACT = 0.20
+STRATEGY_LOSS_STREAK_PAUSE = 4
 
 
 def _duration(state: MarketState) -> str:
@@ -240,17 +242,25 @@ class CompetitionArena:
 
     def _calibrate_probability(self, engine: str, strategy: str, event: str,
                                probability: float) -> tuple[float, dict]:
-        """Apply a strategy-specific bias correction only after a clean holdout win.
+        """Learn a bounded bias from this engine's completed and rejected outcomes.
 
-        The source is official resolved competition trades, grouped by event so
-        sibling contracts cannot inflate the sample. The correction is learned
-        on the older 70%; it must improve Brier score on the later 30% before
-        being used. Until then, the original strategy probability passes through.
+        Rejected opportunities use the official market result and the fair/market
+        probabilities recorded when the decision was made. Both sources are
+        grouped by event, trained on older data, and must improve a later holdout.
         """
         rows = self.conn.execute(
-            "SELECT COALESCE(NULLIF(event_ticker,''),ticker),closed_at,fair_value_yes,market_result "
-            "FROM bot_competition_trades WHERE engine=? AND strategy=? AND status='closed' "
-            "AND market_result IN ('yes','no') ORDER BY closed_at,id", (engine, strategy),
+            "SELECT event_key,observed_at,fair_value_yes,market_result,source FROM ("
+            " SELECT COALESCE(NULLIF(event_ticker,''),ticker) event_key,closed_at observed_at,"
+            " fair_value_yes,market_result,'completed_trade' source,id row_id "
+            " FROM bot_competition_trades WHERE engine=? AND strategy=? AND status='closed'"
+            " AND market_result IN ('yes','no')"
+            " UNION ALL"
+            " SELECT COALESCE(NULLIF(m.event_ticker,''),d.ticker),d.created_at,d.fair_value_yes,"
+            " lower(m.result),'rejected_opportunity',d.id"
+            " FROM bot_competition_decisions d JOIN markets m ON m.ticker=d.ticker"
+            " WHERE d.engine=? AND d.strategy=? AND d.allowed=0"
+            " AND lower(COALESCE(m.result,'')) IN ('yes','no') AND d.fair_value_yes IS NOT NULL"
+            ") ORDER BY observed_at,row_id", (engine, strategy, engine, strategy),
         ).fetchall()
         grouped: dict[str, tuple] = {}
         for row in rows:
@@ -259,7 +269,10 @@ class CompetitionArena:
         n = len(history)
         split = int(math.floor(n * 0.70))
         validation = history[split:]
-        status = {"samples": n, "validation_samples": len(validation),
+        sources = Counter(str(row[4]) for row in history)
+        status = {"samples": n, "completed_trade_samples": int(sources["completed_trade"]),
+                  "rejected_opportunity_samples": int(sources["rejected_opportunity"]),
+                  "validation_samples": len(validation),
                   "active": False, "holdout_brier_gain": None}
         if n < 40 or split < 28 or len(validation) < 12:
             return probability, status
@@ -284,6 +297,69 @@ class CompetitionArena:
         if current and current in grouped:
             return probability, status
         return max(0.01, min(0.99, probability + correction)), status
+
+    def _loss_streak(self, engine: str, strategy: str) -> int:
+        rows = self.conn.execute(
+            "SELECT realized_net FROM bot_competition_trades WHERE engine=? AND strategy=? "
+            "AND status='closed' ORDER BY closed_at DESC,id DESC LIMIT ?",
+            (engine, strategy, STRATEGY_LOSS_STREAK_PAUSE),
+        ).fetchall()
+        streak = 0
+        for (net,) in rows:
+            if float(net or 0.0) >= 0.0:
+                break
+            streak += 1
+        return streak
+
+    def _shadow_strategy_holdout(self, strategy: str) -> dict:
+        """Test shadow-only strategy P/L on distinct settled events, chronologically."""
+        rows = self.conn.execute(
+            "SELECT COALESCE(NULLIF(m.event_ticker,''),t.ticker),t.created_at,t.hold_pnl "
+            "FROM bot_shadow_trades t LEFT JOIN markets m ON m.ticker=t.ticker "
+            "WHERE t.strategy=? AND t.status='settled' AND t.hold_pnl IS NOT NULL "
+            "AND t.market_result IN ('yes','no') ORDER BY t.created_at,t.id", (strategy,),
+        ).fetchall()
+        events: dict[str, tuple] = {}
+        for row in rows:
+            events.setdefault(str(row[0]), row)
+        sample = sorted(events.values(), key=lambda row: row[1])
+        split = int(math.floor(len(sample) * 0.70))
+        train, holdout = sample[:split], sample[split:]
+        train_net = sum(float(row[2] or 0.0) for row in train)
+        holdout_net = sum(float(row[2] or 0.0) for row in holdout)
+        valid = len(sample) >= 20 and len(holdout) >= 6 and train_net > 0 and holdout_net > 0
+        return {"distinct_events": len(sample), "train_events": len(train),
+                "holdout_events": len(holdout), "train_net": round(train_net, 4),
+                "holdout_net": round(holdout_net, 4), "positive_holdout": valid}
+
+    @staticmethod
+    def _shared_market_feed(states: list[MarketState], books: dict[str, Book]) -> dict:
+        """Summarize the exact same quote universe passed to every engine."""
+        feed: dict[str, tuple[str, bool, bool]] = {}
+        for market in states:
+            if market.meta.get("_paper_position_only"):
+                continue
+            book = books.get(market.ticker)
+            if book is None:
+                continue
+            yes_quote = _entry_price(book, "yes") is not None
+            no_quote = _entry_price(book, "no") is not None
+            if not (yes_quote or no_quote):
+                continue
+            category = str(market.meta.get("_paper_category") or
+                           market.meta.get("category") or "Other")
+            feed[str(market.ticker)] = (category, yes_quote, no_quote)
+        category_counts = Counter(row[0] for row in feed.values())
+        tickers = sorted(feed)
+        return {
+            "unique_markets": len(tickers),
+            "yes_entry_quotes": sum(int(row[1]) for row in feed.values()),
+            "no_entry_quotes": sum(int(row[2]) for row in feed.values()),
+            "both_sides_quoted": sum(int(row[1] and row[2]) for row in feed.values()),
+            "categories": dict(sorted(category_counts.items())),
+            "ticker_set_sha256": hashlib.sha256("\n".join(tickers).encode()).hexdigest(),
+            "storage_note": "per-cycle aggregate only; no extra per-market rows are stored",
+        }
 
     def _mark_and_close(self, states: list[MarketState], books: dict[str, Book]) -> dict:
         by_ticker = {market.ticker: market for market in states}
@@ -382,14 +458,24 @@ class CompetitionArena:
 
     def _candidates(self, engine: str, market: MarketState, book: Book,
                     strategy_set: list[Strategy], ctx: Context,
-                    active_model: dict | None, approved_master: set[str]) -> list[tuple]:
+                    active_model: dict | None, approved_master: set[str],
+                    candle_effects: Counter | None = None) -> list[tuple]:
         proposals = []
         for strategy in strategy_set:
+            features = market.meta.get("_paper_intelligence") or {}
+            if strategy.name == "cross_market_candles":
+                features.pop("candlestick_decision_veto", None)
             try:
                 signals = strategy.generate_signals(market, ctx)
             except Exception:
                 log.exception("competition strategy failed engine=%s strategy=%s", engine, strategy.name)
                 continue
+            if strategy.name == "cross_market_candles" and candle_effects is not None:
+                veto = features.pop("candlestick_decision_veto", None)
+                if veto:
+                    candle_effects["candlestick_vetoes"] += 1
+                elif signals:
+                    candle_effects["candlestick_supported_signals"] += len(signals)
             for sig in signals or []:
                 probability = predict_yes(
                     active_model,
@@ -447,6 +533,7 @@ class CompetitionArena:
         """Mark existing positions, then simulate bounded, fee-aware new entries."""
         closed = self._mark_and_close(states, books)
         self._refresh_daily_baselines(books)
+        shared_feed = self._shared_market_feed(states, books)
         sets = self.strategy_sets(champion_strategies)
         # Master evaluates an independent union, but only validated strategies
         # can receive capital. At startup the correct action is to wait.
@@ -456,8 +543,22 @@ class CompetitionArena:
             sets["master_brain"] = [STRATEGIES[name]() for name in names if name in STRATEGIES]
         approved_master = set(self._master_validated())
         summary = {engine: {"signals": 0, "entries": 0, "rejected": 0,
-                            "reason_counts": Counter()} for engine in ENGINES}
+                            "reason_counts": Counter(), "paused_after_loss_streak": {},
+                            "candlestick_effects": Counter()} for engine in ENGINES}
         for engine in ENGINES:
+            if engine != "master_brain":
+                active_strategies = []
+                for strategy in sets[engine]:
+                    streak = self._loss_streak(engine, strategy.name)
+                    if streak >= STRATEGY_LOSS_STREAK_PAUSE:
+                        shadow = self._shadow_strategy_holdout(strategy.name)
+                        if not shadow["positive_holdout"]:
+                            summary[engine]["paused_after_loss_streak"][strategy.name] = {
+                                "consecutive_losses": streak, "shadow_holdout": shadow,
+                            }
+                            continue
+                    active_strategies.append(strategy)
+                sets[engine] = active_strategies
             ctx = copy.copy(context)
             ctx.positions = {ticker: contracts for ticker, contracts in self.conn.execute(
                 "SELECT ticker,contracts FROM bot_competition_trades WHERE engine=? AND status='open'",
@@ -470,6 +571,7 @@ class CompetitionArena:
                     continue
                 for sig, fair, model_probability in self._candidates(
                     engine, market, book, sets[engine], ctx, active_model, approved_master,
+                    summary[engine]["candlestick_effects"],
                 ):
                     summary[engine]["signals"] += 1
                     side_levels = book.asks if sig.side == "yes" else book.bids
@@ -556,10 +658,13 @@ class CompetitionArena:
                 allowed = reason == "eligible" and contracts > 0
                 self.conn.execute(
                     "INSERT OR IGNORE INTO bot_competition_decisions"
-                    "(engine,ticker,time_bucket,side,strategy,allowed,reason,expected_net_per_contract,created_at)"
-                    " VALUES(?,?,?,?,?,?,?,?,?)",
+                    "(engine,ticker,time_bucket,side,strategy,allowed,reason,expected_net_per_contract,"
+                    "fair_value_yes,entry_market_yes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     (engine, market.ticker, int(market.ts.timestamp()) // 300, sig.side,
-                     sig.strategy, int(allowed), reason, review.get("conservative_net_per_contract"), now_iso()),
+                     sig.strategy, int(allowed), reason, review.get("conservative_net_per_contract"),
+                     fair, (book.best_bid + book.best_ask) / 2
+                     if book.best_bid is not None and book.best_ask is not None else market.mid,
+                     now_iso()),
                 )
                 if allowed:
                     fee = taker_fee(price, contracts)
@@ -601,9 +706,10 @@ class CompetitionArena:
                 "master_status": "active" if approved_master else "research_hold_insufficient_validation",
                 "engines": {name: {**item, "reason_counts": dict(item["reason_counts"])}
                             for name, item in summary.items()},
-                "leaderboard": self.leaderboard(books)}
+                "shared_market_feed": shared_feed,
+                "leaderboard": self.leaderboard(books, shared_feed)}
 
-    def leaderboard(self, books: dict[str, Book]) -> dict:
+    def leaderboard(self, books: dict[str, Book], shared_feed: dict | None = None) -> dict:
         report = {}
         for engine in ENGINES:
             equity, exposure, mark = self._equity(engine, books)
@@ -628,6 +734,14 @@ class CompetitionArena:
                 "SUM(CASE WHEN side='no' THEN 1 ELSE 0 END),COUNT(DISTINCT ticker) "
                 "FROM bot_competition_decisions WHERE engine=?",
                 (engine,),
+            ).fetchone()
+            available_after_reserve = max(0.0, equity * (1.0 - RESERVE_FRACTION))
+            open_exposure_limit = available_after_reserve * OPEN_CAP_FRACTION
+            trailing = self.conn.execute(
+                "SELECT SUM(CASE WHEN trail_activated=1 THEN 1 ELSE 0 END),"
+                "SUM(CASE WHEN status='open' AND trail_activated=1 THEN 1 ELSE 0 END),"
+                "SUM(CASE WHEN close_reason='trailing_reversal_after_activation' THEN 1 ELSE 0 END) "
+                "FROM bot_competition_trades WHERE engine=?", (engine,),
             ).fetchone()
             validation_rows = self.conn.execute(
                 "SELECT fair_value_yes,entry_market_yes,market_result,closed_at FROM bot_competition_trades "
@@ -683,6 +797,12 @@ class CompetitionArena:
                 "equity": round(equity, 4), "realized_net": round(float(account[1]), 4),
                 "unrealized_net_estimate": round(equity - float(account[0]) - float(account[1]), 4),
                 "fees_paid": round(float(account[2]), 4), "open_exposure": round(exposure, 4),
+                "open_exposure_limit": round(open_exposure_limit, 4),
+                "exposure_within_current_limit": exposure <= open_exposure_limit + 1e-8,
+                "shared_market_feed": shared_feed or {},
+                "trailing_positions_activated": int(trailing[0] or 0),
+                "trailing_open_positions": int(trailing[1] or 0),
+                "trailing_exits_completed": int(trailing[2] or 0),
                 "open_positions": int(self.conn.execute(
                     "SELECT COUNT(*) FROM bot_competition_trades WHERE engine=? AND status='open'",
                     (engine,),

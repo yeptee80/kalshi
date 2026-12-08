@@ -89,6 +89,193 @@ def test_competition_sizes_to_visible_liquidity_before_rejecting(tmp_path):
     conn.close()
 
 
+def test_same_shared_market_feed_and_both_entry_quotes_reach_every_engine(tmp_path):
+    conn = state.connect(tmp_path / "competition-shared-feed.db")
+    arena = CompetitionArena(conn)
+    first = market()
+    second = MarketState(
+        ticker="KXTEST-SECOND", ts=first.ts, yes_bid=0.40, yes_ask=0.41, last=0.40,
+        volume=20, meta={**first.meta, "event_ticker": "KXTEST-SECOND"},
+    )
+    books = {
+        first.ticker: Book(bids=[(0.35, 20)], asks=[(0.36, 20)]),
+        second.ticker: Book(bids=[(0.40, 20)], asks=[(0.41, 20)]),
+    }
+    report = arena.run([first, second], books, Context(), [], {})
+
+    feed = report["shared_market_feed"]
+    assert feed["unique_markets"] == 2
+    assert feed["yes_entry_quotes"] == feed["no_entry_quotes"] == 2
+    assert feed["both_sides_quoted"] == 2
+    for engine in ENGINES:
+        assert report["leaderboard"][engine]["shared_market_feed"] == feed
+    # The shared quote summary is aggregate-only and does not inflate durable rows.
+    assert conn.execute("SELECT COUNT(*) FROM bot_competition_decisions").fetchone()[0] == 0
+    conn.close()
+
+
+def test_open_exposure_report_tracks_dynamic_limit(tmp_path):
+    conn = state.connect(tmp_path / "competition-exposure-audit.db")
+    arena = CompetitionArena(conn)
+    candidates = []
+    books = {}
+    now = dt.datetime.now(dt.UTC)
+    for index in range(40):
+        ticker = f"KXTEST-EXPOSURE-{index}"
+        candidates.append(MarketState(
+            ticker=ticker, ts=now, yes_bid=0.35, yes_ask=0.36, last=0.35,
+            volume=100, meta={"event_ticker": ticker, "_paper_category": "Test"},
+        ))
+        books[ticker] = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
+    arena.strategy_sets = lambda champion: {engine: [PositiveEdge()] for engine in ENGINES}
+
+    report = arena.run(candidates, books, Context(), [PositiveEdge()], {})
+    account = report["leaderboard"]["original_champion"]
+    assert account["open_exposure"] <= account["open_exposure_limit"]
+    assert account["exposure_within_current_limit"] is True
+    conn.close()
+
+
+def test_rejected_opportunities_calibrate_only_their_own_engine(tmp_path):
+    conn = state.connect(tmp_path / "competition-rejected-learning.db")
+    arena = CompetitionArena(conn)
+    for index in range(40):
+        ticker = f"KXREJECT-{index}"
+        result = "yes" if index % 5 < 3 else "no"
+        conn.execute(
+            "INSERT INTO markets(ticker,event_ticker,result) VALUES(?,?,?)",
+            (ticker, f"EVENT-{index}", result),
+        )
+        conn.execute(
+            "INSERT INTO bot_competition_decisions"
+            "(engine,ticker,time_bucket,side,strategy,allowed,reason,expected_net_per_contract,"
+            "fair_value_yes,entry_market_yes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            ("technical_quant", ticker, index, "yes", "rejected_model", 0,
+             "fees and slippage erase estimated edge", 0.01, 0.80, 0.50,
+             f"2026-11-{(index % 28) + 1:02}T00:00:00+00:00"),
+        )
+    conn.commit()
+
+    learned, evidence = arena._calibrate_probability(
+        "technical_quant", "rejected_model", "NEW-EVENT", 0.80,
+    )
+    other_engine, other_evidence = arena._calibrate_probability(
+        "adaptive_intelligence", "rejected_model", "NEW-EVENT", 0.80,
+    )
+    assert evidence["active"] is True
+    assert evidence["rejected_opportunity_samples"] == 40
+    assert learned < 0.80
+    assert other_engine == 0.80
+    assert other_evidence["samples"] == 0
+    conn.close()
+
+
+def test_four_consecutive_strategy_losses_pause_only_that_strategy(tmp_path):
+    conn = state.connect(tmp_path / "competition-loss-streak.db")
+    arena = CompetitionArena(conn)
+    for index in range(4):
+        conn.execute(
+            "INSERT INTO bot_competition_trades"
+            "(engine,ticker,side,contracts,entry_price,entry_fee,exit_price,exit_fee,realized_net,"
+            "strategy,category,duration_bucket,event_ticker,fair_value_yes,opened_at,closed_at,status) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("technical_quant", f"LOSS-{index}", "yes", 1, 0.50, 0.01, 0.40, 0.01,
+             -0.12, "expiry_convergence", "Test", "under_1h", f"LOSS-EVENT-{index}", 0.60,
+             f"2026-12-0{index+1}T00:00:00+00:00", f"2026-12-0{index+1}T00:01:00+00:00", "closed"),
+        )
+    conn.commit()
+
+    class ExpirySignal(PositiveEdge):
+        name = "expiry_convergence"
+
+    arena.strategy_sets = lambda champion: {
+        "original_champion": [], "adaptive_intelligence": [],
+        "technical_quant": [ExpirySignal(), PositiveEdge()],
+        "master_brain": [],
+    }
+    candidate = market()
+    book = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
+    report = arena.run([candidate], {candidate.ticker: book}, Context(), [], {})
+
+    paused = report["engines"]["technical_quant"]["paused_after_loss_streak"]
+    assert paused["expiry_convergence"]["consecutive_losses"] == 4
+    assert paused["expiry_convergence"]["shadow_holdout"]["positive_holdout"] is False
+    expiry_trades = conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='technical_quant' "
+        "AND strategy='expiry_convergence'"
+    ).fetchone()[0]
+    assert expiry_trades == 4
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='technical_quant' "
+        "AND strategy='test_positive_edge'"
+    ).fetchone()[0] == 1
+    # Master keeps its independent 20-event promotion gate.
+    assert report["master_status"] == "research_hold_insufficient_validation"
+    conn.close()
+
+
+def test_shadow_strategy_holdout_uses_distinct_resolved_events(tmp_path):
+    conn = state.connect(tmp_path / "competition-shadow-holdout.db")
+    arena = CompetitionArena(conn)
+    for index in range(20):
+        ticker = f"KXSHADOW-{index}"
+        conn.execute(
+            "INSERT INTO markets(ticker,event_ticker,result) VALUES(?,?,?)",
+            (ticker, f"SHADOW-EVENT-{index}", "yes"),
+        )
+        conn.execute(
+            "INSERT INTO bot_shadow_trades"
+            "(strategy,ticker,side,fair_value,entry_price,signal_bucket,created_at,"
+            "market_result,hold_pnl,status) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ("expiry_convergence", ticker, "yes", 0.8, 0.6, index,
+             f"2026-11-{index+1:02}T00:00:00+00:00", "yes", 0.05, "settled"),
+        )
+    # Repeated observations from one event must not satisfy the evidence floor.
+    for index in range(3):
+        ticker = f"KXSHADOW-CORRELATED-{index}"
+        conn.execute(
+            "INSERT INTO markets(ticker,event_ticker,result) VALUES(?,?,?)",
+            (ticker, "SHADOW-EVENT-0", "yes"),
+        )
+        conn.execute(
+            "INSERT INTO bot_shadow_trades"
+            "(strategy,ticker,side,fair_value,entry_price,signal_bucket,created_at,"
+            "market_result,hold_pnl,status) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ("expiry_convergence", ticker, "yes", 0.8, 0.6, index + 100,
+             f"2026-12-{index+1:02}T00:00:00+00:00", "yes", 0.05, "settled"),
+        )
+    conn.commit()
+
+    validation = arena._shadow_strategy_holdout("expiry_convergence")
+    assert validation["distinct_events"] == 20
+    assert validation["holdout_events"] == 6
+    assert validation["positive_holdout"] is True
+    conn.close()
+
+
+def test_competition_trailing_activation_and_reversal_are_reported(tmp_path):
+    conn = state.connect(tmp_path / "competition-trailing-audit.db")
+    arena = CompetitionArena(conn)
+    candidate = market()
+    initial = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
+    arena.run([candidate], {candidate.ticker: initial}, Context(), [PositiveEdge()], {})
+
+    # A fee-aware net peak above $0.20 arms trailing protection. A later giveback
+    # closes the simulated position, while a $0.20 gain itself does not force exit.
+    assert arena.monitor_quote(candidate.ticker,
+                               Book(bids=[(0.60, 100)], asks=[(0.61, 100)])) == 0
+    row = conn.execute(
+        "SELECT status,trail_activated FROM bot_competition_trades WHERE engine='original_champion'"
+    ).fetchone()
+    assert tuple(row) == ("open", 1)
+    assert arena.monitor_quote(candidate.ticker,
+                               Book(bids=[(0.53, 100)], asks=[(0.54, 100)])) == 1
+    report = arena.leaderboard({})["original_champion"]
+    assert report["trailing_positions_activated"] == 1
+    assert report["trailing_exits_completed"] == 1
+    conn.close()
+
+
 def test_adaptive_engine_uses_validated_model_when_specialist_feeds_are_empty(tmp_path, monkeypatch):
     conn = state.connect(tmp_path / "competition-adaptive-model.db")
     arena = CompetitionArena(conn)

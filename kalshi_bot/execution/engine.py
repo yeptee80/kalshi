@@ -1709,9 +1709,17 @@ class ExecutionEngine:
                 "wins": score.get("wins"),
                 "losses": score.get("losses"),
                 "open": score.get("open_positions"),
+                "open_exposure": score.get("open_exposure"),
+                "open_exposure_limit": score.get("open_exposure_limit"),
+                "exposure_within_current_limit": score.get("exposure_within_current_limit"),
                 "signals": activity.get("signals"),
                 "entries": activity.get("entries"),
                 "rejected": activity.get("rejected"),
+                "paused_after_loss_streak": activity.get("paused_after_loss_streak"),
+                "candlestick_effects": activity.get("candlestick_effects"),
+                "trailing_positions_activated": score.get("trailing_positions_activated"),
+                "trailing_open_positions": score.get("trailing_open_positions"),
+                "trailing_exits_completed": score.get("trailing_exits_completed"),
                 "settled_predictions": score.get("settled_predictions"),
                 "yes_evaluated": score.get("yes_opportunities_evaluated"),
                 "no_evaluated": score.get("no_opportunities_evaluated"),
@@ -1721,10 +1729,12 @@ class ExecutionEngine:
                 "missed_profitable_opportunities": score.get("missed_profitable_opportunities"),
             }
         log.info(
-            "PAPER COMPETITION paper_only=%s master_status=%s validated_strategies=%d engines=%s",
+            "PAPER COMPETITION paper_only=%s master_status=%s validated_strategies=%d "
+            "shared_market_feed=%s engines=%s",
             bool(competition_report.get("paper_only")),
             competition_report.get("master_status", "unknown"),
             len(competition_report.get("master_validated_strategies", [])),
+            competition_report.get("shared_market_feed", {}),
             compact_competition,
         )
 

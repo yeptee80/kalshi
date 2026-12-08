@@ -385,6 +385,8 @@ CREATE TABLE IF NOT EXISTS bot_competition_decisions (
     allowed INTEGER NOT NULL,
     reason TEXT NOT NULL,
     expected_net_per_contract REAL,
+    fair_value_yes REAL,
+    entry_market_yes REAL,
     created_at TEXT NOT NULL,
     UNIQUE(engine,ticker,time_bucket,side,strategy)
 );
@@ -424,6 +426,13 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     if "close_time" not in competition_columns:
         conn.execute("ALTER TABLE bot_competition_trades ADD COLUMN close_time TEXT")
     if competition_columns:
+        conn.commit()
+    decision_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_competition_decisions)")}
+    if "fair_value_yes" not in decision_columns:
+        conn.execute("ALTER TABLE bot_competition_decisions ADD COLUMN fair_value_yes REAL")
+    if "entry_market_yes" not in decision_columns:
+        conn.execute("ALTER TABLE bot_competition_decisions ADD COLUMN entry_market_yes REAL")
+    if decision_columns:
         conn.commit()
     competition_account_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_competition_accounts)")}
     if "day_key" not in competition_account_columns:
