@@ -1713,6 +1713,12 @@ class ExecutionEngine:
                 "entries": activity.get("entries"),
                 "rejected": activity.get("rejected"),
                 "settled_predictions": score.get("settled_predictions"),
+                "yes_evaluated": score.get("yes_opportunities_evaluated"),
+                "no_evaluated": score.get("no_opportunities_evaluated"),
+                "unique_markets": score.get("unique_markets_evaluated"),
+                "rejection_reasons": score.get("recurring_rejection_reasons"),
+                "strategy_validation": score.get("strategy_validation_results"),
+                "missed_profitable_opportunities": score.get("missed_profitable_opportunities"),
             }
         log.info(
             "PAPER COMPETITION paper_only=%s master_status=%s validated_strategies=%d engines=%s",
