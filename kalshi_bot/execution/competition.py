@@ -23,7 +23,7 @@ from kalshi_bot.execution.decision_review import review_candidate
 from kalshi_bot.execution.intelligence import predict_yes
 from kalshi_bot.execution.util import Book, market_close_time, now_iso
 from kalshi_bot.strategies import STRATEGIES
-from kalshi_bot.strategies.base import Context, MarketState, Strategy
+from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
 
 log = logging.getLogger("kalshi_bot.competition")
 ENGINES = ("original_champion", "adaptive_intelligence", "technical_quant", "master_brain")
@@ -40,6 +40,72 @@ EXPERIMENT_QUICK_NET = 0.05
 EXPERIMENT_TRAIL_ACTIVATION = 0.20
 EXPERIMENT_TRAIL_GIVEBACK = 0.05
 EXPERIMENT_EARLY_LOSS_STOP = -0.10
+
+
+class _OrderBookImbalanceExperiment(Strategy):
+    """Shadow-only probability estimate from contemporaneous depth pressure."""
+    name = "experiment_order_book_imbalance"
+
+    def generate_signals(self, state: MarketState, ctx: Context) -> list[Signal]:
+        features = state.meta.get("_paper_intelligence") or {}
+        imbalance = features.get("depth_imbalance")
+        mid = state.mid
+        if mid is None or imbalance is None:
+            return []
+        imbalance = max(-1.0, min(1.0, float(imbalance)))
+        if abs(imbalance) < 0.20:
+            return []
+        # Bounded exploratory mapping; this never enters a funded engine.
+        fair = max(0.01, min(0.99, float(mid) + 0.08 * imbalance))
+        return [Signal(state.ticker, "yes", 1, fair,
+                       reason=f"shadow depth imbalance={imbalance:.3f}", strategy=self.name)]
+
+
+class _CandlestickReversalExperiment(Strategy):
+    """Shadow-only reversal study using the validated candle feature pipeline."""
+    name = "experiment_candlestick_reversal"
+
+    def generate_signals(self, state: MarketState, ctx: Context) -> list[Signal]:
+        features = state.meta.get("_paper_intelligence") or {}
+        mid = state.mid
+        if mid is None:
+            return []
+        bullish = float(features.get("candle_bullish_score") or 0.0)
+        bearish = float(features.get("candle_bearish_score") or 0.0)
+        rsi = features.get("candle_rsi_14")
+        if bearish >= 0.65 and bullish <= 0.25:
+            fair = max(0.01, float(mid) - 0.025)
+            reason = f"shadow bearish candle reversal score={bearish:.3f}"
+        elif bullish >= 0.65 and bearish <= 0.25:
+            fair = min(0.99, float(mid) + 0.025)
+            reason = f"shadow bullish candle reversal score={bullish:.3f}"
+        elif rsi is not None and float(rsi) <= 25:
+            fair = min(0.99, float(mid) + 0.02)
+            reason = f"shadow oversold candle RSI={float(rsi):.1f}"
+        elif rsi is not None and float(rsi) >= 75:
+            fair = max(0.01, float(mid) - 0.02)
+            reason = f"shadow overbought candle RSI={float(rsi):.1f}"
+        else:
+            return []
+        return [Signal(state.ticker, "yes", 1, fair, reason=reason, strategy=self.name)]
+
+
+class _ProbabilityModelExperiment(Strategy):
+    """Shadow-only test of the already-populated paper probability estimate."""
+    name = "experiment_probability_model"
+
+    def generate_signals(self, state: MarketState, ctx: Context) -> list[Signal]:
+        features = state.meta.get("_paper_intelligence") or {}
+        probability = features.get("active_model_yes_probability")
+        mid = state.mid
+        if probability is None or mid is None:
+            return []
+        probability = float(probability)
+        if not 0.01 <= probability <= 0.99 or abs(probability - float(mid)) < 0.025:
+            return []
+        return [Signal(state.ticker, "yes", 1, probability,
+                       reason="shadow precomputed model probability; both sides scored",
+                       strategy=self.name)]
 
 
 def _duration(state: MarketState) -> str:
@@ -238,20 +304,64 @@ class CompetitionArena:
         def instantiate(names: tuple[str, ...]) -> list[Strategy]:
             return [STRATEGIES[name]() for name in names if name in STRATEGIES]
 
+        def distinct(items: list[Strategy]) -> list[Strategy]:
+            seen = set()
+            return [item for item in items
+                    if not (item.name in seen or seen.add(item.name))]
+
         # Deliberately different strategy families. Bot 2 gets statistical
         # probability calibration; Bot 3 is technical and momentum focused.
+        # The champion's configured strategies remain first and unchanged;
+        # adding independent strategy generators broadens candidate coverage,
+        # while the common fee/confidence/liquidity/risk review still gates all
+        # entries. A losing Technical Quant strategy can be paused by itself
+        # without silencing the alternative generators.
         return {
-            "original_champion": [copy.deepcopy(item) for item in champion],
+            "original_champion": distinct(
+                [copy.deepcopy(item) for item in champion] + instantiate((
+                    "cross_market_candles", "perception_gap", "long_horizon_carry", "tail_seller",
+                    "politics_favorite", "cumulative_momentum",
+                ))
+            ),
             "adaptive_intelligence": instantiate((
                 "perception_gap", "sports_devig", "weather_ensemble", "options_rv",
             )),
             "technical_quant": instantiate((
                 "cross_market_candles", "cumulative_momentum", "expiry_convergence",
+                "perception_gap", "long_horizon_carry", "tail_seller", "theta_harvest",
             )),
             # Master receives the union of proposals, then gates every one on
             # its own event-grouped competition validation below.
             "master_brain": [],
         }
+
+    @staticmethod
+    def experimental_strategy_sets(filtered: dict[str, list[Strategy]]) -> dict[str, list[Strategy]]:
+        """Return independent shadow-only variants without widening Master Brain."""
+        common = [_OrderBookImbalanceExperiment(), _CandlestickReversalExperiment(),
+                  _ProbabilityModelExperiment()]
+        original = copy.deepcopy(filtered["original_champion"])
+        original.extend(STRATEGIES[name]() for name in (
+            "cross_market_candles", "cumulative_momentum", "expiry_convergence",
+            "sports_devig", "inplay_favorite", "options_rv", "politics_favorite",
+            "long_horizon_carry", "theta_harvest", "tail_seller",
+        ) if name in STRATEGIES)
+        technical = copy.deepcopy(filtered["technical_quant"])
+        technical.extend(STRATEGIES[name]() for name in (
+            "cross_market_candles", "cumulative_momentum", "expiry_convergence",
+            "sports_devig", "inplay_favorite", "options_rv", "politics_favorite",
+            "long_horizon_carry", "theta_harvest", "tail_seller",
+        ) if name in STRATEGIES)
+        result = {
+            "original_champion": original + copy.deepcopy(common),
+            "adaptive_intelligence": copy.deepcopy(filtered["adaptive_intelligence"]),
+            "technical_quant": technical + copy.deepcopy(common),
+        }
+        for engine, strategies in result.items():
+            seen = set()
+            result[engine] = [strategy for strategy in strategies
+                              if not (strategy.name in seen or seen.add(strategy.name))]
+        return result
 
     def _master_validated(self) -> list[str]:
         rows = self.conn.execute(
@@ -816,13 +926,15 @@ class CompetitionArena:
         self._refresh_daily_baselines(books)
         shared_feed = self._shared_market_feed(states, books)
         sets = self.strategy_sets(champion_strategies)
+        for engine in ENGINES:
+            sets.setdefault(engine, [])
         # Master evaluates an independent union, but only validated strategies
         # can receive capital. At startup the correct action is to wait.
         if not sets["master_brain"]:
             names = sorted({name for values in sets.values() for strategy in values
                             for name in (strategy.name,)})
             sets["master_brain"] = [STRATEGIES[name]() for name in names if name in STRATEGIES]
-        unfiltered_sets = copy.deepcopy(sets)
+        unfiltered_sets = self.experimental_strategy_sets(sets)
         approved_master = set(self._master_validated())
         summary = {engine: {"signals": 0, "entries": 0, "rejected": 0,
                             "reason_counts": Counter(), "paused_after_loss_streak": {},
