@@ -27,6 +27,14 @@ class WeakEdge(Strategy):
                        reason="deliberately weak for unfiltered shadow", strategy=self.name)]
 
 
+class ModerateEdge(Strategy):
+    name = "test_moderate_edge"
+
+    def generate_signals(self, market, ctx):
+        return [Signal(market.ticker, "yes", 1, 0.408,
+                       reason="small but positive conservative edge", strategy=self.name)]
+
+
 def market(result=""):
     now = dt.datetime.now(dt.UTC)
     return MarketState(
@@ -94,6 +102,39 @@ def test_competition_sizes_to_visible_liquidity_before_rejecting(tmp_path):
     assert tuple(trade) == (2.0,)
     assert report["leaderboard"]["original_champion"]["yes_opportunities_evaluated"] >= 1
     assert report["leaderboard"]["original_champion"]["no_opportunities_evaluated"] >= 1
+    conn.close()
+
+
+def test_champion_accepts_smaller_positive_edge_without_widening_other_engines(tmp_path):
+    conn = state.connect(tmp_path / "competition-champion-aggressive.db")
+    arena = CompetitionArena(conn)
+    arena.strategy_sets = lambda champion: {engine: [ModerateEdge()] for engine in ENGINES}
+    book = Book(bids=[(0.35, 20)], asks=[(0.36, 20)])
+    arena.run([market()], {"KXTEST-EVENT": book}, Context(), [], {})
+
+    trades = {row[0] for row in conn.execute(
+        "SELECT engine FROM bot_competition_trades WHERE status='open'"
+    )}
+    assert trades == {"original_champion"}
+    conn.close()
+
+
+def test_experimental_engines_reject_explicitly_unreliable_market_data(tmp_path):
+    conn = state.connect(tmp_path / "competition-unreliable-data.db")
+    arena = CompetitionArena(conn)
+    arena.strategy_sets = lambda champion: {engine: [PositiveEdge()] for engine in ENGINES}
+    candidate = market()
+    candidate.meta["_paper_intelligence"] = {"entry_allowed": False}
+    book = Book(bids=[(0.35, 20)], asks=[(0.36, 20)])
+
+    report = arena.run([candidate], {candidate.ticker: book}, Context(), [], {})
+
+    for engine in ("original_champion", "technical_quant"):
+        assert conn.execute(
+            "SELECT COUNT(*) FROM bot_competition_trades WHERE engine=?", (engine,)
+        ).fetchone()[0] == 0
+        assert any("unreliable market data" in item["reason"] for item in
+                   report["leaderboard"][engine]["recurring_rejection_reasons"])
     conn.close()
 
 
