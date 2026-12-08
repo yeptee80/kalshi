@@ -1009,7 +1009,17 @@ class CompetitionArena:
                         side=sig.side, strategy_yes_probability=fair,
                         model_yes_probability=model_probability if engine == "adaptive_intelligence" else None,
                         book=book, requested_contracts=float(max(1, planned_contracts)),
+                        # Original Champion is the experimental aggressive
+                        # personality: accept a smaller positive conservative
+                        # edge, but never a negative fee/slippage-adjusted edge.
+                        # All other engines retain the existing one-cent floor.
+                        minimum_net_edge=0.005 if engine == "original_champion" else 0.01,
                     )
+                    features = market.meta.get("_paper_intelligence") or {}
+                    if features.get("entry_allowed") is False:
+                        review["allowed"] = False
+                        review["failure_modes"] = list(review.get("failure_modes") or [])
+                        review["failure_modes"].append("unreliable market data")
                     proposals.append((float(review.get("conservative_net_per_contract") or -1),
                                       market, book, sig, fair, review, planned_contracts))
             proposals.sort(key=lambda item: item[0], reverse=True)
