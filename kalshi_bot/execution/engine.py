@@ -1751,6 +1751,12 @@ class ExecutionEngine:
                     "independent_learning": competition_report.get(
                         "unfiltered_shadow", {}).get(
                             "independent_learning", {}).get(engine_name, {}),
+                    "matched_exit_comparison": competition_report.get(
+                        "unfiltered_shadow", {}).get(
+                            "adaptive_matched_exit_comparison", {}).get(engine_name, {})
+                        if engine_name == "adaptive_intelligence" else {},
+                    "exit_improvement_activation": "shadow-only; benchmark unchanged"
+                    if engine_name == "adaptive_intelligence" else None,
                 },
             }
         log.info(
