@@ -1753,10 +1753,11 @@ class ExecutionEngine:
                             "independent_learning", {}).get(engine_name, {}),
                     "matched_exit_comparison": competition_report.get(
                         "unfiltered_shadow", {}).get(
-                            "adaptive_matched_exit_comparison", {}).get(engine_name, {})
-                        if engine_name == "adaptive_intelligence" else {},
-                    "exit_improvement_activation": "shadow-only; benchmark unchanged"
-                    if engine_name == "adaptive_intelligence" else None,
+                            "paired_exit_comparison_by_engine", {}).get(engine_name, {}),
+                    "entry_timing_comparison": competition_report.get(
+                        "unfiltered_shadow", {}).get(
+                            "entry_timing_comparison_by_engine", {}).get(engine_name, {}),
+                    "exit_improvement_activation": "shadow-only; benchmark unchanged",
                 },
             }
         log.info(

@@ -4,7 +4,10 @@ import asyncio
 import datetime as dt
 
 from kalshi_bot.execution import state
-from kalshi_bot.execution.competition import CompetitionArena, ENGINES
+from kalshi_bot.execution.competition import (
+    CompetitionArena, ENGINES, _adaptive_trail_giveback,
+    _dynamic_stop_loss, _signal_invalidation,
+)
 from kalshi_bot.execution.util import Book
 from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
 
@@ -50,6 +53,10 @@ def test_four_accounts_are_isolated_and_master_holds_unvalidated_strategies(tmp_
     arena = CompetitionArena(conn)
     book = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
     report = arena.run([market()], {"KXTEST-EVENT": book}, Context(), [PositiveEdge()], {})
+    candidate = market()
+    arena.run([candidate], {candidate.ticker: book}, Context(), [PositiveEdge()], {})
+    candidate.meta["result"] = "yes"
+    report = arena.run([candidate], {candidate.ticker: book}, Context(), [PositiveEdge()], {})
 
     assert set(report["leaderboard"]) == set(ENGINES)
     assert report["paper_only"] is True
@@ -57,13 +64,21 @@ def test_four_accounts_are_isolated_and_master_holds_unvalidated_strategies(tmp_
     accounts = {row[0]: row[1] for row in conn.execute(
         "SELECT engine,cash FROM bot_competition_accounts"
     )}
-    assert accounts["original_champion"] < 1000
+    assert accounts["original_champion"] > 1000
     assert accounts["adaptive_intelligence"] == 1000
     assert accounts["technical_quant"] == 1000
     assert accounts["master_brain"] == 1000
     assert conn.execute(
         "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='master_brain'"
     ).fetchone()[0] == 0
+    trade_trace = conn.execute(
+        "SELECT entry_reason,hold_decision_count,last_hold_reason,exit_reason_detail "
+        "FROM bot_competition_trades WHERE engine='original_champion'"
+    ).fetchone()
+    assert trade_trace[0] == "test"
+    assert trade_trace[1] >= 1
+    assert "waiting_for_net_gain_threshold" in trade_trace[2]
+    assert "official_settlement" in trade_trace[3]
     conn.close()
 
 
@@ -361,6 +376,109 @@ def test_shadow_exits_apply_fees_slippage_and_resolve_rejected_opportunities(tmp
             assert paired[method]["exit_minus_hold_mean_net"] == round(sampled[column] - sampled[3], 4)
     assert report["unfiltered_shadow"]["adaptive_exit_activation"] == (
         "disabled; comparison is shadow-only")
+    conn.close()
+
+
+def test_dynamic_protection_uses_volatility_time_liquidity_and_signal_decay():
+    calm = {"spot_candle_atr_pct": 0.02, "remaining_seconds": 7200,
+            "spread": 0.02, "bid_depth_top5": 50, "ask_depth_top5": 50}
+    volatile = {**calm, "spot_candle_atr_pct": 0.12}
+    near_expiry_thin = {**volatile, "remaining_seconds": 300,
+                        "spread": 0.12, "bid_depth_top5": 2, "ask_depth_top5": 2}
+    calm_stop, _ = _dynamic_stop_loss(calm, 0.50)
+    volatile_stop, _ = _dynamic_stop_loss(volatile, 0.50)
+    near_stop, _ = _dynamic_stop_loss(near_expiry_thin, 0.50)
+    assert 0.04 <= calm_stop < volatile_stop <= 0.20
+    assert near_stop < volatile_stop
+
+    entry = {"side": "yes", "entry_model_side_probability": 0.82}
+    current = {"side": "yes", "entry_model_side_probability": 0.68,
+               "candle_bearish_score": 0.8, "momentum_3": -0.03}
+    assert _signal_invalidation(current, entry, -0.02) == "model_probability_fell_at_least_10_points"
+    assert _signal_invalidation(
+        {k: v for k, v in current.items() if k != "entry_model_side_probability"},
+        {"side": "yes"}, -0.02,
+    ) == "opposing_candlestick_and_momentum_with_nonpositive_net"
+    wide_trail, _ = _adaptive_trail_giveback({"spot_candle_atr_pct": 0.12})
+    tight_expiry_trail, _ = _adaptive_trail_giveback(
+        {"spot_candle_atr_pct": 0.12, "remaining_seconds": 300},
+    )
+    assert 0.03 <= tight_expiry_trail < wide_trail <= 0.12
+
+
+def test_all_bot_exit_variants_share_shadow_path_and_record_reasons(tmp_path):
+    conn = state.connect(tmp_path / "competition-dynamic-exits.db")
+    arena = CompetitionArena(conn)
+    arena.strategy_sets = lambda champion: {engine: [WeakEdge()] for engine in ENGINES}
+    candidate = market()
+    candidate.ts = candidate.ts.replace(minute=(candidate.ts.minute // 5) * 5,
+                                       second=0, microsecond=0) + dt.timedelta(seconds=5)
+    candidate.meta["_paper_intelligence"] = {
+        "active_model_yes_probability": 0.82,
+        "spot_candle_atr_pct": 0.08,
+        "candle_atr_pct": 0.04,
+        "candle_bullish_score": 0.1,
+        "candle_bearish_score": 0.1,
+        "momentum_3": 0.02,
+        "depth_imbalance": 0.0,
+    }
+    ticker = candidate.ticker
+    arena.run([candidate], {ticker: Book(bids=[(0.35, 20)], asks=[(0.36, 20)])},
+              Context(), [], {})
+
+    candidate.ts += dt.timedelta(minutes=1)
+    arena.run([candidate], {ticker: Book(bids=[(0.90, 20)], asks=[(0.91, 20)])},
+              Context(), [], {})
+    candidate.ts += dt.timedelta(minutes=1)
+    arena.run([candidate], {ticker: Book(bids=[(0.70, 20)], asks=[(0.71, 20)])},
+              Context(), [], {})
+    candidate.ts += dt.timedelta(minutes=1)
+    candidate.meta["_paper_intelligence"].update({
+        "active_model_yes_probability": 0.60,
+        "candle_bearish_score": 0.85,
+        "momentum_3": -0.04,
+    })
+    arena.run([candidate], {ticker: Book(bids=[(0.10, 20)], asks=[(0.11, 20)])},
+              Context(), [], {})
+    # The one-observation-later entry comparison uses the next five-minute
+    # executable observation of this exact contract and event.
+    candidate.ts += dt.timedelta(minutes=5)
+    arena.run([candidate], {ticker: Book(bids=[(0.55, 20)], asks=[(0.56, 20)])},
+              Context(), [], {})
+    candidate.ts += dt.timedelta(minutes=1)
+    candidate.meta["result"] = "yes"
+    report = arena.run([candidate], {ticker: Book(bids=[(0.55, 20)], asks=[(0.56, 20)])},
+                       Context(), [], {})
+
+    for engine in ENGINES:
+        rows = conn.execute(
+            "SELECT side,entry_reason,entry_context_json,exit_variants_json,"
+            "exit_observation_count,exit_hold_reasons_json,hold_net FROM bot_competition_experiments "
+            "WHERE engine=? AND strategy='test_weak_edge' AND ticker=? AND status='settled'",
+            (engine, ticker),
+        ).fetchall()
+        yes = next(row for row in rows if row[0] == "yes")
+        variants = __import__("json").loads(yes[3])
+        assert {"fixed_10c", "fixed_20c", "dynamic_stop", "signal_invalidation",
+                "adaptive_trailing"} <= variants.keys()
+        assert yes[1] == "deliberately weak for unfiltered shadow"
+        assert "spot_candle_atr_pct" in yes[2]
+        assert yes[4] >= 3 and "exit_variant_triggered" in yes[5]
+        assert variants["dynamic_stop"]["reason"].startswith("atr_volatility_time_liquidity_adjusted")
+        assert variants["signal_invalidation"]["reason"] == "model_probability_fell_at_least_10_points"
+        paired = report["unfiltered_shadow"]["paired_exit_comparison_by_engine"][engine][
+            "test_weak_edge"]["Other"]
+        assert paired["fixed_10c"]["same_opportunity_samples"] == 1
+        assert paired["fixed_20c"]["same_opportunity_samples"] == 1
+        assert paired["dynamic_stop"]["same_opportunity_samples"] == 1
+        timing = report["unfiltered_shadow"]["entry_timing_comparison_by_engine"][engine][
+            "test_weak_edge"]["Other"]
+        assert timing["same_event_side_samples"] == 2
+
+    assert report["master_status"] == "research_hold_insufficient_validation"
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='master_brain'"
+    ).fetchone()[0] == 0
     conn.close()
 
 

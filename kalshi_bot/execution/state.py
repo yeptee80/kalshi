@@ -473,6 +473,17 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
         conn.execute("ALTER TABLE bot_competition_trades ADD COLUMN market_result TEXT")
     if "close_time" not in competition_columns:
         conn.execute("ALTER TABLE bot_competition_trades ADD COLUMN close_time TEXT")
+    for column, declaration in (
+        ("entry_reason", "TEXT NOT NULL DEFAULT ''"),
+        ("entry_context_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("hold_decision_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("hold_reason_counts_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("last_hold_reason", "TEXT NOT NULL DEFAULT ''"),
+        ("last_decision_context_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("exit_reason_detail", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if column not in competition_columns:
+            conn.execute(f"ALTER TABLE bot_competition_trades ADD COLUMN {column} {declaration}")
     if competition_columns:
         conn.commit()
     decision_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_competition_decisions)")}
@@ -481,6 +492,24 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     if "entry_market_yes" not in decision_columns:
         conn.execute("ALTER TABLE bot_competition_decisions ADD COLUMN entry_market_yes REAL")
     if decision_columns:
+        conn.commit()
+    experiment_columns = {row[1] for row in conn.execute(
+        "PRAGMA table_info(bot_competition_experiments)"
+    )}
+    # Shadow exit research is deliberately additive: prior trade observations
+    # and all account/trade ledgers remain intact across upgrades.
+    for column, declaration in (
+        ("entry_reason", "TEXT NOT NULL DEFAULT ''"),
+        ("entry_context_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("exit_variants_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("exit_observation_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("exit_hold_reasons_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ):
+        if column not in experiment_columns:
+            conn.execute(
+                f"ALTER TABLE bot_competition_experiments ADD COLUMN {column} {declaration}"
+            )
+    if experiment_columns:
         conn.commit()
     competition_account_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_competition_accounts)")}
     if "day_key" not in competition_account_columns:

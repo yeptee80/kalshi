@@ -40,6 +40,107 @@ EXPERIMENT_QUICK_NET = 0.05
 EXPERIMENT_TRAIL_ACTIVATION = 0.20
 EXPERIMENT_TRAIL_GIVEBACK = 0.05
 EXPERIMENT_EARLY_LOSS_STOP = -0.10
+EXPERIMENT_FIXED_STOPS = {"fixed_10c": 0.10, "fixed_20c": 0.20}
+
+
+def _shadow_exit_context(market: MarketState, book: Book, side: str,
+                         fair_yes: float, entry_fill: float) -> dict:
+    """Compact, reproducible context for each shadow entry/hold/exit decision."""
+    features = market.meta.get("_paper_intelligence") or {}
+    try:
+        close = market_close_time(market.meta)
+        close_dt = dt.datetime.fromisoformat(str(close).replace("Z", "+00:00")) if close else None
+        if close_dt and close_dt.tzinfo is None:
+            close_dt = close_dt.replace(tzinfo=dt.UTC)
+        seconds = max(0.0, (close_dt - market.ts).total_seconds()) if close_dt else None
+    except (TypeError, ValueError, OverflowError):
+        seconds = None
+    bid_depth = sum(max(0.0, float(size)) for _, size in book.bids[:5])
+    ask_depth = sum(max(0.0, float(size)) for _, size in book.asks[:5])
+    mid = (book.best_bid + book.best_ask) / 2 if book.best_bid is not None and book.best_ask is not None else None
+    side_fair = float(fair_yes) if side == "yes" else 1.0 - float(fair_yes)
+    signal_probability = features.get("active_model_yes_probability")
+    if signal_probability is not None:
+        signal_probability = float(signal_probability) if side == "yes" else 1.0 - float(signal_probability)
+    return {
+        "side": side,
+        "entry_fill": round(float(entry_fill), 6),
+        "entry_side_fair": round(side_fair, 6),
+        "entry_model_side_probability": round(signal_probability, 6) if signal_probability is not None else None,
+        "remaining_seconds": round(seconds, 1) if seconds is not None else None,
+        "quote_mid": round(mid, 6) if mid is not None else None,
+        "spread": round(float(book.best_ask - book.best_bid), 6)
+        if book.best_ask is not None and book.best_bid is not None else None,
+        "bid_depth_top5": round(bid_depth, 3),
+        "ask_depth_top5": round(ask_depth, 3),
+        "momentum_3": features.get("momentum_3"),
+        "momentum_10": features.get("momentum_10"),
+        "realized_volatility": features.get("realized_volatility"),
+        "candle_bullish_score": features.get("candle_bullish_score"),
+        "candle_bearish_score": features.get("candle_bearish_score"),
+        "candle_rsi_14": features.get("candle_rsi_14"),
+        "candle_atr_pct": features.get("candle_atr_pct"),
+        "spot_candle_atr_pct": features.get("spot_candle_atr_pct"),
+        "depth_imbalance": features.get("depth_imbalance"),
+    }
+
+
+def _dynamic_stop_loss(context: dict, entry_fill: float) -> tuple[float, str]:
+    """ATR/volatility-aware shadow stop in cents per contract, bounded at 4–20c."""
+    atr = context.get("spot_candle_atr_pct")
+    if atr is None:
+        atr = context.get("candle_atr_pct")
+    if atr is None:
+        atr = context.get("realized_volatility")
+        scaled = float(atr) * 2.0 if atr is not None else 0.10
+    else:
+        scaled = float(atr) * float(entry_fill) * 1.5
+    stop = min(0.20, max(0.04, scaled))
+    seconds = context.get("remaining_seconds")
+    if seconds is not None and float(seconds) <= 3600:
+        stop *= 0.75
+    elif seconds is not None and float(seconds) <= 6 * 3600:
+        stop *= 0.90
+    spread = context.get("spread")
+    depth = min(float(context.get("bid_depth_top5") or 0),
+                float(context.get("ask_depth_top5") or 0))
+    # Low depth/wide markets are vulnerable to an exit not filling near the
+    # quote, so the shadow risk budget tightens; slippage is still charged.
+    if depth < 5 or (spread is not None and float(spread) >= 0.08):
+        stop *= 0.85
+    stop = min(0.20, max(0.04, stop))
+    return stop, "atr_volatility_time_liquidity_adjusted"
+
+
+def _signal_invalidation(context: dict, entry_context: dict, net: float) -> str | None:
+    """Return an auditable invalidation cause from refreshed signal features."""
+    side = str(entry_context.get("side") or "yes")
+    initial = entry_context.get("entry_model_side_probability")
+    current = context.get("entry_model_side_probability")
+    if initial is not None and current is not None and float(initial) - float(current) >= 0.10:
+        return "model_probability_fell_at_least_10_points"
+    opposing = context.get("candle_bearish_score" if side == "yes" else "candle_bullish_score")
+    signed_momentum = context.get("momentum_3")
+    momentum_opposes = signed_momentum is not None and (
+        (side == "yes" and float(signed_momentum) < 0)
+        or (side == "no" and float(signed_momentum) > 0)
+    )
+    if opposing is not None and float(opposing) >= 0.70 and momentum_opposes and net <= 0:
+        return "opposing_candlestick_and_momentum_with_nonpositive_net"
+    return None
+
+
+def _adaptive_trail_giveback(context: dict) -> tuple[float, str]:
+    atr = context.get("spot_candle_atr_pct")
+    if atr is None:
+        atr = context.get("candle_atr_pct")
+    if atr is None:
+        atr = 0.0
+    giveback = min(0.12, max(0.03, 0.04 + float(atr) * 0.5))
+    seconds = context.get("remaining_seconds")
+    if seconds is not None and float(seconds) <= 3600:
+        giveback = max(0.025, giveback * 0.70)
+    return giveback, "volatility_and_time_adjusted_trailing_giveback"
 
 
 class _OrderBookImbalanceExperiment(Strategy):
@@ -356,6 +457,9 @@ class CompetitionArena:
             "original_champion": original + copy.deepcopy(common),
             "adaptive_intelligence": copy.deepcopy(filtered["adaptive_intelligence"]),
             "technical_quant": technical + copy.deepcopy(common),
+            # Shadow observations let Master evaluate every candidate family
+            # independently; they never count as its validation trades.
+            "master_brain": copy.deepcopy(filtered.get("master_brain", [])),
         }
         for engine, strategies in result.items():
             seen = set()
@@ -528,18 +632,32 @@ class CompetitionArena:
         pnl = Counter()
         rows = self.conn.execute(
             "SELECT id,engine,ticker,side,contracts,entry_price,entry_fee,"
-            "peak_net_per_contract,trail_activated FROM bot_competition_trades WHERE status='open'"
+            "peak_net_per_contract,trail_activated,fair_value_yes,hold_decision_count,"
+            "hold_reason_counts_json FROM bot_competition_trades WHERE status='open'"
         ).fetchall()
         for row in rows:
-            trade_id, engine, ticker, side, contracts, entry, entry_fee, peak, activated = row
+            (trade_id, engine, ticker, side, contracts, entry, entry_fee, peak, activated,
+             fair_yes, hold_count, hold_reasons_json) = row
             market = by_ticker.get(ticker)
             book = books.get(ticker)
             if book is None:
+                reasons = json.loads(hold_reasons_json or "{}")
+                reasons["missing_market_quote"] = int(reasons.get("missing_market_quote", 0)) + 1
+                self.conn.execute(
+                    "UPDATE bot_competition_trades SET hold_decision_count=?,last_hold_reason=?,"
+                    "hold_reason_counts_json=?,last_decision_context_json=? WHERE id=? AND status='open'",
+                    (int(hold_count or 0) + 1, "missing_market_quote", json.dumps(reasons, sort_keys=True),
+                     json.dumps({"reason": "missing_market_quote", "observed_at": now_iso()}, sort_keys=True),
+                     trade_id),
+                )
                 continue
             result = str(market.meta.get("result") or "").lower() if market else ""
             exit_price = _exit_price(book, side)
             close_reason = ""
             exit_fee = 0.0
+            hold_reason = ""
+            next_peak = float(peak)
+            net_per = None
             if result in ("yes", "no", "void"):
                 exit_price = (0.5 if result == "void" else
                               1.0 if (result == side) else 0.0)
@@ -552,6 +670,10 @@ class CompetitionArena:
                 active = bool(activated) or next_peak >= TRAIL_ACTIVATION_NET_PER_CONTRACT
                 if active and net_per <= next_peak - max(0.05, 0.25 * max(0.0, next_peak)):
                     close_reason = "trailing_reversal_after_activation"
+                elif active:
+                    hold_reason = "trailing_active_floor_not_crossed"
+                else:
+                    hold_reason = "trailing_not_activated; waiting_for_net_gain_threshold"
                 if active and not bool(activated):
                     self.conn.execute(
                         "UPDATE bot_competition_trades SET peak_net_per_contract=?,trail_activated=1 WHERE id=?",
@@ -562,9 +684,28 @@ class CompetitionArena:
                         "UPDATE bot_competition_trades SET peak_net_per_contract=? WHERE id=?",
                         (next_peak, trade_id),
                     )
+            elif exit_price is None:
+                hold_reason = "no_executable_exit_quote"
             if not close_reason or exit_price is None:
                 if exit_price is not None:
                     pnl[engine] += (exit_price - float(entry)) * float(contracts) - float(entry_fee)
+                reasons = json.loads(hold_reasons_json or "{}")
+                if hold_reason:
+                    reasons[hold_reason] = int(reasons.get(hold_reason, 0)) + 1
+                    context = (_shadow_exit_context(
+                        market, book, side, float(fair_yes or 0.5), float(entry),
+                    ) if market is not None else {})
+                    context.update({"reason": hold_reason, "net_per_contract": round(net_per, 6)
+                                    if net_per is not None else None,
+                                    "peak_net_per_contract": round(next_peak, 6),
+                                    "observed_at": now_iso()})
+                    self.conn.execute(
+                        "UPDATE bot_competition_trades SET hold_decision_count=?,last_hold_reason=?,"
+                        "hold_reason_counts_json=?,last_decision_context_json=? "
+                        "WHERE id=? AND status='open'",
+                        (int(hold_count or 0) + 1, hold_reason, json.dumps(reasons, sort_keys=True),
+                         json.dumps(context, sort_keys=True, separators=(",", ":")), trade_id),
+                    )
                 continue
 
             if close_reason != "official_settlement":
@@ -573,9 +714,14 @@ class CompetitionArena:
             net = gross - float(entry_fee) - exit_fee
             self.conn.execute(
                     "UPDATE bot_competition_trades SET exit_price=?,exit_fee=?,realized_net=?,market_result=?,"
-                "closed_at=?,close_reason=?,status='closed' WHERE id=? AND status='open'",
+                "closed_at=?,close_reason=?,exit_reason_detail=?,status='closed' WHERE id=? AND status='open'",
                 (exit_price, exit_fee, net, result if close_reason == "official_settlement" else None,
-                 now_iso(), close_reason, trade_id),
+                 now_iso(), close_reason, json.dumps({
+                     "reason": close_reason, "exit_quote": exit_price,
+                     "exit_fee": exit_fee, "realized_net": round(net, 6),
+                     "market_result": result or None,
+                     "peak_net_per_contract": round(next_peak, 6),
+                 }, sort_keys=True), trade_id),
             )
             self.conn.execute(
                 "UPDATE bot_competition_accounts SET cash=cash+?,realized_net=realized_net+?,"
@@ -739,14 +885,16 @@ class CompetitionArena:
         return fill, fee, slippage
 
     def _update_experiments(self, states: list[MarketState], books: dict[str, Book]) -> int:
-        """Mark shadow-only unfiltered variants and resolve official outcomes."""
+        """Mark independent shadow exit variants on the same executable quote path."""
         by_ticker = {market.ticker: market for market in states}
         rows = self.conn.execute(
-            "SELECT id,ticker,side,entry_fill_price,entry_fee,best_net,market_result "
+            "SELECT id,ticker,side,entry_fill_price,entry_fee,best_net,market_result,"
+            "entry_context_json,exit_variants_json,exit_observation_count,exit_hold_reasons_json "
             "FROM bot_competition_experiments WHERE status='pending' AND entry_fill_price IS NOT NULL"
         ).fetchall()
         for row in rows:
-            experiment_id, ticker, side, entry, entry_fee, best, old_result = row
+            (experiment_id, ticker, side, entry, entry_fee, best, old_result,
+             entry_context_json, exit_variants_json, observation_count, hold_reasons_json) = row
             market = by_ticker.get(str(ticker))
             result = str((market.meta.get("result") if market else old_result) or "").lower()
             if result not in ("yes", "no", "void"):
@@ -765,14 +913,51 @@ class CompetitionArena:
                 continue
             book = books.get(str(ticker))
             if book is None:
+                reasons = json.loads(hold_reasons_json or "{}")
+                reasons["missing_market_quote"] = int(reasons.get("missing_market_quote", 0)) + 1
+                self.conn.execute(
+                    "UPDATE bot_competition_experiments SET exit_observation_count=?,"
+                    "exit_hold_reasons_json=? WHERE id=?",
+                    (int(observation_count or 0) + 1, json.dumps(reasons, sort_keys=True), experiment_id),
+                )
                 continue
             quote = _exit_price(book, str(side))
             if quote is None:
+                reasons = json.loads(hold_reasons_json or "{}")
+                reasons["no_executable_exit_quote"] = int(reasons.get("no_executable_exit_quote", 0)) + 1
+                self.conn.execute(
+                    "UPDATE bot_competition_experiments SET exit_observation_count=?,"
+                    "exit_hold_reasons_json=? WHERE id=?",
+                    (int(observation_count or 0) + 1, json.dumps(reasons, sort_keys=True), experiment_id),
+                )
                 continue
             fill, exit_fee, exit_slip = self._experiment_close_fill(quote)
             net = fill - float(entry) - float(entry_fee) - exit_fee
             peak = max(float(best) if best is not None else float("-inf"), net)
-            updates = {"best_net": peak}
+            features = market.meta.get("_paper_intelligence") or {}
+            current_fair = features.get("active_model_yes_probability")
+            if current_fair is None:
+                current_fair = json.loads(entry_context_json or "{}").get("entry_fair_yes", 0.5)
+            context_now = _shadow_exit_context(
+                market, book, str(side), float(current_fair), float(entry),
+            )
+            entry_context = json.loads(entry_context_json or "{}")
+            variants = json.loads(exit_variants_json or "{}")
+            hold_reasons = json.loads(hold_reasons_json or "{}")
+            updates = {"best_net": peak, "exit_observation_count": int(observation_count or 0) + 1}
+            triggered = []
+
+            def record_variant(name: str, reason: str) -> None:
+                if name in variants:
+                    return
+                variants[name] = {
+                    "net": round(net, 6), "quote": round(float(quote), 6),
+                    "fill": round(fill, 6), "fee": round(exit_fee, 6),
+                    "slippage": round(exit_slip, 6), "reason": reason,
+                    "observed_at": market.ts.isoformat(), "context": context_now,
+                }
+                triggered.append(name)
+
             for name, net_value, trigger in (
                 ("quick", net, net >= EXPERIMENT_QUICK_NET),
                 ("loss", net, net <= EXPERIMENT_EARLY_LOSS_STOP),
@@ -785,6 +970,31 @@ class CompetitionArena:
                     updates[f"{name}_exit_fill"] = fill
                     updates[f"{name}_exit_fee"] = exit_fee
                     updates[f"{name}_exit_slippage"] = exit_slip
+                    reason = ("quick_net_profit_threshold" if name == "quick" else
+                              "fixed_10c_legacy_shadow_loss_threshold" if name == "loss" else
+                              "fixed_20c_activation_then_5c_giveback_legacy_shadow")
+                    record_variant({"quick": "quick_exit", "loss": "legacy_early_loss",
+                                    "trailing": "legacy_trailing_exit"}[name], reason)
+
+            for name, stop in EXPERIMENT_FIXED_STOPS.items():
+                if net <= -float(stop):
+                    record_variant(name, f"fixed_net_loss_threshold_{int(stop * 100)}c")
+            dynamic_stop, dynamic_reason = _dynamic_stop_loss(context_now, float(entry))
+            if net <= -dynamic_stop:
+                record_variant("dynamic_stop", f"{dynamic_reason};loss_budget={dynamic_stop:.4f}")
+            invalidation = _signal_invalidation(context_now, entry_context, net)
+            if invalidation:
+                record_variant("signal_invalidation", invalidation)
+            adaptive_giveback, trail_reason = _adaptive_trail_giveback(context_now)
+            if (peak >= EXPERIMENT_TRAIL_ACTIVATION and peak - net >= adaptive_giveback
+                    and net >= 0.01):
+                record_variant("adaptive_trailing", f"{trail_reason};giveback={adaptive_giveback:.4f}")
+
+            hold_reason = ("exit_variant_triggered:" + ",".join(triggered)
+                           if triggered else "quote_valid_signal_not_invalidated")
+            hold_reasons[hold_reason] = int(hold_reasons.get(hold_reason, 0)) + 1
+            updates["exit_variants_json"] = json.dumps(variants, sort_keys=True, separators=(",", ":"))
+            updates["exit_hold_reasons_json"] = json.dumps(hold_reasons, sort_keys=True)
             assignments = ",".join(f"{column}=?" for column in updates)
             self.conn.execute(
                 f"UPDATE bot_competition_experiments SET {assignments} WHERE id=?",
@@ -824,15 +1034,21 @@ class CompetitionArena:
                 fee = taker_fee(fill, 1.0)
                 slippage = EXPERIMENT_ENTRY_SLIPPAGE
         title = str(market.meta.get("title") or market.meta.get("subtitle") or market.ticker)[:160]
+        context = _shadow_exit_context(market, book, side, float(raw_fair), float(fill or 0.0))
+        context["entry_fair_yes"] = float(raw_fair)
+        context["entry_strategy"] = str(signal.strategy)
+        context["entry_filter_result"] = str(filter_reason or "eligible")
         self.conn.execute(
             "INSERT OR IGNORE INTO bot_competition_experiments"
             "(engine,ticker,contract_name,side,strategy,category,duration_bucket,event_ticker,time_bucket,"
             "raw_fair_value_yes,learned_fair_value_yes,entry_quote,entry_fill_price,entry_fee,entry_slippage,"
-            "visible_contracts,filtered_reason,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "visible_contracts,filtered_reason,status,created_at,entry_reason,entry_context_json) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (engine, market.ticker, title, side, str(signal.strategy), _requested_category(
                 _market_category(market), market.ticker), _duration(market), event, bucket,
              float(raw_fair), learned, quote, fill, fee, slippage, visible, str(filter_reason)[:180],
-             status, observed_at.isoformat()),
+             status, observed_at.isoformat(), str(signal.reason or "unspecified_strategy_signal")[:240],
+             json.dumps(context, sort_keys=True, separators=(",", ":"))),
         )
         return status
 
@@ -913,32 +1129,32 @@ class CompetitionArena:
             engine, strategy = str(row[0]), str(row[1])
             _, status = self._experiment_probability(engine, strategy, "", 0.5)
             learning.setdefault(engine, {})[strategy] = status
-        # Compare exits only on the same resolved shadow opportunities where
-        # both the candidate exit and settlement value were observed. Separate
-        # per-method averages can otherwise be misleading because each exit
-        # triggers on a different subset of paths. This is diagnostics only;
-        # it never changes an entry or exit decision.
+        # Pair every exit variant with settlement on the same independent event
+        # sample. Rank only events where that variant actually triggered, so an
+        # earlier duplicate observation cannot hide a later valid comparison.
         paired_exits = {}
+        variant_sql = [
+            ("quick_exit", "quick_exit_net"), ("trailing_exit", "trailing_exit_net"),
+            ("early_loss_exit", "loss_exit_net"),
+        ] + [(name, f"json_extract(exit_variants_json, '$.{name}.net')")
+             for name in (*EXPERIMENT_FIXED_STOPS.keys(), "dynamic_stop",
+                          "signal_invalidation", "adaptive_trailing")]
+        selects = [
+            "SELECT engine,strategy,category,COALESCE(NULLIF(event_ticker,''),ticker) event_key,"
+            f"'{name}' method,{value_sql} exit_net,hold_net,created_at,id "
+            "FROM bot_competition_experiments WHERE status='settled'"
+            for name, value_sql in variant_sql
+        ]
         for row in self.conn.execute(
-            "WITH resolved AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY engine,strategy,category,"
-            "COALESCE(NULLIF(event_ticker,''),ticker) ORDER BY created_at,id) AS event_rank "
-            "FROM bot_competition_experiments WHERE engine='adaptive_intelligence' AND status='settled') "
-            "SELECT engine,strategy,category,'quick_exit' AS method,COUNT(*),"
-            "AVG(quick_exit_net),AVG(hold_net),AVG(quick_exit_net-hold_net),"
-            "SUM(quick_exit_net),SUM(hold_net) FROM resolved WHERE event_rank=1 "
-            "AND quick_exit_net IS NOT NULL GROUP BY engine,strategy,category "
-            "UNION ALL SELECT engine,strategy,category,'trailing_exit',COUNT(*),"
-            "AVG(trailing_exit_net),AVG(hold_net),AVG(trailing_exit_net-hold_net),"
-            "SUM(trailing_exit_net),SUM(hold_net) FROM resolved WHERE event_rank=1 "
-            "AND trailing_exit_net IS NOT NULL GROUP BY engine,strategy,category "
-            "UNION ALL SELECT engine,strategy,category,'early_loss_exit',COUNT(*),"
-            "AVG(loss_exit_net),AVG(hold_net),AVG(loss_exit_net-hold_net),"
-            "SUM(loss_exit_net),SUM(hold_net) FROM resolved WHERE event_rank=1 "
-            "AND loss_exit_net IS NOT NULL GROUP BY engine,strategy,category "
-            "ORDER BY strategy,category,method"
+            "WITH choices AS (" + " UNION ALL ".join(selects) + "), ranked AS ("
+            "SELECT *,ROW_NUMBER() OVER (PARTITION BY engine,strategy,category,method,event_key "
+            "ORDER BY created_at,id) AS event_rank FROM choices WHERE exit_net IS NOT NULL) "
+            "SELECT engine,strategy,category,method,COUNT(*),AVG(exit_net),AVG(hold_net),"
+            "AVG(exit_net-hold_net),SUM(exit_net),SUM(hold_net) FROM ranked WHERE event_rank=1 "
+            "GROUP BY engine,strategy,category,method ORDER BY engine,strategy,category,method"
         ):
-            _, strategy, category, method = map(str, row[:4])
-            paired_exits.setdefault(strategy, {}).setdefault(category, {})[method] = {
+            engine, strategy, category, method = map(str, row[:4])
+            paired_exits.setdefault(engine, {}).setdefault(strategy, {}).setdefault(category, {})[method] = {
                 "same_opportunity_samples": int(row[4] or 0),
                 "exit_mean_net": round(float(row[5]), 4) if row[5] is not None else None,
                 "hold_mean_net_on_same_opportunities": round(float(row[6]), 4) if row[6] is not None else None,
@@ -946,11 +1162,53 @@ class CompetitionArena:
                 "exit_total_net": round(float(row[8] or 0), 4),
                 "hold_total_net_on_same_opportunities": round(float(row[9] or 0), 4),
             }
+        # Measure earlier entry against the next recorded executable shadow
+        # observation for the same event, side, strategy, and bot. The event
+        # outcome is held fixed, while entry quote, fees, and one-cent slippage
+        # are charged separately at each timestamp.
+        entry_timing = {}
+        timing_rows = self.conn.execute(
+            "WITH ordered AS (SELECT engine,strategy,category,ticker,"
+            "COALESCE(NULLIF(event_ticker,''),ticker) event_key,side,created_at,entry_fill_price,"
+            "entry_fee,entry_slippage,market_result,raw_fair_value_yes,"
+            "ROW_NUMBER() OVER (PARTITION BY engine,strategy,category,ticker,side "
+            "ORDER BY created_at,id) seq "
+            "FROM bot_competition_experiments WHERE status='settled' AND market_result IN ('yes','no') "
+            "AND entry_fill_price IS NOT NULL), pairs AS (SELECT a.engine,a.strategy,a.category,"
+            "a.event_key,a.ticker,a.side,a.entry_fill_price early_fill,a.entry_fee early_fee,"
+            "a.entry_slippage early_slip,a.raw_fair_value_yes early_fair,a.market_result,"
+            "b.entry_fill_price later_fill,b.entry_fee later_fee,b.entry_slippage later_slip,"
+            "b.raw_fair_value_yes later_fair FROM ordered a JOIN ordered b ON a.engine=b.engine "
+            "AND a.strategy=b.strategy AND a.category=b.category AND a.event_key=b.event_key "
+            "AND a.ticker=b.ticker AND a.side=b.side AND a.seq=1 AND b.seq=2) "
+            "SELECT engine,strategy,category,COUNT(*),AVG(early_fill),AVG(later_fill),"
+            "AVG((CASE WHEN market_result='yes' THEN 1.0 ELSE 0.0 END-early_fair)*"
+            "(CASE WHEN market_result='yes' THEN 1.0 ELSE 0.0 END-early_fair)),"
+            "AVG((CASE WHEN market_result='yes' THEN 1.0 ELSE 0.0 END-later_fair)*"
+            "(CASE WHEN market_result='yes' THEN 1.0 ELSE 0.0 END-later_fair)),"
+            "AVG((CASE WHEN market_result=side THEN 1.0 ELSE 0.0 END)-early_fill-early_fee),"
+            "AVG((CASE WHEN market_result=side THEN 1.0 ELSE 0.0 END)-later_fill-later_fee) "
+            "FROM pairs GROUP BY engine,strategy,category ORDER BY engine,strategy,category"
+        )
+        for row in timing_rows:
+            engine, strategy, category = map(str, row[:3])
+            entry_timing.setdefault(engine, {}).setdefault(strategy, {})[category] = {
+                "same_event_side_samples": int(row[3] or 0),
+                "first_observation_average_entry_fill": round(float(row[4]), 4),
+                "one_observation_later_average_entry_fill": round(float(row[5]), 4),
+                "first_observation_yes_probability_brier": round(float(row[6]), 4),
+                "one_observation_later_yes_probability_brier": round(float(row[7]), 4),
+                "first_observation_settlement_mean_net": round(float(row[8]), 4),
+                "one_observation_later_settlement_mean_net": round(float(row[9]), 4),
+                "comparison": "chronological first versus second executable shadow observation; outcome matched",
+            }
         return {"performance_by_strategy_and_category": performance,
                 "filter_rejections_by_strategy": filter_rejections,
                 "resolved_rejected_opportunities": rejected_outcomes,
                 "independent_learning": learning,
-                "adaptive_matched_exit_comparison": paired_exits,
+                "adaptive_matched_exit_comparison": paired_exits.get("adaptive_intelligence", {}),
+                "paired_exit_comparison_by_engine": paired_exits,
+                "entry_timing_comparison_by_engine": entry_timing,
                 "adaptive_exit_activation": "disabled; comparison is shadow-only"}
 
     def run(self, states: list[MarketState], books: dict[str, Book], context: Context,
@@ -1004,12 +1262,11 @@ class CompetitionArena:
                 book = books.get(market.ticker)
                 if book is None or market.meta.get("_paper_position_only"):
                     continue
-                if engine != "master_brain":
-                    for sig, fair, _ in self._candidates(
-                        engine, market, book, unfiltered_sets[engine], ctx, active_model,
-                        approved_master, None, use_learning=False, relax_strategy_filters=True,
-                    ):
-                        unfiltered_proposals.append((market, book, sig, fair))
+                for sig, fair, _ in self._candidates(
+                    engine, market, book, unfiltered_sets[engine], ctx, active_model,
+                    approved_master, None, use_learning=False, relax_strategy_filters=True,
+                ):
+                    unfiltered_proposals.append((market, book, sig, fair))
                 for sig, fair, model_probability in self._candidates(
                     engine, market, book, sets[engine], ctx, active_model, approved_master,
                     summary[engine]["candlestick_effects"],
@@ -1129,8 +1386,9 @@ class CompetitionArena:
                         self.conn.execute(
                             "INSERT INTO bot_competition_trades"
                             "(engine,ticker,contract_name,side,contracts,entry_price,entry_fee,strategy,category,"
-                            "duration_bucket,event_ticker,fair_value_yes,entry_market_yes,close_time,opened_at,status) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open')",
+                            "duration_bucket,event_ticker,fair_value_yes,entry_market_yes,close_time,opened_at,status,"
+                            "entry_reason,entry_context_json) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?)",
                             (engine, market.ticker,
                              str(market.meta.get("title") or market.meta.get("subtitle") or market.ticker)[:160],
                              sig.side, contracts, price, fee, sig.strategy,
@@ -1139,7 +1397,11 @@ class CompetitionArena:
                              (book.best_bid + book.best_ask) / 2
                              if book.best_bid is not None and book.best_ask is not None else None,
                              market_close_time(market.meta),
-                             now_iso()),
+                             now_iso(), str(sig.reason or "unspecified_strategy_signal")[:240],
+                             json.dumps({**_shadow_exit_context(market, book, sig.side, fair, price),
+                                         "strategy": sig.strategy,
+                                         "conservative_net_edge": review.get("conservative_net_per_contract")},
+                                        sort_keys=True, separators=(",", ":"))),
                         )
                         self.conn.execute(
                             "UPDATE bot_competition_accounts SET cash=cash-?,fees_paid=fees_paid+?,updated_at=? "
@@ -1150,23 +1412,22 @@ class CompetitionArena:
                 if not allowed:
                     summary[engine]["rejected"] += 1
                     summary[engine]["reason_counts"][reason] += 1
-            if engine != "master_brain":
-                paused_names = set(summary[engine]["paused_after_loss_streak"])
-                for market, book, sig, raw_fair in unfiltered_proposals:
-                    decision = candidate_decisions.get((market.ticker, sig.side, sig.strategy))
-                    if decision is None:
-                        reason = ("strategy_paused_after_loss_streak" if sig.strategy in paused_names
-                                  else "not_generated_by_filtered_strategy_set")
-                    else:
-                        reason = decision["reason"]
-                    result = self._record_experiment(
-                        engine, market, book, sig, float(sig.fair_value), reason, market.ts,
-                    )
-                    summary[engine]["unfiltered_shadow_signals"] += 1
-                    if result == "pending":
-                        summary[engine]["unfiltered_shadow_executable"] += 1
-                    else:
-                        summary[engine]["unfiltered_shadow_blocked"] += 1
+            paused_names = set(summary[engine]["paused_after_loss_streak"])
+            for market, book, sig, raw_fair in unfiltered_proposals:
+                decision = candidate_decisions.get((market.ticker, sig.side, sig.strategy))
+                if decision is None:
+                    reason = ("strategy_paused_after_loss_streak" if sig.strategy in paused_names
+                              else "not_generated_by_filtered_strategy_set")
+                else:
+                    reason = decision["reason"]
+                result = self._record_experiment(
+                    engine, market, book, sig, float(sig.fair_value), reason, market.ts,
+                )
+                summary[engine]["unfiltered_shadow_signals"] += 1
+                if result == "pending":
+                    summary[engine]["unfiltered_shadow_executable"] += 1
+                else:
+                    summary[engine]["unfiltered_shadow_blocked"] += 1
             # Each bot receives a durable, isolated equity/high-water update.
             equity, _, _ = self._equity(engine, books)
             self.conn.execute(
