@@ -170,9 +170,10 @@ def shadow_research_report(conn: sqlite3.Connection) -> dict:
         "SELECT t.id,t.strategy,t.ticker,t.side,t.entry_price,t.entry_fee,t.hold_pnl,"
         "t.quick_exit_pnl,t.trailing_exit_pnl,t.market_result,t.signal_bucket,t.created_at,"
         "t.market_close_time,COALESCE(NULLIF(m.event_ticker,''),t.ticker) event_key,"
-        "COALESCE(NULLIF(s.category,''),'unknown') category "
+        "COALESCE(NULLIF(s.category,''),NULLIF(sr.category,''),'unknown') category "
         "FROM bot_shadow_trades t LEFT JOIN markets m ON m.ticker=t.ticker "
         "LEFT JOIN bot_market_scan_state s ON s.ticker=t.ticker "
+        "LEFT JOIN series sr ON sr.ticker=m.series_ticker "
         "WHERE t.status='settled' AND t.market_result IN ('yes','no') "
         "AND t.hold_pnl IS NOT NULL AND t.entry_price IS NOT NULL "
         "ORDER BY t.created_at,t.signal_bucket,t.id"
@@ -262,7 +263,8 @@ def shadow_research_report(conn: sqlite3.Connection) -> dict:
 
     market_specific: dict[tuple[str, str], list] = {}
     for (strategy, _event), row in strategy_event_first.items():
-        market_specific.setdefault((strategy, str(row["category"] or "unknown")), []).append(row)
+        category = _shadow_market_category(str(row["ticker"] or ""), str(row["category"] or ""))
+        market_specific.setdefault((strategy, category), []).append(row)
     market_report = []
     for (strategy, category), sample_rows in sorted(market_specific.items()):
         values = [float(row["hold_pnl"]) for row in sample_rows]
@@ -285,3 +287,24 @@ def shadow_research_report(conn: sqlite3.Connection) -> dict:
             "grid": expiry_grid,
         },
     }
+
+
+def _shadow_market_category(ticker: str, stored_category: str) -> str:
+    """Recover broad category labels for settled shadow rows after cache eviction."""
+    raw = stored_category.strip()
+    if raw and raw.lower() not in {"other", "unknown", "uncategorized"}:
+        return raw
+    series = ticker.split("-", 1)[0].upper()
+    if series.startswith(("KXNBA", "KXNFL", "KXMLB", "KXNHL", "KXWNBA", "KXNCAAB",
+                          "KXNCAAM", "KXNCAAF", "KXATP", "KXWTA", "KXUFC", "KXMMA",
+                          "KXEPL", "KXMLS", "KXSOCCER", "KXCRICKET", "KXTENNIS")):
+        return "Sports"
+    if series.startswith(("KXBTC", "KXETH", "KXSOL", "KXZEC", "KXDOGE", "KXXRP", "KXADA")):
+        return "Crypto"
+    if series.startswith(("KXHIGH", "KXLOW", "KXWEATHER", "KXRAIN", "KXSNOW", "KXHURRICANE")):
+        return "Climate and Weather"
+    if series.startswith(("KXGOLD", "KXSILVER", "KXWTI", "KXOIL", "KXNG")):
+        return "Commodities"
+    if series.startswith(("KXSP", "KXNASDAQ", "KXDOW", "KXRUSSELL", "KXINX", "KXSTOCK")):
+        return "Financials"
+    return "Other"
