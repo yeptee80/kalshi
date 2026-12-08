@@ -73,6 +73,44 @@ def test_each_competitor_reviews_yes_and_no_for_every_strategy_signal(tmp_path):
     conn.close()
 
 
+def test_competition_sizes_to_visible_liquidity_before_rejecting(tmp_path):
+    conn = state.connect(tmp_path / "competition-partial-depth.db")
+    arena = CompetitionArena(conn)
+    arena.strategy_sets = lambda champion: {engine: [PositiveEdge()] for engine in ENGINES}
+    book = Book(bids=[(0.35, 2)], asks=[(0.36, 2)])
+    report = arena.run([market()], {"KXTEST-EVENT": book}, Context(), [PositiveEdge()], {})
+
+    trade = conn.execute(
+        "SELECT contracts FROM bot_competition_trades WHERE engine='original_champion'"
+    ).fetchone()
+    assert tuple(trade) == (2.0,)
+    assert report["leaderboard"]["original_champion"]["yes_opportunities_evaluated"] >= 1
+    assert report["leaderboard"]["original_champion"]["no_opportunities_evaluated"] >= 1
+    conn.close()
+
+
+def test_adaptive_engine_uses_validated_model_when_specialist_feeds_are_empty(tmp_path, monkeypatch):
+    conn = state.connect(tmp_path / "competition-adaptive-model.db")
+    arena = CompetitionArena(conn)
+    arena.strategy_sets = lambda champion: {
+        "original_champion": [], "adaptive_intelligence": [],
+        "technical_quant": [], "master_brain": [],
+    }
+    monkeypatch.setattr("kalshi_bot.execution.competition.predict_yes", lambda model, features: 0.8)
+    candidate = market()
+    candidate.meta["_paper_intelligence"] = {"entry_allowed": True}
+    book = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
+
+    report = arena.run([candidate], {candidate.ticker: book}, Context(), [], {"validated": True})
+
+    assert report["engines"]["adaptive_intelligence"]["signals"] == 2
+    assert report["engines"]["adaptive_intelligence"]["entries"] == 1
+    assert tuple(conn.execute(
+        "SELECT strategy FROM bot_competition_trades WHERE engine='adaptive_intelligence'"
+    ).fetchone()) == ("adaptive_model_edge",)
+    conn.close()
+
+
 def test_competition_settlement_changes_only_competition_ledger(tmp_path):
     conn = state.connect(tmp_path / "competition-settlement.db")
     arena = CompetitionArena(conn)
