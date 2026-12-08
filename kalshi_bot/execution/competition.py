@@ -418,6 +418,28 @@ class CompetitionArena:
                         ),
                         fair, probability,
                     ))
+        # Adaptive Intelligence also evaluates the independently validated
+        # market model directly. Its historical feature samples were otherwise
+        # only passive records: the four specialist strategies above require
+        # optional sportsbook/weather/options feeds and can all be silent on a
+        # perfectly usable market. Never use an unvalidated candidate model.
+        if engine == "adaptive_intelligence" and not proposals:
+            features = market.meta.get("_paper_intelligence") or {}
+            model_probability = predict_yes(active_model, features)
+            if (model_probability is not None and features.get("entry_allowed") is True
+                    and market.mid is not None):
+                model_probability = min(0.99, max(0.01, float(model_probability)))
+                # This is an explicit model strategy, not a copied signal from
+                # another competitor. It is independently reviewed on both
+                # contracts using current executable depth and fee estimates.
+                from kalshi_bot.strategies.base import Signal
+                for side in ("yes", "no"):
+                    proposals.append((
+                        Signal(market.ticker, side, 5, model_probability,
+                               reason="validated adaptive model edge; both contracts reviewed",
+                               strategy="adaptive_model_edge"),
+                        model_probability, model_probability,
+                    ))
         return proposals
 
     def run(self, states: list[MarketState], books: dict[str, Book], context: Context,
@@ -450,16 +472,41 @@ class CompetitionArena:
                     engine, market, book, sets[engine], ctx, active_model, approved_master,
                 ):
                     summary[engine]["signals"] += 1
+                    side_levels = book.asks if sig.side == "yes" else book.bids
+                    visible_contracts = sum(max(0.0, float(size)) for _, size in side_levels)
+                    account = self.conn.execute(
+                        "SELECT cash FROM bot_competition_accounts WHERE engine=?", (engine,),
+                    ).fetchone()
+                    cash = float(account[0])
+                    equity, open_exposure, _ = self._equity(engine, books)
+                    available = max(0.0, equity * (1.0 - RESERVE_FRACTION))
+                    executable_price = _entry_price(book, sig.side)
+                    sizing_budget = min(
+                        available * TRADE_CAP_FRACTION,
+                        max(0.0, available * OPEN_CAP_FRACTION - open_exposure),
+                        cash,
+                    )
+                    max_affordable = (int(sizing_budget / max(
+                        executable_price + taker_fee(executable_price, 1.0), 1e-9,
+                    )) if executable_price is not None else 0)
+                    # Review the actual planned fill size. If the requested
+                    # strategy lot exceeds risk budget or visible depth, scale
+                    # down to the safe executable integer quantity first.
+                    planned_contracts = min(
+                        max(0, int(float(sig.contracts))),
+                        max_affordable,
+                        max(0, int(visible_contracts)),
+                    )
                     review = review_candidate(
                         side=sig.side, strategy_yes_probability=fair,
                         model_yes_probability=model_probability if engine == "adaptive_intelligence" else None,
-                        book=book, requested_contracts=max(1.0, float(sig.contracts)),
+                        book=book, requested_contracts=float(max(1, planned_contracts)),
                     )
                     proposals.append((float(review.get("conservative_net_per_contract") or -1),
-                                      market, book, sig, fair, review))
+                                      market, book, sig, fair, review, planned_contracts))
             proposals.sort(key=lambda item: item[0], reverse=True)
             selected = set()
-            for edge, market, book, sig, fair, review in proposals:
+            for edge, market, book, sig, fair, review, planned_contracts in proposals:
                 account = self.conn.execute(
                     "SELECT cash FROM bot_competition_accounts WHERE engine=?", (engine,),
                 ).fetchone()
@@ -470,6 +517,8 @@ class CompetitionArena:
                 reason = "eligible"
                 if engine == "master_brain" and sig.strategy not in approved_master:
                     reason = "master_requires_20_independent_positive_resolved_events"
+                elif planned_contracts < 1:
+                    reason = "risk_size_or_visible_depth_below_one_contract"
                 elif not review["allowed"]:
                     reason = ";".join(review.get("failure_modes") or ["entry_review_rejected"])
                 elif price is None:
@@ -500,7 +549,8 @@ class CompetitionArena:
                     # Use integral contract counts to make the competition's
                     # cash ledger exact and avoid assuming fractional fills.
                     contracts = min(int(max(0.0, sig.contracts)),
-                                    int(max_cost / max(price + taker_fee(price, 1.0), 1e-9)))
+                                    int(max_cost / max(price + taker_fee(price, 1.0), 1e-9)),
+                                    int(review.get("filled_visible_contracts") or 0))
                     if contracts < 1:
                         reason = "risk_size_below_one_contract"
                 allowed = reason == "eligible" and contracts > 0
@@ -573,7 +623,10 @@ class CompetitionArena:
             weekly = self._period_net(engine, 7)
             monthly = self._period_net(engine, 30)
             decisions = self.conn.execute(
-                "SELECT COUNT(*),SUM(allowed=0) FROM bot_competition_decisions WHERE engine=?",
+                "SELECT COUNT(*),SUM(allowed=0),"
+                "SUM(CASE WHEN side='yes' THEN 1 ELSE 0 END),"
+                "SUM(CASE WHEN side='no' THEN 1 ELSE 0 END),COUNT(DISTINCT ticker) "
+                "FROM bot_competition_decisions WHERE engine=?",
                 (engine,),
             ).fetchone()
             validation_rows = self.conn.execute(
@@ -609,9 +662,23 @@ class CompetitionArena:
                 {"reason": str(row[0]), "count": int(row[1])}
                 for row in self.conn.execute(
                     "SELECT reason,COUNT(*) FROM bot_competition_decisions WHERE engine=? AND allowed=0 "
-                    "GROUP BY reason ORDER BY COUNT(*) DESC LIMIT 5", (engine,),
+                    "GROUP BY reason ORDER BY COUNT(*) DESC", (engine,),
                 )
             ]
+            try:
+                missed = self.conn.execute(
+                    "SELECT COUNT(*),COALESCE(SUM(d.expected_net_per_contract),0) "
+                    "FROM bot_competition_decisions d JOIN markets m ON m.ticker=d.ticker "
+                    "WHERE d.engine=? AND d.allowed=0 AND d.expected_net_per_contract>0 "
+                    "AND lower(COALESCE(m.result,''))=d.side", (engine,),
+                ).fetchone()
+                missed_profitable = {"resolved_winning_rejections": int(missed[0] or 0),
+                                     "positive_entry_edge_sum": round(float(missed[1] or 0), 4),
+                                     "label": "resolved outcomes matched side; stored entry edge was positive"}
+            except sqlite3.OperationalError:
+                missed_profitable = {"resolved_winning_rejections": None,
+                                     "positive_entry_edge_sum": None,
+                                     "label": "market outcome table unavailable"}
             report[engine] = {
                 "equity": round(equity, 4), "realized_net": round(float(account[1]), 4),
                 "unrealized_net_estimate": round(equity - float(account[0]) - float(account[1]), 4),
@@ -629,6 +696,9 @@ class CompetitionArena:
                 "daily_net": daily, "weekly_net": weekly, "monthly_net": monthly,
                 "rejected_decisions": int(decisions[1] or 0),
                 "decision_count": int(decisions[0] or 0),
+                "yes_opportunities_evaluated": int(decisions[2] or 0),
+                "no_opportunities_evaluated": int(decisions[3] or 0),
+                "unique_markets_evaluated": int(decisions[4] or 0),
                 "settled_predictions": len(brier_rows), "prediction_accuracy": accuracy,
                 "prediction_brier": model_brier, "market_implied_brier": market_brier,
                 "learning_improvement_brier": learning_improvement,
@@ -636,6 +706,13 @@ class CompetitionArena:
                 "performance_by_duration": by_duration,
                 "strategy_performance": strategy_results,
                 "strategy_probability_learning": probability_learning,
+                "strategy_validation_results": {
+                    name: {"closed_trades": value["closed"], "net_pnl_after_fees": value["net_pnl"],
+                           "wins": value["wins"], "losses": value["losses"],
+                           "master_eligible": name in self._master_validated()}
+                    for name, value in strategy_results.items()
+                },
+                "missed_profitable_opportunities": missed_profitable,
                 "recurring_rejection_reasons": recurring,
                 "master_training_not_promoted_without_20_positive_distinct_markets": True,
             }
