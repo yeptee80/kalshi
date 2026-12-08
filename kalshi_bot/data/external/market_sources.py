@@ -27,7 +27,10 @@ CRYPTO_URLS = {
     "binance_us": "https://api.binance.us/api/v3/klines",
 }
 POLYMARKET_MARKETS_URL = "https://gamma-api.polymarket.com/markets"
-CANDLE_BOOTSTRAP_HOURS = 10
+# Twelve hours guarantees at least two fully completed 4-hour bars regardless
+# of the current offset inside a 4-hour bucket. Ten hours can straddle three
+# buckets while leaving only one eligible completed aggregate.
+CANDLE_BOOTSTRAP_HOURS = 12
 CANDLE_BOOTSTRAP_MINIMUM_BUCKETS = 2
 CANDLE_BOOTSTRAP_MINUTES_PER_BUCKET = 180
 CANDLE_BOOTSTRAP_RETRY_SECONDS = 900
@@ -232,7 +235,7 @@ async def refresh_public_market_sources(
 
         # A cold start or newly supported asset otherwise needs many hours of
         # minute polls before 4-hour analysis becomes available. Bootstrap a
-        # single 10-hour window only when stored Binance.US history is short;
+        # single 12-hour window only when stored Binance.US history is short;
         # the retry key keeps provider outages from causing a request each scan.
         history_bootstrap: dict[str, Any] = {}
         for asset in CRYPTO_PRODUCTS:

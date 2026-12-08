@@ -19,6 +19,14 @@ class PositiveEdge(Strategy):
                        reason="test", strategy=self.name)]
 
 
+class WeakEdge(Strategy):
+    name = "test_weak_edge"
+
+    def generate_signals(self, market, ctx):
+        return [Signal(market.ticker, "yes", 1, 0.40,
+                       reason="deliberately weak for unfiltered shadow", strategy=self.name)]
+
+
 def market(result=""):
     now = dt.datetime.now(dt.UTC)
     return MarketState(
@@ -166,6 +174,84 @@ def test_open_exposure_report_tracks_dynamic_limit(tmp_path):
     account = report["leaderboard"]["original_champion"]
     assert account["open_exposure"] <= account["open_exposure_limit"]
     assert account["exposure_within_current_limit"] is True
+    conn.close()
+
+
+def test_unfiltered_experiment_tests_rejected_signals_without_touching_bot_cash(tmp_path):
+    conn = state.connect(tmp_path / "competition-unfiltered-shadow.db")
+    arena = CompetitionArena(conn)
+    arena.strategy_sets = lambda champion: {
+        engine: [WeakEdge()] for engine in ENGINES
+    }
+    candidate = market()
+    candidate.meta["title"] = "Weak-edge paper test contract"
+    book = Book(bids=[(0.35, 10)], asks=[(0.36, 10)])
+
+    before = {row[0]: row[1] for row in conn.execute(
+        "SELECT engine,cash FROM bot_competition_accounts"
+    )}
+    first = arena.run([candidate], {candidate.ticker: book}, Context(), [WeakEdge()], {})
+    after = {row[0]: row[1] for row in conn.execute(
+        "SELECT engine,cash FROM bot_competition_accounts"
+    )}
+    assert before == after
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades"
+    ).fetchone()[0] == 0
+    assert first["engines"]["original_champion"]["unfiltered_shadow_executable"] == 2
+    experiments = conn.execute(
+        "SELECT engine,side,contract_name,entry_fill_price,entry_fee,entry_slippage,filtered_reason "
+        "FROM bot_competition_experiments WHERE engine='original_champion'"
+    ).fetchall()
+    assert len(experiments) == 2
+    assert {row[1] for row in experiments} == {"yes", "no"}
+    assert all(row[2] == "Weak-edge paper test contract" for row in experiments)
+    assert all(row[3] > 0 and row[4] > 0 and row[5] == 0.01 for row in experiments)
+    assert all("edge" in row[6] or "upside" in row[6] for row in experiments)
+    conn.close()
+
+
+def test_shadow_exits_apply_fees_slippage_and_resolve_rejected_opportunities(tmp_path):
+    conn = state.connect(tmp_path / "competition-shadow-exits.db")
+    arena = CompetitionArena(conn)
+    arena.strategy_sets = lambda champion: {
+        engine: [WeakEdge()] for engine in ENGINES
+    }
+    candidate = market()
+    candidate.ts = candidate.ts.replace(minute=(candidate.ts.minute // 5) * 5,
+                                       second=0, microsecond=0) + dt.timedelta(seconds=5)
+    ticker = candidate.ticker
+    arena.run([candidate], {ticker: Book(bids=[(0.35, 10)], asks=[(0.36, 10)])},
+              Context(), [WeakEdge()], {})
+
+    candidate.ts += dt.timedelta(minutes=1)
+    arena.run([candidate], {ticker: Book(bids=[(0.70, 10)], asks=[(0.71, 10)])},
+              Context(), [WeakEdge()], {})
+    candidate.ts += dt.timedelta(minutes=1)
+    arena.run([candidate], {ticker: Book(bids=[(0.61, 10)], asks=[(0.62, 10)])},
+              Context(), [WeakEdge()], {})
+    candidate.ts += dt.timedelta(minutes=1)
+    candidate.meta["result"] = "yes"
+    report = arena.run([candidate], {ticker: Book(bids=[(0.61, 10)], asks=[(0.62, 10)])},
+                       Context(), [WeakEdge()], {})
+
+    rows = conn.execute(
+        "SELECT side,hold_net,entry_fee,entry_slippage,quick_exit_net,quick_exit_fill,"
+        "quick_exit_fee,quick_exit_slippage,trailing_exit_net,trailing_exit_fill,"
+        "loss_exit_net,loss_exit_fill,market_result,status FROM bot_competition_experiments "
+        "WHERE engine='original_champion' ORDER BY side"
+    ).fetchall()
+    yes = next(row for row in rows if row[0] == "yes")
+    no = next(row for row in rows if row[0] == "no")
+    assert yes[1] is not None and yes[2] > 0 and yes[3] == 0.01
+    assert yes[4] is not None and yes[6] > 0 and round(yes[7], 4) == 0.01
+    assert yes[8] is not None and yes[9] < yes[5]
+    assert no[10] is not None and no[11] is not None
+    assert yes[12:] == ("yes", "settled")
+    rejected = report["unfiltered_shadow"]["resolved_rejected_opportunities"][
+        "original_champion"]["test_weak_edge"]
+    assert rejected["resolved_rejected_signals"] == 2
+    assert rejected["positive_net_after_costs"] == 1
     conn.close()
 
 

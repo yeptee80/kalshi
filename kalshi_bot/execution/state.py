@@ -350,6 +350,7 @@ CREATE TABLE IF NOT EXISTS bot_competition_trades (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     engine TEXT NOT NULL,
     ticker TEXT NOT NULL,
+    contract_name TEXT NOT NULL DEFAULT '',
     side TEXT NOT NULL,
     contracts REAL NOT NULL,
     entry_price REAL NOT NULL,
@@ -392,6 +393,51 @@ CREATE TABLE IF NOT EXISTS bot_competition_decisions (
 );
 CREATE INDEX IF NOT EXISTS idx_competition_decisions_engine_time
     ON bot_competition_decisions(engine,created_at DESC);
+CREATE TABLE IF NOT EXISTS bot_competition_experiments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    engine TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    contract_name TEXT NOT NULL DEFAULT '',
+    side TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'Other',
+    duration_bucket TEXT NOT NULL DEFAULT 'unknown',
+    event_ticker TEXT NOT NULL DEFAULT '',
+    time_bucket INTEGER NOT NULL,
+    raw_fair_value_yes REAL NOT NULL,
+    learned_fair_value_yes REAL NOT NULL,
+    entry_quote REAL,
+    entry_fill_price REAL,
+    entry_fee REAL NOT NULL DEFAULT 0,
+    entry_slippage REAL NOT NULL DEFAULT 0,
+    visible_contracts REAL NOT NULL DEFAULT 0,
+    filtered_reason TEXT NOT NULL DEFAULT '',
+    best_net REAL,
+    hold_net REAL,
+    hold_exit_price REAL,
+    quick_exit_net REAL,
+    quick_exit_quote REAL,
+    quick_exit_fill REAL,
+    quick_exit_fee REAL,
+    quick_exit_slippage REAL,
+    trailing_exit_net REAL,
+    trailing_exit_quote REAL,
+    trailing_exit_fill REAL,
+    trailing_exit_fee REAL,
+    trailing_exit_slippage REAL,
+    loss_exit_net REAL,
+    loss_exit_quote REAL,
+    loss_exit_fill REAL,
+    loss_exit_fee REAL,
+    loss_exit_slippage REAL,
+    market_result TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    UNIQUE(engine,strategy,ticker,side,time_bucket)
+);
+CREATE INDEX IF NOT EXISTS idx_competition_experiments_group
+    ON bot_competition_experiments(engine,strategy,category,status);
 """
 
 
@@ -417,6 +463,8 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
         conn.execute("ALTER TABLE bot_shadow_trades ADD COLUMN market_context_json TEXT NOT NULL DEFAULT '{}'")
         conn.commit()
     competition_columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_competition_trades)")}
+    if "contract_name" not in competition_columns:
+        conn.execute("ALTER TABLE bot_competition_trades ADD COLUMN contract_name TEXT NOT NULL DEFAULT ''")
     if "event_ticker" not in competition_columns:
         conn.execute("ALTER TABLE bot_competition_trades ADD COLUMN event_ticker TEXT NOT NULL DEFAULT ''")
     if "entry_market_yes" not in competition_columns:

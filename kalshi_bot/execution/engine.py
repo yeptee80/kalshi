@@ -1708,6 +1708,9 @@ class ExecutionEngine:
                 "closed": score.get("closed_trades"),
                 "wins": score.get("wins"),
                 "losses": score.get("losses"),
+                "average_win_after_fees": score.get("average_win"),
+                "average_loss_after_fees": score.get("average_loss"),
+                "profit_factor": score.get("profit_factor"),
                 "open": score.get("open_positions"),
                 "open_exposure": score.get("open_exposure"),
                 "open_exposure_limit": score.get("open_exposure_limit"),
@@ -1729,6 +1732,25 @@ class ExecutionEngine:
                 "rejection_reasons_by_strategy": score.get("rejection_reasons_by_strategy"),
                 "strategy_validation": score.get("strategy_validation_results"),
                 "missed_profitable_opportunities": score.get("missed_profitable_opportunities"),
+                "filtered_performance_by_category": score.get("performance_by_requested_category"),
+                "recent_trade_records": score.get("recent_trade_records"),
+                "unfiltered_shadow_activity": {
+                    "signals": activity.get("unfiltered_shadow_signals"),
+                    "executable": activity.get("unfiltered_shadow_executable"),
+                    "blocked": activity.get("unfiltered_shadow_blocked"),
+                    "performance_by_strategy_and_category": competition_report.get(
+                        "unfiltered_shadow", {}).get(
+                            "performance_by_strategy_and_category", {}).get(engine_name, {}),
+                    "filter_rejections_by_strategy": competition_report.get(
+                        "unfiltered_shadow", {}).get(
+                            "filter_rejections_by_strategy", {}).get(engine_name, {}),
+                    "resolved_rejected_opportunities": competition_report.get(
+                        "unfiltered_shadow", {}).get(
+                            "resolved_rejected_opportunities", {}).get(engine_name, {}),
+                    "independent_learning": competition_report.get(
+                        "unfiltered_shadow", {}).get(
+                            "independent_learning", {}).get(engine_name, {}),
+                },
             }
         log.info(
             "PAPER COMPETITION paper_only=%s master_status=%s validated_strategies=%d "
