@@ -765,6 +765,20 @@ class CompetitionArena:
                 "SUM(CASE WHEN close_reason='trailing_reversal_after_activation' THEN 1 ELSE 0 END) "
                 "FROM bot_competition_trades WHERE engine=?", (engine,),
             ).fetchone()
+            trailing_returns = {}
+            for row in self.conn.execute(
+                "SELECT CASE WHEN close_reason='trailing_reversal_after_activation' "
+                "THEN 'trailing_exit' ELSE 'other_exit' END AS exit_type,COUNT(*),"
+                "COALESCE(SUM(realized_net),0),SUM(realized_net>0),SUM(realized_net<0),"
+                "AVG(realized_net) FROM bot_competition_trades "
+                "WHERE engine=? AND status='closed' GROUP BY exit_type", (engine,),
+            ):
+                trailing_returns[str(row[0])] = {
+                    "closed_trades": int(row[1] or 0),
+                    "net_pnl_after_fees": round(float(row[2] or 0), 4),
+                    "wins": int(row[3] or 0), "losses": int(row[4] or 0),
+                    "mean_net_per_trade": round(float(row[5] or 0), 4),
+                }
             validation_rows = self.conn.execute(
                 "SELECT fair_value_yes,entry_market_yes,market_result,closed_at FROM bot_competition_trades "
                 "WHERE engine=? AND market_result IN ('yes','no') ORDER BY closed_at,id", (engine,),
@@ -834,6 +848,7 @@ class CompetitionArena:
                 "trailing_positions_activated": int(trailing[0] or 0),
                 "trailing_open_positions": int(trailing[1] or 0),
                 "trailing_exits_completed": int(trailing[2] or 0),
+                "returns_by_exit_type": trailing_returns,
                 "open_positions": int(self.conn.execute(
                     "SELECT COUNT(*) FROM bot_competition_trades WHERE engine=? AND status='open'",
                     (engine,),
