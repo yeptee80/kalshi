@@ -913,10 +913,45 @@ class CompetitionArena:
             engine, strategy = str(row[0]), str(row[1])
             _, status = self._experiment_probability(engine, strategy, "", 0.5)
             learning.setdefault(engine, {})[strategy] = status
+        # Compare exits only on the same resolved shadow opportunities where
+        # both the candidate exit and settlement value were observed. Separate
+        # per-method averages can otherwise be misleading because each exit
+        # triggers on a different subset of paths. This is diagnostics only;
+        # it never changes an entry or exit decision.
+        paired_exits = {}
+        for row in self.conn.execute(
+            "WITH resolved AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY engine,strategy,category,"
+            "COALESCE(NULLIF(event_ticker,''),ticker) ORDER BY created_at,id) AS event_rank "
+            "FROM bot_competition_experiments WHERE engine='adaptive_intelligence' AND status='settled') "
+            "SELECT engine,strategy,category,'quick_exit' AS method,COUNT(*),"
+            "AVG(quick_exit_net),AVG(hold_net),AVG(quick_exit_net-hold_net),"
+            "SUM(quick_exit_net),SUM(hold_net) FROM resolved WHERE event_rank=1 "
+            "AND quick_exit_net IS NOT NULL GROUP BY engine,strategy,category "
+            "UNION ALL SELECT engine,strategy,category,'trailing_exit',COUNT(*),"
+            "AVG(trailing_exit_net),AVG(hold_net),AVG(trailing_exit_net-hold_net),"
+            "SUM(trailing_exit_net),SUM(hold_net) FROM resolved WHERE event_rank=1 "
+            "AND trailing_exit_net IS NOT NULL GROUP BY engine,strategy,category "
+            "UNION ALL SELECT engine,strategy,category,'early_loss_exit',COUNT(*),"
+            "AVG(loss_exit_net),AVG(hold_net),AVG(loss_exit_net-hold_net),"
+            "SUM(loss_exit_net),SUM(hold_net) FROM resolved WHERE event_rank=1 "
+            "AND loss_exit_net IS NOT NULL GROUP BY engine,strategy,category "
+            "ORDER BY strategy,category,method"
+        ):
+            _, strategy, category, method = map(str, row[:4])
+            paired_exits.setdefault(strategy, {}).setdefault(category, {})[method] = {
+                "same_opportunity_samples": int(row[4] or 0),
+                "exit_mean_net": round(float(row[5]), 4) if row[5] is not None else None,
+                "hold_mean_net_on_same_opportunities": round(float(row[6]), 4) if row[6] is not None else None,
+                "exit_minus_hold_mean_net": round(float(row[7]), 4) if row[7] is not None else None,
+                "exit_total_net": round(float(row[8] or 0), 4),
+                "hold_total_net_on_same_opportunities": round(float(row[9] or 0), 4),
+            }
         return {"performance_by_strategy_and_category": performance,
                 "filter_rejections_by_strategy": filter_rejections,
                 "resolved_rejected_opportunities": rejected_outcomes,
-                "independent_learning": learning}
+                "independent_learning": learning,
+                "adaptive_matched_exit_comparison": paired_exits,
+                "adaptive_exit_activation": "disabled; comparison is shadow-only"}
 
     def run(self, states: list[MarketState], books: dict[str, Book], context: Context,
             champion_strategies: list[Strategy], active_model: dict | None) -> dict:
