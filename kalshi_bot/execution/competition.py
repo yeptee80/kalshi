@@ -62,7 +62,7 @@ def _shadow_exit_context(market: MarketState, book: Book, side: str,
     signal_probability = features.get("active_model_yes_probability")
     if signal_probability is not None:
         signal_probability = float(signal_probability) if side == "yes" else 1.0 - float(signal_probability)
-    return {
+    context = {
         "side": side,
         "entry_fill": round(float(entry_fill), 6),
         "entry_side_fair": round(side_fair, 6),
@@ -83,6 +83,15 @@ def _shadow_exit_context(market: MarketState, book: Book, side: str,
         "spot_candle_atr_pct": features.get("spot_candle_atr_pct"),
         "depth_imbalance": features.get("depth_imbalance"),
     }
+    for key, value in tuple(context.items()):
+        if key == "side" or value is None:
+            continue
+        try:
+            numeric = float(value)
+            context[key] = numeric if math.isfinite(numeric) else None
+        except (TypeError, ValueError, OverflowError):
+            context[key] = None
+    return context
 
 
 def _dynamic_stop_loss(context: dict, entry_fill: float) -> tuple[float, str]:
