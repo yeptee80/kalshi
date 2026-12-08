@@ -345,6 +345,22 @@ def test_shadow_exits_apply_fees_slippage_and_resolve_rejected_opportunities(tmp
         "original_champion"]["test_weak_edge"]
     assert rejected["resolved_rejected_signals"] == 2
     assert rejected["positive_net_after_costs"] == 1
+
+    paired_by_category = report["unfiltered_shadow"]["adaptive_matched_exit_comparison"][
+        "test_weak_edge"]
+    paired = next(iter(paired_by_category.values()))
+    sampled = conn.execute(
+        "SELECT quick_exit_net,trailing_exit_net,loss_exit_net,hold_net "
+        "FROM bot_competition_experiments WHERE engine='adaptive_intelligence' "
+        "AND status='settled' ORDER BY created_at,id LIMIT 1"
+    ).fetchone()
+    for method, column in (("quick_exit", 0), ("trailing_exit", 1), ("early_loss_exit", 2)):
+        if sampled[column] is not None:
+            assert paired[method]["same_opportunity_samples"] == 1
+            assert paired[method]["hold_mean_net_on_same_opportunities"] == round(sampled[3], 4)
+            assert paired[method]["exit_minus_hold_mean_net"] == round(sampled[column] - sampled[3], 4)
+    assert report["unfiltered_shadow"]["adaptive_exit_activation"] == (
+        "disabled; comparison is shadow-only")
     conn.close()
 
 
