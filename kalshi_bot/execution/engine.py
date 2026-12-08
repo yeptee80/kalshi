@@ -1720,6 +1720,7 @@ class ExecutionEngine:
                 "trailing_positions_activated": score.get("trailing_positions_activated"),
                 "trailing_open_positions": score.get("trailing_open_positions"),
                 "trailing_exits_completed": score.get("trailing_exits_completed"),
+                "returns_by_exit_type": score.get("returns_by_exit_type"),
                 "settled_predictions": score.get("settled_predictions"),
                 "yes_evaluated": score.get("yes_opportunities_evaluated"),
                 "no_evaluated": score.get("no_opportunities_evaluated"),
