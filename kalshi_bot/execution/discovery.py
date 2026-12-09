@@ -131,6 +131,7 @@ class IncrementalMarketDiscovery:
         self._durable_market_count: int | None = None
         self._refresh_durable_market_count(force=True)
         self._load_analysis_times()
+        self._required_offset = 0
         self._urgent_offset = 0
         self._slow_offset = 0
         self._announced_upcoming: set[str] = set()
@@ -822,7 +823,11 @@ class IncrementalMarketDiscovery:
             await asyncio.sleep(0.1)
 
     def cycle_batch(self, required_tickers: set[str], limit: int = 40) -> list[dict]:
-        """Return required position books first, then rotating discovery batches."""
+        """Interleave required position books with rotating entry candidates.
+
+        A bounded quote window must not be consumed by a large held portfolio.
+        The independent position monitor continues to cover every held ticker.
+        """
         required = []
         for ticker in sorted(required_tickers):
             market = self.market_cache.get(ticker)
@@ -852,10 +857,29 @@ class IncrementalMarketDiscovery:
             -float(m.get("volume_fp") or m.get("volume") or 0),
         ))
         new_limit = max(1, int(limit))
-        urgent_n = min(len(urgent), max(1, int(new_limit * 0.75)))
-        chosen = self._rotating_slice(urgent, urgent_n, "_urgent_offset")
-        chosen.extend(self._rotating_slice(slow, new_limit - len(chosen), "_slow_offset"))
-        return required + chosen
+        urgent_n = min(len(urgent), max(1, int(new_limit * 0.75), new_limit - len(slow)))
+        urgent_chosen = self._rotating_slice(urgent, urgent_n, "_urgent_offset")
+        slow_chosen = self._rotating_slice(slow, new_limit - len(urgent_chosen), "_slow_offset")
+        # Keep slower categories represented within a truncated quote window,
+        # without sacrificing the short-duration priority at the front.
+        chosen = []
+        for i in range(max((len(urgent_chosen) + 2) // 3, len(slow_chosen))):
+            chosen.extend(urgent_chosen[3*i:3*i+3])
+            if i < len(slow_chosen):
+                chosen.append(slow_chosen[i])
+        # Keep a required quote first, but give fresh opportunities a guaranteed
+        # early slot even when dozens of positions are open. Rotate the held
+        # prefix as well so a truncated cycle does not quote the same holdings.
+        if required:
+            offset = self._required_offset % len(required)
+            required = required[offset:] + required[:offset]
+            self._required_offset = (offset + 1) % len(required)
+        batch = []
+        for i in range(max(len(required), (len(chosen) + 1) // 2)):
+            if i < len(required):
+                batch.append(required[i])
+            batch.extend(chosen[2*i:2*i+2])
+        return batch
 
     def _is_open_position(self, ticker: str) -> bool:
         try:

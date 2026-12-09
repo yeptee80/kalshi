@@ -592,3 +592,32 @@ def test_market_batches_rotate_across_full_inventory_and_prioritize_unseen(tmp_p
 
     assert seen == set(discovery.market_cache)
     conn.close()
+
+
+def test_large_held_portfolio_cannot_starve_new_market_quotes(tmp_path):
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "portfolio-starvation.db")
+    discovery = IncrementalMarketDiscovery(object(), conn)
+    required = {f"HELD-{i:02}" for i in range(41)}
+    discovery.market_cache = {
+        f"KXBTC15M-NEW-{i}": {
+            "ticker": f"KXBTC15M-NEW-{i}", "series_ticker": "KXBTC15M",
+            "_paper_market_type": "15_minute", "_paper_newly_opened": True,
+        } for i in range(12)
+    }
+
+    first = discovery.cycle_batch(required, limit=12)
+    second = discovery.cycle_batch(required, limit=12)
+    for batch in (first, second):
+        tickers = [row["ticker"] for row in batch]
+        assert len(tickers) == len(set(tickers)) == 53
+        assert set(tickers) == required | set(discovery.market_cache)
+        # An exhausted 30-second quote budget can leave only a few attempts.
+        assert tickers[0] in required
+        assert tickers[1] in discovery.market_cache
+        assert tickers[2] in discovery.market_cache
+        assert sum(t in discovery.market_cache for t in tickers[:9]) == 6
+        assert all(row.get("_paper_position_only") for row in batch if row["ticker"] in required)
+    assert first[0]["ticker"] != second[0]["ticker"]
+    conn.close()

@@ -1166,17 +1166,20 @@ class ExecutionEngine:
         market_book_unavailable = Counter()
         analyzed_market_coverage = Counter()
         skipped_books_budget = 0
+        quote_attempts = Counter()
+        quote_successes = Counter()
         books_started = asyncio.get_running_loop().time()
         for market in markets:
             ticker = market["ticker"]
 
-            # Protect the cycle's completion time. Required position/resting
-            # tickers are ordered first; remaining catalog candidates yield when
-            # the bounded quote window is exhausted.
+            # Protect completion time. Discovery interleaves required quotes
+            # and new candidates to prevent a large portfolio starving entries.
             if asyncio.get_running_loop().time() - books_started >= book_budget_seconds:
                 skipped_books_budget += 1
                 continue
 
+            quote_lane = "required" if ticker in required_tickers else "new_candidate"
+            quote_attempts[quote_lane] += 1
             try:
                 remaining_budget = max(
                     0.25,
@@ -1207,6 +1210,7 @@ class ExecutionEngine:
                 continue
 
             books[ticker] = book
+            quote_successes[quote_lane] += 1
 
             position = positions.get(ticker)
             if position:
@@ -1814,6 +1818,8 @@ class ExecutionEngine:
             "books": len(books),
             "orderbook_failures": dict(book_failures),
             "books_skipped_cycle_budget": skipped_books_budget,
+            "quote_attempts_by_lane": dict(quote_attempts),
+            "usable_books_by_lane": dict(quote_successes),
             "market_data_quality": dict(feature_quality_counts),
             "candlestick_analysis": {
                 "available_series": dict(candlestick_coverage),
@@ -1864,6 +1870,8 @@ class ExecutionEngine:
             },
         }
         state.set_status(self.conn, "paper_cycle_diagnostics", json.dumps(diagnostics, sort_keys=True))
+        log.info("QUOTE SCHEDULER attempts=%s usable_books=%s skipped_budget=%d",
+                 dict(quote_attempts), dict(quote_successes), skipped_books_budget)
         log.info(
             "MARKET ANALYSIS selected_by_category_duration=%s analyzed_by_category_duration=%s "
             "orderbook_unavailable=%s eligible_age_coverage=%s",
