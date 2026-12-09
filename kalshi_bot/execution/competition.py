@@ -922,14 +922,22 @@ class CompetitionArena:
             proposals.append((clone, combo_book, signal, joint_probability))
         return proposals
 
-    def _mark_and_close(self, states: list[MarketState], books: dict[str, Book]) -> dict:
+    def _mark_and_close(self, states: list[MarketState], books: dict[str, Book],
+                        engine_names: tuple[str, ...] | None = None) -> dict:
         by_ticker = {market.ticker: market for market in states}
         pnl = Counter()
-        rows = self.conn.execute(
+        sql = (
             "SELECT id,engine,ticker,side,contracts,entry_price,entry_fee,"
             "peak_net_per_contract,trail_activated,fair_value_yes,hold_decision_count,"
             "hold_reason_counts_json FROM bot_competition_trades WHERE status='open'"
-        ).fetchall()
+        )
+        params: tuple = ()
+        if engine_names is not None:
+            if not engine_names:
+                return {"closed": 0, "open_mark_pnl": {}}
+            sql += " AND engine IN (" + ",".join("?" for _ in engine_names) + ")"
+            params = engine_names
+        rows = self.conn.execute(sql, params).fetchall()
         for row in rows:
             (trade_id, engine, ticker, side, contracts, entry, entry_fee, peak, activated,
              fair_yes, hold_count, hold_reasons_json) = row
@@ -1045,9 +1053,10 @@ class CompetitionArena:
             exposure += float(contracts) * float(entry)
         return cash + mark_value, exposure, mark_value
 
-    def _refresh_daily_baselines(self, books: dict[str, Book]) -> None:
+    def _refresh_daily_baselines(self, books: dict[str, Book],
+                                 engine_names: tuple[str, ...] | None = None) -> None:
         day = dt.datetime.now(dt.UTC).date().isoformat()
-        for engine in ENGINES:
+        for engine in (ENGINES if engine_names is None else engine_names):
             row = self.conn.execute(
                 "SELECT day_key FROM bot_competition_accounts WHERE engine=?", (engine,),
             ).fetchone()
@@ -1190,16 +1199,24 @@ class CompetitionArena:
         fee = taker_fee(fill, fee_basis)
         return fill, fee, slippage
 
-    def _update_experiments(self, states: list[MarketState], books: dict[str, Book]) -> int:
+    def _update_experiments(self, states: list[MarketState], books: dict[str, Book],
+                            engine_names: tuple[str, ...] | None = None) -> int:
         """Mark independent shadow exit variants on the same executable quote path."""
         by_ticker = {market.ticker: market for market in states}
-        rows = self.conn.execute(
-            "SELECT id,ticker,side,entry_fill_price,entry_fee,best_net,market_result,"
+        sql = (
+            "SELECT id,engine,ticker,side,entry_fill_price,entry_fee,best_net,market_result,"
             "entry_context_json,exit_variants_json,exit_observation_count,exit_hold_reasons_json "
             "FROM bot_competition_experiments WHERE status='pending' AND entry_fill_price IS NOT NULL"
-        ).fetchall()
+        )
+        params: tuple = ()
+        if engine_names is not None:
+            if not engine_names:
+                return 0
+            sql += " AND engine IN (" + ",".join("?" for _ in engine_names) + ")"
+            params = engine_names
+        rows = self.conn.execute(sql, params).fetchall()
         for row in rows:
-            (experiment_id, ticker, side, entry, entry_fee, best, old_result,
+            (experiment_id, engine, ticker, side, entry, entry_fee, best, old_result,
              entry_context_json, exit_variants_json, observation_count, hold_reasons_json) = row
             market = by_ticker.get(str(ticker))
             result = str((market.meta.get("result") if market else old_result) or "").lower()
@@ -1535,11 +1552,13 @@ class CompetitionArena:
                 "adaptive_exit_activation": "disabled; comparison is shadow-only"}
 
     def run(self, states: list[MarketState], books: dict[str, Book], context: Context,
-            champion_strategies: list[Strategy], active_model: dict | None) -> dict:
+            champion_strategies: list[Strategy], active_model: dict | None, *,
+            engine_names: tuple[str, ...] = ENGINES) -> dict:
         """Mark existing positions, then simulate bounded, fee-aware new entries."""
-        closed = self._mark_and_close(states, books)
-        self._update_experiments(states, books)
-        self._refresh_daily_baselines(books)
+        engine_names = tuple(engine for engine in engine_names if engine in ENGINES)
+        closed = self._mark_and_close(states, books, engine_names)
+        self._update_experiments(states, books, engine_names)
+        self._refresh_daily_baselines(books, engine_names)
         shared_feed = self._shared_market_feed(states, books)
         sets = self.strategy_sets(champion_strategies)
         for engine in ENGINES:
@@ -1551,9 +1570,11 @@ class CompetitionArena:
                             for name in (strategy.name,)})
             sets["master_brain"] = [STRATEGIES[name]() for name in names if name in STRATEGIES]
         unfiltered_sets = self.experimental_strategy_sets(sets)
-        adaptive_sports_combos = self._adaptive_listed_sports_combos(states, books)
+        adaptive_sports_combos = (self._adaptive_listed_sports_combos(states, books)
+                                  if "adaptive_intelligence" in engine_names else [])
         technical_memory = TechnicalQuantMemory(self.conn)
-        technical_memory_report = technical_memory.build(now_iso())
+        technical_memory_report = (technical_memory.build(now_iso())
+                                   if "technical_quant" in engine_names else {})
         approved_master = set(self._master_validated())
         summary = {engine: {"signals": 0, "entries": 0, "rejected": 0,
                             "reason_counts": Counter(), "paused_after_loss_streak": {},
@@ -1563,7 +1584,7 @@ class CompetitionArena:
                             "unfiltered_shadow_signals": 0,
                             "unfiltered_shadow_executable": 0,
                             "unfiltered_shadow_blocked": 0} for engine in ENGINES}
-        for engine in ENGINES:
+        for engine in engine_names:
             if engine != "master_brain":
                 active_strategies = []
                 for strategy in sets[engine]:

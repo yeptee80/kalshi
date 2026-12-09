@@ -144,6 +144,34 @@ def test_champion_copies_have_independent_financial_ledgers_and_position_caps(tm
     conn.close()
 
 
+def test_selective_competition_pass_changes_only_requested_engine(tmp_path):
+    conn = state.connect(tmp_path / "selective-competition.db")
+    arena = CompetitionArena(conn)
+    candidate = market()
+    book = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
+
+    report = arena.run(
+        [candidate], {candidate.ticker: book}, Context(), [PositiveEdge()], {},
+        engine_names=("champion_copy_b",),
+    )
+
+    assert report["paper_only"] is True
+    assert report["engines"]["champion_copy_b"]["entries"] == 1
+    assert report["engines"]["original_champion"]["entries"] == 0
+    assert report["engines"]["champion_copy_a"]["entries"] == 0
+    opened = {row[0] for row in conn.execute(
+        "SELECT engine FROM bot_competition_trades WHERE status='open'"
+    )}
+    assert opened == {"champion_copy_b"}
+    cash = {row[0]: row[1] for row in conn.execute(
+        "SELECT engine,cash FROM bot_competition_accounts"
+    )}
+    assert cash["original_champion"] == 1000
+    assert cash["champion_copy_a"] == 1000
+    assert cash["champion_copy_b"] < 1000
+    conn.close()
+
+
 def test_each_competitor_reviews_yes_and_no_for_every_strategy_signal(tmp_path):
     conn = state.connect(tmp_path / "competition-two-sided.db")
     arena = CompetitionArena(conn)

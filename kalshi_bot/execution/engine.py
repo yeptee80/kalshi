@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import copy
 import datetime as dt
 import json
 import logging
@@ -23,7 +24,7 @@ import httpx
 from collections import Counter
 from statistics import median, pstdev
 
-from kalshi_bot.api.client import PROD_BASE, KalshiClient
+from kalshi_bot.api.client import KalshiAPIError, PROD_BASE, KalshiClient
 from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.backtest.runner import load_context
 from kalshi_bot.config import DB_PATH, Settings, get_settings
@@ -33,7 +34,7 @@ from kalshi_bot.data.store import decode_market_payload, dollars
 from kalshi_bot.execution import state
 from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
 from kalshi_bot.execution.audit import trade_outcome_audit
-from kalshi_bot.execution.competition import CompetitionArena
+from kalshi_bot.execution.competition import CompetitionArena, _market_domain
 from kalshi_bot.execution.paper import PaperExecutor
 from kalshi_bot.execution.risk import RiskManager
 from kalshi_bot.execution import settle
@@ -68,6 +69,9 @@ log = logging.getLogger("kalshi_bot.engine")
 # Keep this bounded, but let the HTTP client's own connect/read deadlines do
 # the primary timeout work.
 ORDERBOOK_REQUEST_TIMEOUT_SECONDS = 8.0
+CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS = 30.0
+CHAMPION_COPY_B_SCAN_MARKET_LIMIT = 12
+CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS = 15.0
 
 DEFAULT_SERIES = ["AUTO"]
 DEFAULT_STRATEGIES = [
@@ -322,6 +326,15 @@ class ExecutionEngine:
         )
         self.client.discovery_paused = False
         self._cycle_number = int(state.get_status(self.conn, "paper_cycle_count", "0") or 0)
+        self._cycle_in_progress = False
+        self._copy_b_rotation_offset = 0
+        self._copy_b_last_scan_started: float | None = None
+        self._copy_b_shared_quotes: dict[str, tuple[Book, float]] = {}
+        self._copy_b_scan_metrics = {
+            "runs": 0, "errors": 0, "rate_limit_errors": 0,
+            "fresh_quotes": 0, "shared_quotes_reused": 0,
+            "last_scan_at": None, "last_error": None,
+        }
 
         self.risk = RiskManager(
             settings,
@@ -373,6 +386,9 @@ class ExecutionEngine:
 
         discovery_task = asyncio.create_task(self.discovery.run(self._stop), name="paper-market-discovery")
         monitor_task = asyncio.create_task(self._fast_position_monitor(), name="paper-position-monitor")
+        copy_b_scan_task = asyncio.create_task(
+            self._champion_copy_b_scan_loop(), name="champion-copy-b-fast-scan",
+        )
         learning_task = asyncio.create_task(self._background_model_training(), name="paper-model-training")
         settlement_task = asyncio.create_task(self._settlement_monitor(), name="paper-settlement-monitor")
         storage_task = asyncio.create_task(self._storage_monitor(), name="paper-storage-monitor")
@@ -400,9 +416,11 @@ class ExecutionEngine:
                         timeout=max(self.interval, 30.0) if disk_full else self.interval,
                     )
         finally:
-            for task in (discovery_task, monitor_task, learning_task, settlement_task, storage_task):
+            for task in (discovery_task, monitor_task, copy_b_scan_task,
+                         learning_task, settlement_task, storage_task):
                 task.cancel()
-            for task in (discovery_task, monitor_task, learning_task, settlement_task, storage_task):
+            for task in (discovery_task, monitor_task, copy_b_scan_task,
+                         learning_task, settlement_task, storage_task):
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
             state.set_status(
@@ -959,10 +977,232 @@ class ExecutionEngine:
         # Reserve the shared Kalshi request lane for live positions, open orders,
         # and this cycle's paper decisions. Background catalog work yields here.
         self.client.discovery_paused = True
+        self._cycle_in_progress = True
         try:
             await self._cycle_impl()
         finally:
+            self._cycle_in_progress = False
             self.client.discovery_paused = False
+
+    async def _champion_copy_b_scan_loop(self) -> None:
+        """Run Copy B's isolated financial scan on a 30-second target cadence."""
+        failure_streak = 0
+        delay = CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS
+        while not self._stop.is_set():
+            try:
+                while self._cycle_in_progress and not self._stop.is_set():
+                    await asyncio.sleep(0.5)
+                quote_errors = await self._scan_champion_copy_b_once()
+                if quote_errors:
+                    failure_streak += 1
+                    delay = min(
+                        300.0,
+                        CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS * (2 ** min(failure_streak, 4)),
+                    )
+                    self._copy_b_scan_metrics["errors"] += quote_errors
+                    self._copy_b_scan_metrics["last_error"] = "quote_refresh_failure"
+                    self._copy_b_scan_metrics["backoff_seconds"] = delay
+                    state.set_status(self.conn, "champion_copy_b_fast_scan", json.dumps(
+                        self._copy_b_scan_metrics, sort_keys=True,
+                    ))
+                    self.conn.commit()
+                else:
+                    failure_streak = 0
+                    delay = CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS
+                    self._copy_b_scan_metrics.pop("backoff_seconds", None)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failure_streak += 1
+                delay = min(300.0, CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS * (2 ** min(failure_streak, 4)))
+                if isinstance(exc, KalshiAPIError) and exc.status == 429:
+                    self._copy_b_scan_metrics["rate_limit_errors"] += 1
+                self._copy_b_scan_metrics["errors"] += 1
+                self._copy_b_scan_metrics["last_error"] = type(exc).__name__
+                state.set_status(self.conn, "champion_copy_b_fast_scan", json.dumps(
+                    {**self._copy_b_scan_metrics, "backoff_seconds": delay,
+                     "target_interval_seconds": CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS,
+                     "paper_only": True}, sort_keys=True,
+                ))
+                self.conn.commit()
+                log.warning(
+                    "Champion Copy B scan failed; backing off %.0fs (error=%s)",
+                    delay, type(exc).__name__,
+                )
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=delay)
+
+    async def _scan_champion_copy_b_once(self) -> None:
+        """Refresh a rotating set of financial quotes and evaluate Copy B only."""
+        if not self.discovery.market_cache:
+            return
+        started = asyncio.get_running_loop().time()
+        cpu_started = time.process_time()
+        rss_before = _process_rss_megabytes()
+        prior_scan_started = self._copy_b_last_scan_started
+        self._copy_b_last_scan_started = started
+        now = dt.datetime.now(dt.UTC)
+        model_raw = state.get_status(self.conn, "adaptive_market_model", "{}") or "{}"
+        try:
+            active_model = json.loads(model_raw)
+        except (TypeError, ValueError):
+            active_model = {}
+        open_tickers = {str(row[0]) for row in self.conn.execute(
+            "SELECT DISTINCT ticker FROM bot_competition_trades "
+            "WHERE engine='champion_copy_b' AND status='open'",
+        )}
+        eligible = []
+        for ticker, cached in self.discovery.market_cache.items():
+            market = dict(cached)
+            state_view = MarketState(
+                ticker=str(ticker), ts=now, yes_bid=None, yes_ask=None, last=None, meta=market,
+            )
+            if _market_domain(state_view) == "financial":
+                eligible.append(market)
+        eligible.sort(key=lambda m: (
+            not bool(m.get("_paper_newly_opened")),
+            m.get("_paper_market_type") != "15_minute",
+            self.discovery._analysis_times.get(str(m.get("ticker") or ""), 0.0),
+            -float(m.get("volume_fp") or m.get("volume") or 0.0),
+            str(m.get("ticker") or ""),
+        ))
+        by_ticker = {str(m.get("ticker")): m for m in eligible if m.get("ticker")}
+        for ticker in open_tickers - set(by_ticker):
+            row = self.conn.execute("SELECT raw FROM markets WHERE ticker=?", (ticker,)).fetchone()
+            try:
+                market = decode_market_payload(row[0]) if row and row[0] else {"ticker": ticker}
+            except (TypeError, ValueError):
+                market = {"ticker": ticker}
+            market["_paper_position_only"] = True
+            state_view = MarketState(
+                ticker=ticker, ts=now, yes_bid=None, yes_ask=None, last=None, meta=market,
+            )
+            if _market_domain(state_view) == "financial":
+                by_ticker[ticker] = market
+        # Keep Copy B's held markets visible while its independent cursor rotates
+        # through the financial catalog without moving the benchmark cursor.
+        required = [by_ticker.pop(ticker) for ticker in sorted(open_tickers) if ticker in by_ticker]
+        remaining = list(by_ticker.values())
+        if remaining:
+            offset = self._copy_b_rotation_offset % len(remaining)
+            remaining = remaining[offset:] + remaining[:offset]
+            self._copy_b_rotation_offset = (offset + CHAMPION_COPY_B_SCAN_MARKET_LIMIT) % len(remaining)
+        candidate_slots = max(0, CHAMPION_COPY_B_SCAN_MARKET_LIMIT - len(required))
+        markets = required + remaining[:candidate_slots]
+        if not markets:
+            return
+
+        books: dict[str, Book] = {}
+        states: list[MarketState] = []
+        now_mono = time.monotonic()
+        fresh_quotes = 0
+        shared_reused = 0
+        quote_errors = 0
+        for market in markets:
+            ticker = str(market.get("ticker") or "")
+            if not ticker:
+                continue
+            cached_quote = self._copy_b_shared_quotes.get(ticker)
+            if cached_quote and now_mono - cached_quote[1] <= CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS:
+                book = cached_quote[0]
+                shared_reused += 1
+            else:
+                try:
+                    raw = await asyncio.wait_for(
+                        self.client.get_orderbook(ticker), timeout=ORDERBOOK_REQUEST_TIMEOUT_SECONDS,
+                    )
+                    book = parse_orderbook(raw)
+                    fresh_quotes += 1
+                    self._copy_b_shared_quotes[ticker] = (book, time.monotonic())
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if isinstance(exc, KalshiAPIError) and exc.status == 429:
+                        raise
+                    quote_errors += 1
+                    log.debug("Copy B quote unavailable for %s (%s)", ticker, type(exc).__name__)
+                    continue
+            if book.empty:
+                continue
+
+            market = copy.deepcopy(market)
+            recent_candles = state.recent_live_candles(
+                self.conn, int(now.timestamp()) - 4 * 3600, ticker=ticker,
+            ).get(ticker, [])
+            asset, spot = _fresh_crypto_spot(self.conn, market, int(now.timestamp()))
+            underlying_candles = _historical_crypto_candles(
+                self.conn, asset, int(now.timestamp()), hours=24,
+            ) if asset else []
+            underlying_report = analyze_candles(
+                underlying_candles, observed_at=now.timestamp(),
+            ) if asset else None
+            try:
+                volume = float(market.get("volume_24h_fp") or market.get("volume_fp")
+                               or market.get("volume") or 0.0)
+            except (TypeError, ValueError):
+                volume = 0.0
+            features = extract_market_features(
+                book, recent_candles, observed_at=now.timestamp(), spot=spot,
+                market_volume=volume, threshold=_contract_threshold(market),
+                underlying_candles=underlying_candles,
+                underlying_candle_report=underlying_report,
+                category=str(market.get("_paper_category") or market.get("category") or "unknown"),
+            )
+            features["underlying_asset"] = asset
+            features["active_model_yes_probability"] = predict_yes(active_model, features)
+            market["_paper_intelligence"] = features
+            states.append(MarketState(
+                ticker=ticker, ts=now, yes_bid=book.best_bid, yes_ask=book.best_ask,
+                last=_f(market.get("last_price_dollars")),
+                volume=float(market.get("volume_fp") or market.get("volume") or 0.0),
+                open_interest=float(market.get("open_interest_fp") or market.get("open_interest") or 0.0),
+                meta=market,
+            ))
+            books[ticker] = book
+
+        if not states:
+            self._copy_b_scan_metrics["fresh_quotes"] += fresh_quotes
+            self._copy_b_scan_metrics["shared_quotes_reused"] += shared_reused
+            return quote_errors
+        # Use the same fee, liquidity, probability, candlestick, loss-streak and
+        # exposure checks as Copy B's regular competition pass.
+        report = self.competition.run(
+            states, books, load_context(self.conn), self.strategies, active_model,
+            engine_names=("champion_copy_b",),
+        )
+        elapsed = asyncio.get_running_loop().time() - started
+        cpu_seconds = time.process_time() - cpu_started
+        rss_after = _process_rss_megabytes()
+        self._copy_b_scan_metrics.update({
+            "runs": self._copy_b_scan_metrics["runs"] + 1,
+            "fresh_quotes": self._copy_b_scan_metrics["fresh_quotes"] + fresh_quotes,
+            "shared_quotes_reused": self._copy_b_scan_metrics["shared_quotes_reused"] + shared_reused,
+            "last_scan_at": now_iso(), "last_error": None,
+            "scan_duration_seconds": round(elapsed, 3),
+            "scan_start_gap_seconds": round(started - prior_scan_started, 3)
+            if prior_scan_started is not None else None,
+            "last_cpu_seconds": round(cpu_seconds, 3),
+            "cpu_percent_during_scan": round(100.0 * cpu_seconds / max(elapsed, 0.001), 2),
+            "rss_before_megabytes": rss_before,
+            "rss_after_megabytes": rss_after,
+            "rss_delta_megabytes": round(rss_after - rss_before, 2)
+            if rss_after is not None and rss_before is not None else None,
+            "financial_markets_available": len(eligible),
+            "markets_evaluated": len(states),
+            "new_entries": report.get("engines", {}).get("champion_copy_b", {}).get("entries", 0),
+            "signals": report.get("engines", {}).get("champion_copy_b", {}).get("signals", 0),
+            "rejected": report.get("engines", {}).get("champion_copy_b", {}).get("rejected", 0),
+            "target_interval_seconds": CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS,
+            "paper_only": True,
+        })
+        state.set_status(self.conn, "champion_copy_b_fast_scan", json.dumps(
+            self._copy_b_scan_metrics, sort_keys=True,
+        ))
+        self.conn.commit()
+        log.info("Champion Copy B fast scan %s", json.dumps(
+            self._copy_b_scan_metrics, sort_keys=True, separators=(",", ":"),
+        ))
+        return quote_errors
 
     async def _cycle_impl(self) -> None:
         cycle_started = asyncio.get_running_loop().time()
@@ -1222,6 +1462,7 @@ class ExecutionEngine:
                 continue
 
             books[ticker] = book
+            self._copy_b_shared_quotes[ticker] = (book, time.monotonic())
             quote_successes[quote_lane] += 1
 
             position = positions.get(ticker)
@@ -1339,6 +1580,15 @@ class ExecutionEngine:
             "DELETE FROM bot_live_candles WHERE end_ts < ?",
             (int(now.timestamp()) - 4 * 3600,),
         )
+        quote_cutoff = time.monotonic() - 60.0
+        self._copy_b_shared_quotes = {
+            ticker: item for ticker, item in self._copy_b_shared_quotes.items()
+            if item[1] >= quote_cutoff
+        }
+        if len(self._copy_b_shared_quotes) > 120:
+            self._copy_b_shared_quotes = dict(sorted(
+                self._copy_b_shared_quotes.items(), key=lambda row: row[1][1], reverse=True,
+            )[:120])
         self.conn.commit()
 
         # Check existing simulated resting orders.
@@ -1714,7 +1964,8 @@ class ExecutionEngine:
         competition_scores = competition_report.get("leaderboard", {})
         competition_activity = competition_report.get("engines", {})
         compact_competition = {}
-        for engine_name in ("original_champion", "adaptive_intelligence", "technical_quant", "master_brain"):
+        for engine_name in ("original_champion", "champion_copy_a", "champion_copy_b",
+                            "adaptive_intelligence", "technical_quant", "master_brain"):
             score = competition_scores.get(engine_name, {})
             activity = competition_activity.get(engine_name, {})
             compact_competition[engine_name] = {
