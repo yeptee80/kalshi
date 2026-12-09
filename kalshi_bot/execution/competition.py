@@ -1610,6 +1610,73 @@ class CompetitionArena:
                     "mean_entry": round(r[5], 4)} for r in losses],
                 "variants": variants}
 
+    def _copy_a_reward_audit(self) -> dict:
+        """Read-only Copy A audit; predeclared variants, event-disjoint holdout."""
+        engine = "champion_copy_a"
+        losses = self.conn.execute(
+            "SELECT strategy,category,close_reason,COUNT(*),SUM(realized_net),"
+            "AVG(entry_price) FROM bot_competition_trades "
+            "WHERE engine=? AND status='closed' AND realized_net<0 "
+            "GROUP BY strategy,category,close_reason", (engine,),
+        ).fetchall()
+        rows = self.conn.execute(
+            "WITH ranked AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY "
+            "COALESCE(NULLIF(event_ticker,''),ticker) ORDER BY created_at,id) rn "
+            "FROM bot_competition_experiments WHERE engine=? AND status='settled' "
+            "AND filtered_reason='eligible' AND hold_net IS NOT NULL) "
+            "SELECT hold_net,exit_variants_json,raw_fair_value_yes,side,entry_fill_price,"
+            "entry_fee,created_at,resolved_at FROM ranked WHERE rn=1 "
+            "ORDER BY created_at,id", (engine,),
+        ).fetchall()
+        split = len(rows) * 2 // 3
+        holdout = rows[split:]
+        # Exclude unresolved-at-cutoff training events to prevent lookahead.
+        training = [r for r in rows[:split] if holdout and r[7] and r[7] < holdout[0][6]]
+        variants = {}
+        for name in ("fixed_10c", "fixed_20c", "dynamic_stop",
+                     "signal_invalidation", "adaptive_trailing", "minimum_edge_3c",
+                     "minimum_reward_risk_025", "minimum_reward_risk_050"):
+            def measure(group):
+                baseline = candidate = 0.0
+                changed = 0
+                for hold, raw, fair, side, fill, fee, _, _ in group:
+                    net = float(hold)
+                    if name == "minimum_edge_3c":
+                        probability = float(fair) if side == "yes" else 1.0 - float(fair)
+                        if probability - float(fill) - float(fee) < 0.03:
+                            net = 0.0
+                            changed += 1
+                    elif name.startswith("minimum_reward_risk_"):
+                        threshold = 0.25 if name.endswith("025") else 0.50
+                        cost = float(fill) + float(fee)
+                        # Maximum settlement profit / maximum loss, after entry costs.
+                        if (1.0 - cost) / max(cost, 1e-9) < threshold:
+                            net = 0.0
+                            changed += 1
+                    else:
+                        variant = json.loads(raw or "{}").get(name)
+                        if variant and variant.get("net") is not None:
+                            net = float(variant["net"])
+                            changed += 1
+                    baseline += float(hold)
+                    candidate += net
+                return {"events": len(group), "changed": changed,
+                        "baseline_net": round(baseline, 6),
+                        "candidate_net": round(candidate, 6),
+                        "improvement": round(candidate - baseline, 6)}
+            train, test = measure(training), measure(holdout)
+            variants[name] = {"training": train, "holdout": test,
+                "passes_research_gate": all(
+                    x["events"] >= 20 and x["changed"] >= 5
+                    and x["candidate_net"] > 0 and x["improvement"] > 0
+                    for x in (train, test))}
+        return {"paper_only": True, "activation": "shadow_only",
+                "baseline": "hold_to_settlement; not actual trade replay",
+                "loss_groups": [{"strategy": r[0], "category": r[1],
+                    "reason": r[2], "count": r[3], "net": round(r[4], 4),
+                    "mean_entry": round(r[5], 4)} for r in losses],
+                "variants": variants}
+
     def run(self, states: list[MarketState], books: dict[str, Book], context: Context,
             champion_strategies: list[Strategy], active_model: dict | None, *,
             engine_names: tuple[str, ...] = ENGINES) -> dict:
@@ -1939,6 +2006,9 @@ class CompetitionArena:
                 "WHERE engine=?", (equity, now_iso(), engine),
             )
         self.conn.commit()
+        if "champion_copy_a" in engine_names and len(engine_names) > 1:
+            log.info("COPY A REWARD AUDIT %s", json.dumps(
+                self._copy_a_reward_audit(), sort_keys=True, separators=(",", ":")))
         if "champion_copy_b" in engine_names and len(engine_names) > 1:
             log.info("COPY B LOSS AUDIT %s", json.dumps(
                 self._copy_b_loss_audit(), sort_keys=True, separators=(",", ":")))
