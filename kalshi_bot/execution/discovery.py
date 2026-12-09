@@ -453,6 +453,7 @@ class IncrementalMarketDiscovery:
                 if reason in ("expired", "not_open") and ticker:
                     self.market_cache.pop(ticker, None)
                     self._seen_at.pop(ticker, None)
+                    self._analysis_times.pop(ticker, None)
                 continue
             self.market_cache[ticker] = market
             self._seen_at[ticker] = time.time()
@@ -672,6 +673,7 @@ class IncrementalMarketDiscovery:
             for _, _, ticker in inactive:
                 self._analysis_times.pop(ticker, None)
         evicted = 0
+        evicted_tickers = []
         if len(self.market_cache) > self.MAX_MARKET_CACHE:
             protected = set()
             try:
@@ -706,7 +708,18 @@ class IncrementalMarketDiscovery:
                 if ticker not in keep:
                     self.market_cache.pop(ticker, None)
                     self._seen_at.pop(ticker, None)
+                    self._analysis_times.pop(ticker, None)
+                    evicted_tickers.append(ticker)
                     evicted += 1
+        if evicted_tickers:
+            # Keep the in-memory freshness index aligned with the bounded market
+            # cache; otherwise every rotated-out ticker remains resident until
+            # process restart and is reloaded from active scan-state rows.
+            self.conn.executemany(
+                "UPDATE bot_market_scan_state SET active=0,rejection_reason='memory_cache_evicted',"
+                "updated_at=? WHERE ticker=?",
+                ((now, ticker) for ticker in evicted_tickers),
+            )
         self.report["cache_evicted_over_limit"] = evicted
         self.report["cache_markets"] = len(self.market_cache)
 

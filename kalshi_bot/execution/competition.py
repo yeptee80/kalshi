@@ -46,6 +46,7 @@ EXPERIMENT_TRAIL_ACTIVATION = 0.20
 EXPERIMENT_TRAIL_GIVEBACK = 0.05
 EXPERIMENT_EARLY_LOSS_STOP = -0.10
 EXPERIMENT_FIXED_STOPS = {"fixed_10c": 0.10, "fixed_20c": 0.20}
+EXPERIMENT_CALIBRATION_LOOKBACK = 500
 
 
 def _shadow_exit_context(market: MarketState, book: Book, side: str,
@@ -233,7 +234,7 @@ class _TechnicalQuantMemoryExperiment(Strategy):
 
 
 def _nba_prop_family(market: MarketState) -> str | None:
-    """Classify the NBA prop and alternate-spread families for shadow research."""
+    """Classify supported NBA markets and player-prop families for shadow research."""
     ticker = str(market.meta.get("series_ticker") or market.ticker).upper()
     if not ticker.startswith("KXNBA"):
         return None
@@ -243,6 +244,10 @@ def _nba_prop_family(market: MarketState) -> str | None:
     if any(token in text for token in ("PRA", "POINTS+REBOUNDS", "POINTS + REBOUNDS",
                                        "POINTS+ASSISTS", "REBOUNDS+ASSISTS", "COMBINED")):
         return "combined_stats"
+    if any(token in text for token in ("TOTAL", "OVER/UNDER", "OVER UNDER", " O/U ", "GAME TOTAL")):
+        return "totals"
+    if any(token in text for token in ("SPREAD", "WINS BY OVER", "MARGIN", "POINT SPREAD")):
+        return "alternate_spread"
     if any(token in text for token in ("3PM", "THREE-POINTER", "THREE POINTER", "3-POINTER")):
         return "three_pointers"
     if any(token in text for token in ("BLOCK", "BLK", "BPG")):
@@ -253,24 +258,30 @@ def _nba_prop_family(market: MarketState) -> str | None:
         return "assists"
     if any(token in text for token in ("POINT", "PTS", "PPG", "SCOR")):
         return "points"
-    if any(token in text for token in ("SPREAD", "WINS BY OVER", "MARGIN")):
+    if any(token in text for token in ("MONEYLINE", "WINNER", "TO WIN", "WIN THE GAME")):
+        return "moneyline"
+    if ticker.startswith(("KXNBAGAME", "KXNBAMONEYLINE")):
+        return "moneyline"
+    if ticker.startswith("KXNBASPREAD"):
         return "alternate_spread"
+    if ticker.startswith("KXNBATOTAL"):
+        return "totals"
     return None
 
 
-CHAMPION_NBA_COMBO_EXPERIMENT = "experiment_champion_nba_listed_combo"
+ADAPTIVE_SPORTS_COMBO_EXPERIMENT = "experiment_adaptive_sports_listed_combo"
 
 
-class _ChampionNbaAsymmetricExperiment(Strategy):
-    """Original Champion-only shadow probe for low YES/high-probability NO NBA quotes."""
+class _AdaptiveNbaAsymmetricExperiment(Strategy):
+    """Adaptive-only shadow probe for low-quote YES/high-quote NO NBA markets."""
     single_sided_shadow_signal = True
 
     def __init__(self, side: str):
         if side not in {"yes", "no"}:
             raise ValueError("NBA shadow side must be yes or no")
         self.side = side
-        self.name = ("experiment_champion_nba_low_yes" if side == "yes"
-                     else "experiment_champion_nba_high_no")
+        self.name = ("experiment_adaptive_nba_low_yes" if side == "yes"
+                     else "experiment_adaptive_nba_high_no")
 
     def generate_signals(self, state: MarketState, ctx: Context) -> list[Signal]:
         family = _nba_prop_family(state)
@@ -369,6 +380,53 @@ def _requested_category(category: str, ticker: str) -> str:
             normalized == "financials" and series.startswith("KXSTOCK")):
         return "Stocks"
     return "Other"
+
+
+_SPORTS_SERIES_PREFIXES = (
+    "KXNBA", "KXNFL", "KXMLB", "KXNHL", "KXWNBA", "KXNCAAB", "KXNCAAM",
+    "KXNCAAF", "KXATP", "KXWTA", "KXUFC", "KXMMA", "KXEPL", "KXMLS",
+    "KXSOCCER", "KXCRICKET", "KXTENNIS", "KXGOLF", "KXOLYMPICS",
+)
+_FINANCIAL_SERIES_PREFIXES = (
+    "KXBTC", "KXETH", "KXSOL", "KXZEC", "KXDOGE", "KXXRP", "KXADA",
+    "KXBNB", "KXAVAX", "KXBTC", "KXGOLD", "KXSILVER", "KXWTI", "KXOIL",
+    "KXNG", "KXNATGAS", "KXCOPPER", "KXSP", "KXNASDAQ", "KXDOW", "KXRUSSELL",
+    "KXINX", "KXSTOCK", "KXEUR", "KXGBP", "KXJPY", "KXUSDCAD", "KXUSDMXN",
+    "KXUSDCNH", "KXUSD", "KXFED", "KXCPI", "KXPCE", "KXGDP", "KXUNEMP",
+)
+
+
+def _market_domain(market: MarketState) -> str:
+    """Map a contract to its specialist domain using category and series evidence."""
+    ticker = str(market.meta.get("series_ticker") or market.ticker.split("-", 1)[0]).upper()
+    category = _market_category(market).strip().casefold()
+    if category in {"sports", "sport"} or ticker.startswith(_SPORTS_SERIES_PREFIXES):
+        return "sports"
+    if (category in {"crypto", "cryptocurrency", "commodities", "financials", "finance",
+                     "financial", "stocks", "stock", "equities", "currency", "currencies",
+                     "foreign exchange", "fx", "economics", "economic indicators"}
+            or ticker.startswith(_FINANCIAL_SERIES_PREFIXES)):
+        return "financial"
+    return "other"
+
+
+def _sports_contract_family(market: MarketState | None) -> str | None:
+    if market is None or _market_domain(market) != "sports":
+        return None
+    nba_family = _nba_prop_family(market)
+    if nba_family:
+        return f"nba_{nba_family}"
+    text = " ".join((str(market.meta.get("title") or ""),
+                     str(market.meta.get("subtitle") or ""),
+                     market.ticker)).upper()
+    for token, family in (("SPREAD", "spread"), ("TOTAL", "total"),
+                          ("OVER/UNDER", "total"), ("MONEYLINE", "moneyline"),
+                          ("WINNER", "moneyline"), ("PLAYER", "player_prop"),
+                          ("POINT", "player_prop"), ("REBOUND", "player_prop"),
+                          ("ASSIST", "player_prop"), ("BLOCK", "player_prop")):
+        if token in text:
+            return family
+    return "sports_contract"
 
 
 def _experiment_exit_missing(conn: sqlite3.Connection, row_id: int, name: str) -> bool:
@@ -520,7 +578,7 @@ class CompetitionArena:
                 ))
             ),
             "adaptive_intelligence": instantiate((
-                "perception_gap", "sports_devig", "weather_ensemble", "options_rv",
+                "perception_gap", "sports_devig", "inplay_favorite",
             )),
             "technical_quant": instantiate((
                 "cross_market_candles", "cumulative_momentum", "expiry_convergence",
@@ -539,28 +597,30 @@ class CompetitionArena:
         original = copy.deepcopy(filtered["original_champion"])
         original.extend(STRATEGIES[name]() for name in (
             "cross_market_candles", "cumulative_momentum", "expiry_convergence",
-            "sports_devig", "inplay_favorite", "options_rv", "politics_favorite",
+            "options_rv", "politics_favorite",
             "long_horizon_carry", "theta_harvest", "tail_seller",
         ) if name in STRATEGIES)
         technical = copy.deepcopy(filtered["technical_quant"])
         technical.extend(STRATEGIES[name]() for name in (
             "cross_market_candles", "cumulative_momentum", "expiry_convergence",
-            "sports_devig", "inplay_favorite", "options_rv", "politics_favorite",
+            "options_rv", "politics_favorite",
             "long_horizon_carry", "theta_harvest", "tail_seller",
+        ) if name in STRATEGIES)
+        adaptive = copy.deepcopy(filtered["adaptive_intelligence"])
+        adaptive.extend(STRATEGIES[name]() for name in (
+            "sports_devig", "inplay_favorite",
         ) if name in STRATEGIES)
         result = {
             "original_champion": original + copy.deepcopy(common),
-            "adaptive_intelligence": copy.deepcopy(filtered["adaptive_intelligence"]),
+            "adaptive_intelligence": adaptive + copy.deepcopy(common)
+            + [_AdaptiveNbaAsymmetricExperiment("yes"),
+               _AdaptiveNbaAsymmetricExperiment("no")],
             "technical_quant": technical + copy.deepcopy(common)
             + [_TechnicalQuantMemoryExperiment()],
             # Shadow observations let Master evaluate every candidate family
             # independently; they never count as its validation trades.
             "master_brain": copy.deepcopy(filtered.get("master_brain", [])),
         }
-        result["original_champion"].extend((
-            _ChampionNbaAsymmetricExperiment("yes"),
-            _ChampionNbaAsymmetricExperiment("no"),
-        ))
         for engine, strategies in result.items():
             seen = set()
             result[engine] = [strategy for strategy in strategies
@@ -616,7 +676,7 @@ class CompetitionArena:
         grouped by event, trained on older data, and must improve a later holdout.
         """
         rows = self.conn.execute(
-            "SELECT event_key,observed_at,fair_value_yes,market_result,source FROM ("
+            "WITH outcomes AS ("
             " SELECT COALESCE(NULLIF(event_ticker,''),ticker) event_key,closed_at observed_at,"
             " fair_value_yes,market_result,'completed_trade' source,id row_id "
             " FROM bot_competition_trades WHERE engine=? AND strategy=? AND status='closed'"
@@ -627,12 +687,13 @@ class CompetitionArena:
             " FROM bot_competition_decisions d JOIN markets m ON m.ticker=d.ticker"
             " WHERE d.engine=? AND d.strategy=? AND d.allowed=0"
             " AND lower(COALESCE(m.result,'')) IN ('yes','no') AND d.fair_value_yes IS NOT NULL"
-            ") ORDER BY observed_at,row_id", (engine, strategy, engine, strategy),
+            "), deduplicated AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY event_key "
+            " ORDER BY observed_at,row_id) event_rank FROM outcomes)"
+            " SELECT event_key,observed_at,fair_value_yes,market_result,source"
+            " FROM deduplicated WHERE event_rank=1 ORDER BY observed_at DESC,event_key DESC LIMIT ?",
+            (engine, strategy, engine, strategy, EXPERIMENT_CALIBRATION_LOOKBACK),
         ).fetchall()
-        grouped: dict[str, tuple] = {}
-        for row in rows:
-            grouped.setdefault(str(row[0]), row)
-        history = sorted(grouped.values(), key=lambda row: row[1])
+        history = sorted(rows, key=lambda row: (row[1], row[0]))
         n = len(history)
         split = int(math.floor(n * 0.70))
         validation = history[split:]
@@ -727,13 +788,14 @@ class CompetitionArena:
             "storage_note": "per-cycle aggregate only; no extra per-market rows are stored",
         }
 
-    def _champion_listed_nba_combos(self, states: list[MarketState],
-                                    books: dict[str, Book]) -> list[tuple]:
-        """Build exact-listed NBA combo observations for Original's shadow ledger.
+    def _adaptive_listed_sports_combos(self, states: list[MarketState],
+                                       books: dict[str, Book]) -> list[tuple]:
+        """Build shadow observations only for exact-listed supported sports combos.
 
         Marginals must exist for every constituent and the exact combo must have
         a current executable quote and visible depth. This is not a funded path.
-        Same-event parlays are omitted until dependence can be estimated.
+        Same-event parlays are omitted until enough matched leg history exists;
+        up to 55 legs are accepted only when that exact Kalshi combo is listed.
         """
         market_by_ticker = {item.ticker: item for item in states}
         try:
@@ -748,7 +810,7 @@ class CompetitionArena:
             combo = market_by_ticker.get(str(ticker))
             combo_book = books.get(str(ticker))
             if (combo is None or combo_book is None or combo_book.best_ask is None
-                    or _nba_prop_family(combo) is None):
+                    or _sports_contract_family(combo) is None):
                 continue
             combo_features = combo.meta.get("_paper_intelligence") or {}
             if combo_features.get("entry_allowed") is not True:
@@ -760,7 +822,7 @@ class CompetitionArena:
                 legs = json.loads(raw_legs or "[]")
             except (TypeError, ValueError):
                 continue
-            if not isinstance(legs, list) or len(legs) < 2:
+            if not isinstance(legs, list) or len(legs) < 2 or len(legs) > 55:
                 continue
             probabilities, events, families = [], set(), set()
             valid = True
@@ -771,7 +833,7 @@ class CompetitionArena:
                 constituent_ticker = str(leg.get("market_ticker") or leg.get("ticker") or "")
                 constituent = market_by_ticker.get(constituent_ticker)
                 side = str(leg.get("side") or "").lower()
-                family = _nba_prop_family(constituent) if constituent else None
+                family = _sports_contract_family(constituent)
                 if constituent is None or side not in {"yes", "no"} or family is None:
                     valid = False
                     break
@@ -809,10 +871,16 @@ class CompetitionArena:
             features = dict(combo_features)
             combo_fill = min(0.999, float(combo_book.best_ask) + EXPERIMENT_ENTRY_SLIPPAGE)
             combo_fee = taker_fee(combo_fill, 1.0)
-            features["champion_combo_research"] = {
+            features["adaptive_sports_combo_research"] = {
                 "listed_exact_combo": True,
                 "leg_count": len(legs),
                 "constituent_categories": sorted(families),
+                "sports_reference_requirements": {
+                    "injury_data": "included only when present in the matched market snapshot",
+                    "lineup_data": "included only when present in the matched market snapshot",
+                    "player_performance": "included only when present in the matched market snapshot",
+                    "unavailable_inputs_are_not_imputed": True,
+                },
                 "probability_yes_independence_diagnostic": round(joint_probability, 8),
                 "dependence_assumption": "distinct-event independence; same-event legs excluded",
                 "entry_quote": float(combo_book.best_ask),
@@ -826,12 +894,12 @@ class CompetitionArena:
                 "exact_listing_is_evidence_of_support": True,
             }
             clone.meta["_paper_intelligence"] = features
-            clone.meta["title"] = str(combo.meta.get("title") or f"Listed NBA combo ({len(legs)} legs)")
+            clone.meta["title"] = str(combo.meta.get("title") or f"Listed sports combo ({len(legs)} legs)")
             signal = Signal(
                 str(ticker), "yes", 1, joint_probability,
-                reason=f"exact listed NBA combo shadow; legs={len(legs)};"
+                reason=f"exact listed sports combo shadow; legs={len(legs)};"
                        " distinct-event independence diagnostic; no account entry",
-                strategy=CHAMPION_NBA_COMBO_EXPERIMENT,
+                strategy=ADAPTIVE_SPORTS_COMBO_EXPERIMENT,
             )
             proposals.append((clone, combo_book, signal, joint_probability))
         return proposals
@@ -1024,7 +1092,7 @@ class CompetitionArena:
                         and strategy.name == "experiment_technical_quant_river_memory"):
                     river_sides = set(features.get("technical_quant_river_eligible_sides") or [])
                 single_sided = (getattr(strategy, "single_sided_shadow_signal", False)
-                                or str(sig.strategy) == CHAMPION_NBA_COMBO_EXPERIMENT)
+                                or str(sig.strategy) == ADAPTIVE_SPORTS_COMBO_EXPERIMENT)
                 candidate_sides = (str(sig.side),) if single_sided else ("yes", "no")
                 for side in candidate_sides:
                     if river_sides is not None and side not in river_sides:
@@ -1066,14 +1134,16 @@ class CompetitionArena:
                                 probability: float) -> tuple[float, dict]:
         """Learn a small independent calibration from this variant's resolved samples."""
         rows = self.conn.execute(
-            "SELECT event_ticker,created_at,raw_fair_value_yes,market_result FROM "
-            "bot_competition_experiments WHERE engine=? AND strategy=? AND status='settled' "
-            "AND market_result IN ('yes','no') ORDER BY created_at,id", (engine, strategy),
+            "WITH deduplicated AS (SELECT COALESCE(NULLIF(event_ticker,''),ticker) event_key,"
+            "created_at,raw_fair_value_yes,market_result,ROW_NUMBER() OVER (PARTITION BY "
+            "COALESCE(NULLIF(event_ticker,''),ticker) ORDER BY created_at,id) AS event_rank "
+            "FROM bot_competition_experiments WHERE engine=? AND strategy=? AND status='settled' "
+            "AND market_result IN ('yes','no') AND raw_fair_value_yes IS NOT NULL) "
+            "SELECT event_key,created_at,raw_fair_value_yes,market_result FROM deduplicated "
+            "WHERE event_rank=1 ORDER BY created_at DESC,event_key DESC LIMIT ?",
+            (engine, strategy, EXPERIMENT_CALIBRATION_LOOKBACK),
         ).fetchall()
-        events: dict[str, tuple] = {}
-        for row in rows:
-            events.setdefault(str(row[0] or ""), tuple(row))
-        history = sorted(events.values(), key=lambda row: row[1])
+        history = sorted(rows, key=lambda row: (row[1], row[0]))
         split = int(math.floor(len(history) * 0.70))
         train, holdout = history[:split], history[split:]
         result = {"samples": len(history), "validation_samples": len(holdout), "active": False}
@@ -1262,8 +1332,8 @@ class CompetitionArena:
         context["entry_fair_yes"] = float(raw_fair)
         context["entry_strategy"] = str(signal.strategy)
         context["entry_filter_result"] = str(filter_reason or "eligible")
-        if features.get("champion_combo_research"):
-            context["listed_combo_research"] = features["champion_combo_research"]
+        if features.get("adaptive_sports_combo_research"):
+            context["listed_combo_research"] = features["adaptive_sports_combo_research"]
         if str(signal.strategy) == "experiment_technical_quant_river_memory":
             features = market.meta.get("_paper_intelligence") or {}
             context["river_expected_net_per_contract"] = (features.get(
@@ -1463,12 +1533,14 @@ class CompetitionArena:
                             for name in (strategy.name,)})
             sets["master_brain"] = [STRATEGIES[name]() for name in names if name in STRATEGIES]
         unfiltered_sets = self.experimental_strategy_sets(sets)
-        champion_nba_combos = self._champion_listed_nba_combos(states, books)
+        adaptive_sports_combos = self._adaptive_listed_sports_combos(states, books)
         technical_memory = TechnicalQuantMemory(self.conn)
         technical_memory_report = technical_memory.build(now_iso())
         approved_master = set(self._master_validated())
         summary = {engine: {"signals": 0, "entries": 0, "rejected": 0,
                             "reason_counts": Counter(), "paused_after_loss_streak": {},
+                            "specialist_scope_markets": 0,
+                            "out_of_scope_market_domains": Counter(),
                             "candlestick_effects": Counter(),
                             "unfiltered_shadow_signals": 0,
                             "unfiltered_shadow_executable": 0,
@@ -1500,6 +1572,12 @@ class CompetitionArena:
                 book = books.get(market.ticker)
                 if book is None or market.meta.get("_paper_position_only"):
                     continue
+                domain = _market_domain(market)
+                if ((engine in {"original_champion", "technical_quant"} and domain != "financial")
+                        or (engine == "adaptive_intelligence" and domain != "sports")):
+                    summary[engine]["out_of_scope_market_domains"][domain] += 1
+                    continue
+                summary[engine]["specialist_scope_markets"] += 1
                 research_market = market
                 if engine == "technical_quant":
                     # Feed only Technical Quant's shadow model a forecast built
@@ -1554,9 +1632,9 @@ class CompetitionArena:
                         "passed" if validation["validated"] else "exploratory_unvalidated"
                     )
                     research_market.meta["_paper_intelligence"] = research_features
-                elif engine == "original_champion":
-                    # The Champion's new NBA probes are experimental only and
-                    # use the same current executable book as the other bots.
+                elif engine == "adaptive_intelligence":
+                    # NBA asymmetric probes belong to Adaptive's sports-only
+                    # shadow research; Original's benchmark sees no sports.
                     research_market = copy.copy(market)
                     research_market.meta = dict(market.meta)
                     research_features = dict(market.meta.get("_paper_intelligence") or {})
@@ -1720,8 +1798,8 @@ class CompetitionArena:
                     summary[engine]["rejected"] += 1
                     summary[engine]["reason_counts"][reason] += 1
             paused_names = set(summary[engine]["paused_after_loss_streak"])
-            if engine == "original_champion":
-                unfiltered_proposals.extend(champion_nba_combos)
+            if engine == "adaptive_intelligence":
+                unfiltered_proposals.extend(adaptive_sports_combos)
             for market, book, sig, raw_fair in unfiltered_proposals:
                 decision = candidate_decisions.get((market.ticker, sig.side, sig.strategy))
                 if decision is None:
@@ -1747,7 +1825,10 @@ class CompetitionArena:
         return {"status": "running", "paper_only": True, "closed": closed["closed"],
                 "master_validated_strategies": sorted(approved_master),
                 "master_status": "active" if approved_master else "research_hold_insufficient_validation",
-                "engines": {name: {**item, "reason_counts": dict(item["reason_counts"])}
+                "engines": {name: {**item,
+                                   "reason_counts": dict(item["reason_counts"]),
+                                   "out_of_scope_market_domains": dict(
+                                       item["out_of_scope_market_domains"])}
                             for name, item in summary.items()},
                 "shared_market_feed": shared_feed,
                 "unfiltered_shadow": self._experiment_report(technical_memory_report),
@@ -1801,26 +1882,28 @@ class CompetitionArena:
                     "wins": int(row[3] or 0), "losses": int(row[4] or 0),
                     "mean_net_per_trade": round(float(row[5] or 0), 4),
                 }
-            validation_rows = self.conn.execute(
-                "SELECT fair_value_yes,entry_market_yes,market_result,closed_at FROM bot_competition_trades "
-                "WHERE engine=? AND market_result IN ('yes','no') ORDER BY closed_at,id", (engine,),
-            ).fetchall()
-            brier_rows = [(float(row[0]), float(row[1]) if row[1] is not None else None,
-                           1.0 if row[2] == "yes" else 0.0) for row in validation_rows]
-            model_brier = (sum((prob - truth) ** 2 for prob, _, truth in brier_rows) / len(brier_rows)
-                           if brier_rows else None)
-            market_brier_rows = [(quote, truth) for _, quote, truth in brier_rows if quote is not None]
-            market_brier = (sum((quote - truth) ** 2 for quote, truth in market_brier_rows)
-                            / len(market_brier_rows) if market_brier_rows else None)
-            accuracy = (sum((prob >= 0.5) == bool(truth) for prob, _, truth in brier_rows)
-                        / len(brier_rows) if brier_rows else None)
-            split = len(brier_rows) // 2
-            learning_improvement = None
-            if split and len(brier_rows) - split:
-                earlier = sum((p - y) ** 2 for p, _, y in brier_rows[:split]) / split
-                later_rows = brier_rows[split:]
-                later = sum((p - y) ** 2 for p, _, y in later_rows) / len(later_rows)
-                learning_improvement = earlier - later
+            validation = self.conn.execute(
+                "WITH ordered AS (SELECT fair_value_yes p,entry_market_yes q,"
+                "CASE WHEN market_result='yes' THEN 1.0 ELSE 0.0 END y,"
+                "ROW_NUMBER() OVER (ORDER BY closed_at,id) rn,"
+                "COUNT(*) OVER () n FROM bot_competition_trades WHERE engine=? "
+                "AND market_result IN ('yes','no') AND fair_value_yes IS NOT NULL), "
+                "scored AS (SELECT *, (p-y)*(p-y) model_error, (q-y)*(q-y) market_error "
+                "FROM ordered) SELECT COUNT(*),AVG(model_error),AVG(market_error),"
+                "AVG(CASE WHEN (p>=0.5)=y THEN 1.0 ELSE 0.0 END),"
+                "AVG(CASE WHEN rn<=CAST(n/2 AS INTEGER) THEN model_error END),"
+                "AVG(CASE WHEN rn>CAST(n/2 AS INTEGER) THEN model_error END) FROM scored",
+                (engine,),
+            ).fetchone()
+            sample_count = int(validation[0] or 0)
+            model_brier = float(validation[1]) if validation[1] is not None else None
+            market_brier = float(validation[2]) if validation[2] is not None else None
+            accuracy = float(validation[3]) if validation[3] is not None else None
+            earlier_brier = float(validation[4]) if validation[4] is not None else None
+            later_brier = float(validation[5]) if validation[5] is not None else None
+            learning_improvement = (earlier_brier - later_brier
+                                    if earlier_brier is not None and later_brier is not None
+                                    else None)
             by_category = self._pnl_groups(engine, "category")
             by_requested_category = self._requested_category_groups(engine)
             by_duration = self._pnl_groups(engine, "duration_bucket")
@@ -1888,7 +1971,7 @@ class CompetitionArena:
                 "yes_opportunities_evaluated": int(decisions[2] or 0),
                 "no_opportunities_evaluated": int(decisions[3] or 0),
                 "unique_markets_evaluated": int(decisions[4] or 0),
-                "settled_predictions": len(brier_rows), "prediction_accuracy": accuracy,
+                "settled_predictions": sample_count, "prediction_accuracy": accuracy,
                 "prediction_brier": model_brier, "market_implied_brier": market_brier,
                 "learning_improvement_brier": learning_improvement,
                 "performance_by_category": by_category,

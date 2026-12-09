@@ -81,6 +81,18 @@ MODEL_ENTRY_MIN_NET_EXPECTED = 0.01
 MODEL_ENTRY_SLIPPAGE_BUFFER = 0.01
 
 
+def _process_rss_megabytes() -> float | None:
+    """Return current Linux process RSS for deployment-to-deployment comparison."""
+    try:
+        with open("/proc/self/status", encoding="utf-8") as status_file:
+            for line in status_file:
+                if line.startswith("VmRSS:"):
+                    return round(float(line.split()[1]) / 1024.0, 2)
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
 def review_high_price_entry(
     side: str, side_price: float, strategy_side_probability: float,
     validated_side_probability: float | None,
@@ -1722,6 +1734,8 @@ class ExecutionEngine:
                 "signals": activity.get("signals"),
                 "entries": activity.get("entries"),
                 "rejected": activity.get("rejected"),
+                "specialist_scope_markets": activity.get("specialist_scope_markets"),
+                "out_of_scope_market_domains": activity.get("out_of_scope_market_domains"),
                 "paused_after_loss_streak": activity.get("paused_after_loss_streak"),
                 "candlestick_effects": activity.get("candlestick_effects"),
                 "trailing_positions_activated": score.get("trailing_positions_activated"),
@@ -1772,6 +1786,13 @@ class ExecutionEngine:
             len(competition_report.get("master_validated_strategies", [])),
             competition_report.get("shared_market_feed", {}),
             compact_competition,
+        )
+        log.info(
+            "PAPER RESOURCE current_rss_mb=%s market_cache=%d analysis_cache=%d "
+            "shared_states=%d shared_books=%d candle_asset_series=%d",
+            _process_rss_megabytes(), len(self.discovery.market_cache),
+            len(self.discovery._analysis_times), len(states), len(books),
+            len(underlying_candle_cache),
         )
 
         feature_coverage = market_feature_report(self.conn)

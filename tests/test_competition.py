@@ -44,7 +44,7 @@ def market(result=""):
     return MarketState(
         ticker="KXTEST-EVENT", ts=now, yes_bid=0.35, yes_ask=0.36, last=0.35,
         volume=100, meta={"event_ticker": "KXTEST-EVENT", "result": result,
-                          "_paper_category": "Test", "_paper_duration_bucket": "under_1h",
+                          "_paper_category": "Financials", "_paper_duration_bucket": "under_1h",
                           "close_time": (now + dt.timedelta(minutes=30)).isoformat()},
     )
 
@@ -277,8 +277,42 @@ def test_champion_and_technical_research_sets_expand_without_changing_adaptive(t
         "cross_market_candles", "expiry_convergence", "long_horizon_carry", "theta_harvest",
     }
     assert {item.name for item in sets["adaptive_intelligence"]} == {
-        "perception_gap", "sports_devig", "options_rv",
+        "perception_gap", "sports_devig", "inplay_favorite",
     }
+
+
+def test_specialist_scopes_filter_new_entries_but_keep_shared_feed_and_master(tmp_path):
+    conn = state.connect(tmp_path / "specialist-scopes.db")
+    arena = CompetitionArena(conn)
+    arena.strategy_sets = lambda champion: {engine: [PositiveEdge()] for engine in ENGINES}
+    financial = market()
+    financial.ticker = "KXSTOCK-TEST"
+    financial.meta.update({"event_ticker": financial.ticker, "_paper_category": "Financials"})
+    sports = MarketState(
+        ticker="KXNBASTATAVG-PLAYER-PTS", ts=financial.ts, yes_bid=0.35, yes_ask=0.36,
+        last=0.35, volume=100, meta={"event_ticker": "NBA-GAME-1", "series_ticker": "KXNBASTATAVG",
+            "title": "Player 12.5+ points", "_paper_category": "Sports"},
+    )
+    books = {item.ticker: Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
+             for item in (financial, sports)}
+
+    report = arena.run([financial, sports], books, Context(), [PositiveEdge()], {})
+
+    traded = {(row[0], row[1]) for row in conn.execute(
+        "SELECT engine,ticker FROM bot_competition_trades WHERE status='open'"
+    )}
+    assert ("original_champion", financial.ticker) in traded
+    assert ("technical_quant", financial.ticker) in traded
+    assert ("adaptive_intelligence", sports.ticker) in traded
+    assert ("original_champion", sports.ticker) not in traded
+    assert ("technical_quant", sports.ticker) not in traded
+    assert ("adaptive_intelligence", financial.ticker) not in traded
+    assert report["shared_market_feed"]["unique_markets"] == 2
+    assert report["engines"]["original_champion"]["out_of_scope_market_domains"]["sports"] == 1
+    assert report["engines"]["technical_quant"]["out_of_scope_market_domains"]["sports"] == 1
+    assert report["engines"]["adaptive_intelligence"]["out_of_scope_market_domains"]["financial"] == 1
+    assert report["engines"]["master_brain"]["specialist_scope_markets"] == 2
+    conn.close()
 
 
 def test_both_engines_run_isolated_candle_book_and_probability_experiments(tmp_path):
@@ -626,7 +660,7 @@ def test_technical_river_shadow_can_select_no_using_yes_probability(tmp_path, mo
     conn.close()
 
 
-def test_original_nba_asymmetric_research_is_shadow_only_and_requires_reliable_data(tmp_path):
+def test_adaptive_nba_asymmetric_research_is_shadow_only_and_requires_reliable_data(tmp_path):
     conn = state.connect(tmp_path / "champion-nba-shadow.db")
     arena = CompetitionArena(conn)
     before = {row[0]: row[1] for row in conn.execute(
@@ -659,10 +693,10 @@ def test_original_nba_asymmetric_research_is_shadow_only_and_requires_reliable_d
     report = arena.run([yes, no, bad], books, Context(), [], {})
     rows = conn.execute(
         "SELECT ticker,side,strategy,entry_reason,entry_context_json FROM bot_competition_experiments "
-        "WHERE engine='original_champion' AND strategy LIKE 'experiment_champion_nba_%'"
+        "WHERE engine='adaptive_intelligence' AND strategy LIKE 'experiment_adaptive_nba_%'"
     ).fetchall()
     assert {row[2] for row in rows} == {
-        "experiment_champion_nba_low_yes", "experiment_champion_nba_high_no",
+        "experiment_adaptive_nba_low_yes", "experiment_adaptive_nba_high_no",
     }
     assert {row[0] for row in rows} == {yes.ticker, no.ticker}
     assert all("post-cost edge=" in row[3] for row in rows)
@@ -673,11 +707,15 @@ def test_original_nba_asymmetric_research_is_shadow_only_and_requires_reliable_d
     assert conn.execute(
         "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='original_champion'"
     ).fetchone()[0] == 0
-    assert report["engines"]["original_champion"]["unfiltered_shadow_executable"] >= 2
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine='original_champion'"
+    ).fetchone()[0] == 0
+    assert report["engines"]["adaptive_intelligence"]["unfiltered_shadow_executable"] >= 2
+    assert report["engines"]["original_champion"]["out_of_scope_market_domains"]["sports"] == 3
     conn.close()
 
 
-def test_original_researches_exactly_listed_nba_combos_with_55_supported_legs(tmp_path):
+def test_adaptive_researches_exactly_listed_sports_combos_with_55_supported_legs(tmp_path):
     conn = state.connect(tmp_path / "champion-listed-combo-shadow.db")
     arena = CompetitionArena(conn)
     now = dt.datetime.now(dt.UTC)
@@ -714,7 +752,7 @@ def test_original_researches_exactly_listed_nba_combos_with_55_supported_legs(tm
 
     row = conn.execute(
         "SELECT side,entry_context_json FROM bot_competition_experiments "
-        "WHERE engine='original_champion' AND strategy='experiment_champion_nba_listed_combo'"
+        "WHERE engine='adaptive_intelligence' AND strategy='experiment_adaptive_sports_listed_combo'"
     ).fetchone()
     assert row is not None and row[0] == "yes"
     context = json.loads(row[1])["listed_combo_research"]
@@ -730,6 +768,9 @@ def test_original_researches_exactly_listed_nba_combos_with_55_supported_legs(tm
     assert report["master_status"] == "research_hold_insufficient_validation"
     assert conn.execute(
         "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='master_brain'"
+    ).fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine='original_champion'"
     ).fetchone()[0] == 0
     conn.close()
 

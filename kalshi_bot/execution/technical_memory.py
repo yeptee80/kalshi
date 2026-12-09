@@ -103,8 +103,9 @@ class TechnicalQuantMemory:
             "SELECT strategy,category,COALESCE(NULLIF(event_ticker,''),ticker),opened_at,closed_at,"
             "fair_value_yes,entry_market_yes,market_result,entry_context_json,realized_net "
             "FROM bot_competition_trades WHERE engine='technical_quant' AND status='closed' "
-            "AND market_result IN ('yes','no') AND closed_at IS NOT NULL AND closed_at<=?",
-            (as_of,),
+            "AND market_result IN ('yes','no') AND closed_at IS NOT NULL AND closed_at<=? "
+            "ORDER BY closed_at DESC,id DESC LIMIT ?",
+            (as_of, MAX_RECENT_RESOLVED_EVENTS),
         ):
             fair = _finite(row[5], 0.5)
             rows.append((0, _Outcome(
@@ -121,8 +122,9 @@ class TechnicalQuantMemory:
             "FROM bot_competition_experiments WHERE engine='technical_quant' AND status='settled' "
             "AND market_result IN ('yes','no') AND entry_fill_price IS NOT NULL "
             "AND resolved_at IS NOT NULL AND resolved_at<=? "
-            "AND filtered_reason NOT LIKE '%unreliable market data%'",
-            (as_of,),
+            "AND filtered_reason NOT LIKE '%unreliable market data%' "
+            "ORDER BY resolved_at DESC,id DESC LIMIT ?",
+            (as_of, MAX_RECENT_RESOLVED_EVENTS),
         ):
             context = _json_object(row[6])
             mid = context.get("quote_mid")
