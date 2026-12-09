@@ -1610,9 +1610,8 @@ class CompetitionArena:
                     "mean_entry": round(r[5], 4)} for r in losses],
                 "variants": variants}
 
-    def _copy_a_reward_audit(self) -> dict:
+    def _copy_a_reward_audit(self, engine: str = "champion_copy_a") -> dict:
         """Read-only Copy A audit; predeclared variants, event-disjoint holdout."""
-        engine = "champion_copy_a"
         losses = self.conn.execute(
             "SELECT strategy,category,close_reason,COUNT(*),SUM(realized_net),"
             "AVG(entry_price) FROM bot_competition_trades "
@@ -1676,6 +1675,55 @@ class CompetitionArena:
                     "reason": r[2], "count": r[3], "net": round(r[4], 4),
                     "mean_entry": round(r[5], 4)} for r in losses],
                 "variants": variants}
+
+    def _adaptive_decision_audit(self, books: dict[str, Book]) -> dict:
+        """Audit early versus later results and independent sports forecasts."""
+        engine = "adaptive_intelligence"
+        rows = self.conn.execute(
+            "SELECT ticker,strategy,side,entry_price,realized_net,close_reason,"
+            "fair_value_yes,entry_market_yes,market_result,event_ticker "
+            "FROM bot_competition_trades WHERE engine=? AND status='closed' "
+            "ORDER BY closed_at,id", (engine,),
+        ).fetchall()
+        def summarize(group):
+            return {"trades": len(group), "wins": sum(r[4] > 0 for r in group),
+                    "losses": sum(r[4] < 0 for r in group),
+                    "net": round(sum(r[4] for r in group), 4)}
+        first = [{"ticker": r[0], "strategy": r[1], "side": r[2],
+                  "entry": r[3], "net": r[4], "exit": r[5]} for r in rows[:4]]
+        groups = {}
+        for r in rows[4:]:
+            key = (r[1], r[5])
+            groups.setdefault(key, []).append(r)
+        unique = {}
+        for r in rows:
+            if r[8] in ("yes", "no") and r[7] is not None:
+                unique.setdefault(r[9] or r[0], r)
+        calibration = {}
+        for strategy in sorted({r[1] for r in unique.values()}):
+            samples = [r for r in unique.values() if r[1] == strategy]
+            n = len(samples)
+            calibration[strategy] = {"events": n,
+                "forecast_brier": round(sum((r[6] - (r[8] == "yes"))**2 for r in samples)/n, 6),
+                "market_brier": round(sum((r[7] - (r[8] == "yes"))**2 for r in samples)/n, 6)}
+        exposure = self.conn.execute(
+            "SELECT COALESCE(NULLIF(event_ticker,''),ticker),COUNT(*),"
+            "SUM(contracts*entry_price+entry_fee) FROM bot_competition_trades "
+            "WHERE engine=? AND status='open' GROUP BY 1 ORDER BY 3 DESC", (engine,),
+        ).fetchall()
+        equity, current_exposure, _ = self._equity(engine, books)
+        limit = max(0.0, equity*(1-RESERVE_FRACTION)*OPEN_CAP_FRACTION)
+        return {"paper_only": True, "first_four": first, "later": summarize(rows[4:]),
+                "later_groups": [{"strategy": k[0], "exit": k[1], **summarize(v)}
+                                 for k,v in sorted(groups.items())],
+                "independent_event_calibration": calibration,
+                "open_events": len(exposure), "open_positions": sum(r[1] for r in exposure),
+                "top_event_exposure": [{"event": r[0], "positions": r[1], "cost": round(r[2],4)}
+                                       for r in exposure[:5]],
+                "current_exposure": round(current_exposure,4), "limit": round(limit,4),
+                "within_limit": current_exposure <= limit + 1e-8,
+                "shadow_validation": self._copy_a_reward_audit(engine)["variants"],
+                "activation": "shadow_only"}
 
     def run(self, states: list[MarketState], books: dict[str, Book], context: Context,
             champion_strategies: list[Strategy], active_model: dict | None, *,
@@ -2006,6 +2054,9 @@ class CompetitionArena:
                 "WHERE engine=?", (equity, now_iso(), engine),
             )
         self.conn.commit()
+        if "adaptive_intelligence" in engine_names and len(engine_names) > 1:
+            log.info("ADAPTIVE DECISION AUDIT %s", json.dumps(
+                self._adaptive_decision_audit(books), sort_keys=True, separators=(",", ":")))
         if "champion_copy_a" in engine_names and len(engine_names) > 1:
             log.info("COPY A REWARD AUDIT %s", json.dumps(
                 self._copy_a_reward_audit(), sort_keys=True, separators=(",", ":")))
