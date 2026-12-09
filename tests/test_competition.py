@@ -482,7 +482,7 @@ def test_all_bot_exit_variants_share_shadow_path_and_record_reasons(tmp_path):
     conn.close()
 
 
-def test_technical_river_memory_is_technical_only_and_walk_forward(tmp_path):
+def test_technical_river_memory_is_technical_only_and_walk_forward(tmp_path, monkeypatch):
     conn = state.connect(tmp_path / "technical-river-memory.db")
     arena = CompetitionArena(conn)
     for index in range(60):
@@ -529,6 +529,12 @@ def test_technical_river_memory_is_technical_only_and_walk_forward(tmp_path):
     candidate.meta["_paper_intelligence"] = {
         "active_model_yes_probability": 0.5, "momentum_3": 1.0, "momentum_10": 1.0,
     }
+    # Control only this isolated shadow forecast so the test can assert the
+    # executable quote/fee/depth gate and YES/NO side selection deterministically.
+    monkeypatch.setattr(
+        "kalshi_bot.execution.competition.TechnicalQuantMemory.predict_yes",
+        lambda self, *args, **kwargs: 0.95,
+    )
     report = arena.run([candidate], {"KXTEST-EVENT": Book(
         bids=[(0.35, 20)], asks=[(0.36, 20)],
     )}, Context(), [], {})
@@ -539,10 +545,16 @@ def test_technical_river_memory_is_technical_only_and_walk_forward(tmp_path):
     assert validation["holdout_events"] == 18
     assert memory["actual_entry_path_changed"] is False
     assert memory["forward_shadow_predictions"] == "shadow_validated"
-    assert conn.execute(
-        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine='technical_quant' "
-        "AND strategy='experiment_technical_quant_river_memory'"
-    ).fetchone()[0] >= 1
+    river_rows = conn.execute(
+        "SELECT side,entry_context_json FROM bot_competition_experiments "
+        "WHERE engine='technical_quant' AND strategy='experiment_technical_quant_river_memory'"
+    ).fetchall()
+    assert len(river_rows) == 1
+    assert river_rows[0][0] == "yes"
+    river_context = __import__("json").loads(river_rows[0][1])
+    assert river_context["river_eligible_sides"] == ["yes"]
+    assert river_context["river_expected_net_per_contract"] >= 0.035
+    assert river_context["river_execution_gate"]["entry_slippage"] == 0.01
     assert conn.execute(
         "SELECT COUNT(*) FROM bot_competition_trades WHERE strategy="
         "'experiment_technical_quant_river_memory'"
@@ -558,6 +570,58 @@ def test_technical_river_memory_is_technical_only_and_walk_forward(tmp_path):
         assert "experiment_technical_quant_river_memory" not in {
             strategy.name for strategy in experimental[engine]
         }
+    conn.close()
+
+
+def test_technical_river_shadow_rejects_midpoint_edge_erased_by_execution_costs(
+        tmp_path, monkeypatch):
+    conn = state.connect(tmp_path / "technical-river-cost-gate.db")
+    arena = CompetitionArena(conn)
+    monkeypatch.setattr(
+        "kalshi_bot.execution.competition.TechnicalQuantMemory.predict_yes",
+        lambda self, *args, **kwargs: 0.94,
+    )
+    candidate = market()
+    candidate.meta["_paper_intelligence"] = {"active_model_yes_probability": 0.94}
+    # A 4.5¢ probability-vs-mid gap looks attractive, but at a 90¢ ask the
+    # post-slippage, post-fee expected return is below the 3.5¢ minimum.
+    arena.run([candidate], {candidate.ticker: Book(
+        bids=[(0.89, 20)], asks=[(0.90, 20)],
+    )}, Context(), [], {})
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine='technical_quant' "
+        "AND strategy='experiment_technical_quant_river_memory'"
+    ).fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='technical_quant'"
+    ).fetchone()[0] == 0
+    conn.close()
+
+
+def test_technical_river_shadow_can_select_no_using_yes_probability(tmp_path, monkeypatch):
+    conn = state.connect(tmp_path / "technical-river-no-side.db")
+    arena = CompetitionArena(conn)
+    monkeypatch.setattr(
+        "kalshi_bot.execution.competition.TechnicalQuantMemory.predict_yes",
+        lambda self, *args, **kwargs: 0.05,
+    )
+    candidate = market()
+    candidate.meta["_paper_intelligence"] = {"active_model_yes_probability": 0.05}
+    arena.run([candidate], {candidate.ticker: Book(
+        bids=[(0.35, 20)], asks=[(0.36, 20)],
+    )}, Context(), [], {})
+    row = conn.execute(
+        "SELECT side,raw_fair_value_yes,entry_context_json FROM bot_competition_experiments "
+        "WHERE engine='technical_quant' AND strategy='experiment_technical_quant_river_memory'"
+    ).fetchone()
+    assert row is not None and row[0] == "no"
+    assert row[1] == 0.05
+    context = __import__("json").loads(row[2])
+    assert context["river_eligible_sides"] == ["no"]
+    assert context["river_expected_net_per_contract"] >= 0.035
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='technical_quant'"
+    ).fetchone()[0] == 0
     conn.close()
 
 

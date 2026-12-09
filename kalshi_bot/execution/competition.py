@@ -834,7 +834,13 @@ class CompetitionArena:
                 # directional strategy cannot hide a better NO/YES alternative.
                 # The portfolio loop records both reviews and can fund at most
                 # one side per engine and ticker.
+                river_sides = None
+                if (engine == "technical_quant" and relax_strategy_filters
+                        and strategy.name == "experiment_technical_quant_river_memory"):
+                    river_sides = set(features.get("technical_quant_river_eligible_sides") or [])
                 for side in ("yes", "no"):
+                    if river_sides is not None and side not in river_sides:
+                        continue
                     proposals.append((
                         type(sig)(
                             ticker=sig.ticker, side=side, contracts=sig.contracts,
@@ -1062,6 +1068,14 @@ class CompetitionArena:
         context["entry_fair_yes"] = float(raw_fair)
         context["entry_strategy"] = str(signal.strategy)
         context["entry_filter_result"] = str(filter_reason or "eligible")
+        if str(signal.strategy) == "experiment_technical_quant_river_memory":
+            features = market.meta.get("_paper_intelligence") or {}
+            context["river_expected_net_per_contract"] = (features.get(
+                "technical_quant_river_expected_net_per_contract", {},
+            ).get(side))
+            context["river_execution_gate"] = features.get("technical_quant_river_execution_gate")
+            context["river_probability_yes"] = features.get("technical_quant_river_probability")
+            context["river_eligible_sides"] = features.get("technical_quant_river_eligible_sides", [])
         self.conn.execute(
             "INSERT OR IGNORE INTO bot_competition_experiments"
             "(engine,ticker,contract_name,side,strategy,category,duration_bucket,event_ticker,time_bucket,"
@@ -1310,6 +1324,34 @@ class CompetitionArena:
                         fair_yes, market.mid, context_snapshot, _market_category(market),
                     )
                     research_features["technical_quant_river_probability"] = memory_probability
+                    # Shadow candidates are screened against the executable
+                    # contract quote, one-contract depth, entry slippage and
+                    # the actual taker fee before a paper observation is made.
+                    # The shared market and funded strategies are untouched.
+                    eligible_sides = []
+                    expected_net = {}
+                    if memory_probability is not None:
+                        for side in ("yes", "no"):
+                            quote = _entry_price(book, side)
+                            levels = book.asks if side == "yes" else book.bids
+                            visible = max(0.0, float(levels[0][1])) if levels else 0.0
+                            if quote is None or visible < 1.0:
+                                continue
+                            fill = float(quote) + EXPERIMENT_ENTRY_SLIPPAGE
+                            if not 0.0 < fill < 1.0:
+                                continue
+                            side_probability = memory_probability if side == "yes" else 1.0 - memory_probability
+                            net = side_probability - fill - taker_fee(fill, 1.0)
+                            expected_net[side] = round(net, 6)
+                            if net >= TECHNICAL_MEMORY_MIN_EDGE:
+                                eligible_sides.append(side)
+                    research_features["technical_quant_river_eligible_sides"] = eligible_sides
+                    research_features["technical_quant_river_expected_net_per_contract"] = expected_net
+                    research_features["technical_quant_river_execution_gate"] = {
+                        "entry_slippage": EXPERIMENT_ENTRY_SLIPPAGE,
+                        "minimum_visible_contracts": 1.0,
+                        "minimum_expected_net_per_contract": TECHNICAL_MEMORY_MIN_EDGE,
+                    }
                     validation = technical_memory_report["walk_forward_validation"]
                     research_features["technical_quant_river_validation"] = (
                         "passed" if validation["validated"] else "exploratory_unvalidated"

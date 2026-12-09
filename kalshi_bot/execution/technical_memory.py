@@ -16,9 +16,10 @@ from typing import Any
 
 from river import linear_model, optim, preprocessing
 
-MIN_FORWARD_SAMPLES = 40
+MIN_FORWARD_SAMPLES = 32
 MIN_VALIDATION_SAMPLES = 12
 MIN_SHADOW_EDGE = 0.035
+MAX_RECENT_RESOLVED_EVENTS = 500
 
 
 def _finite(value: Any, default: float = 0.0) -> float:
@@ -44,7 +45,6 @@ def _features(fair_yes: float, quote_mid: float | None, context: dict,
         "fair_yes": fair_yes,
         "market_mid": mid,
         "fair_minus_market": fair_yes - mid,
-        "no_side": 1.0 if context.get("side") == "no" else 0.0,
         "remaining_hours": min(24.0 * 365, max(0.0, _finite(context.get("remaining_seconds")) / 3600.0)),
         "spread": _finite(context.get("spread")),
         "bid_depth_log": math.log1p(max(0.0, _finite(context.get("bid_depth_top5")))),
@@ -120,7 +120,8 @@ class TechnicalQuantMemory:
             "raw_fair_value_yes,entry_context_json,market_result,filtered_reason "
             "FROM bot_competition_experiments WHERE engine='technical_quant' AND status='settled' "
             "AND market_result IN ('yes','no') AND entry_fill_price IS NOT NULL "
-            "AND resolved_at IS NOT NULL AND resolved_at<=?",
+            "AND resolved_at IS NOT NULL AND resolved_at<=? "
+            "AND filtered_reason NOT LIKE '%unreliable market data%'",
             (as_of,),
         ):
             context = _json_object(row[6])
@@ -146,8 +147,10 @@ class TechnicalQuantMemory:
                 previous[0], previous[1].resolved_at, previous[1].observed_at,
             ):
                 by_event[sample.event] = (priority, sample)
-        return sorted((item[1] for item in by_event.values()),
-                      key=lambda sample: (sample.resolved_at, sample.event))
+        ordered = sorted((item[1] for item in by_event.values()),
+                         key=lambda sample: (sample.resolved_at, sample.event))
+        # Keep recent regimes representative while bounding each cycle's fit.
+        return ordered[-MAX_RECENT_RESOLVED_EVENTS:]
 
     @staticmethod
     def _fit(samples: list[_Outcome]):
@@ -171,6 +174,7 @@ class TechnicalQuantMemory:
             "independent_events": n,
             "train_events": len(train),
             "holdout_events": len(holdout),
+            "comparable_market_events": 0,
             "model_brier": None,
             "strategy_fair_brier": None,
             "market_implied_brier": None,
@@ -178,16 +182,17 @@ class TechnicalQuantMemory:
             "improvement_vs_market": None,
             "validated": False,
         }
-        if len(train) >= 20 and len(holdout) >= MIN_VALIDATION_SAMPLES:
+        comparable_holdout = [sample for sample in holdout if sample.market_mid is not None]
+        validation["comparable_market_events"] = len(comparable_holdout)
+        if len(train) >= 20 and len(comparable_holdout) >= MIN_VALIDATION_SAMPLES:
             validator = self._fit(train)
             model_scores, fair_scores, market_scores = [], [], []
-            for sample in holdout:
+            for sample in comparable_holdout:
                 truth = 1.0 if sample.result == "yes" else 0.0
                 probability = self._probability(validator, sample.features)
                 model_scores.append((probability - truth) ** 2)
                 fair_scores.append((sample.fair_yes - truth) ** 2)
-                if sample.market_mid is not None:
-                    market_scores.append((sample.market_mid - truth) ** 2)
+                market_scores.append((sample.market_mid - truth) ** 2)
             model_brier = sum(model_scores) / len(model_scores)
             fair_brier = sum(fair_scores) / len(fair_scores)
             market_brier = sum(market_scores) / len(market_scores) if market_scores else None
@@ -259,6 +264,7 @@ class TechnicalQuantMemory:
                 "shadow_validated" if validation["validated"] else "shadow_exploration_unvalidated"
             ),
             "min_forward_training_events": MIN_FORWARD_SAMPLES,
+            "max_recent_training_events": MAX_RECENT_RESOLVED_EVENTS,
             "min_shadow_probability_edge": MIN_SHADOW_EDGE,
             "strategy_category_outcomes": diagnostics,
             "actual_paper_trade_performance_after_fees": actual_stats,
@@ -320,10 +326,11 @@ def river_memory_strategy_signal(state, min_edge: float = MIN_SHADOW_EDGE):
     if abs(edge) < min_edge:
         return None
     side = "yes" if edge > 0 else "no"
-    side_probability = probability if side == "yes" else 1.0 - probability
     from kalshi_bot.strategies.base import Signal
     return Signal(
-        state.ticker, side, 1, side_probability,
+        # `fair_value` is consistently the YES probability throughout the
+        # arena; candidate review separately evaluates the NO complement.
+        state.ticker, side, 1, probability,
         reason=f"Technical Quant River shadow prediction; prior resolved events; validation={validation}",
         strategy="experiment_technical_quant_river_memory",
     )
