@@ -2035,6 +2035,39 @@ class ExecutionEngine:
                     "exit_improvement_activation": "shadow-only; benchmark unchanged",
                 },
             }
+        # Log bounded individual scorecards before the verbose diagnostic report.
+        # These reuse the existing snapshot and never change strategy or account state.
+        for engine_name, summary in compact_competition.items():
+            learning = summary["unfiltered_shadow_activity"]["independent_learning"]
+            score = competition_scores.get(engine_name, {})
+            fields = (
+                "equity", "realized_net", "fees", "closed", "wins", "losses",
+                "average_win_after_fees", "average_loss_after_fees", "profit_factor",
+                "open", "open_exposure", "open_exposure_limit",
+                "exposure_within_current_limit", "signals", "entries", "rejected",
+                "unique_markets", "yes_evaluated", "no_evaluated",
+                "settled_predictions", "trailing_exits_completed",
+            )
+            card = {field: summary.get(field) for field in fields}
+            card.update(
+                paper_only=bool(competition_report.get("paper_only")),
+                learning_strategy_samples=sum(
+                    int(item.get("samples", 0) or 0) for item in learning.values()
+                ),
+                active_learning_strategies=sum(
+                    bool(item.get("active")) for item in learning.values()
+                ),
+                learning_improvement_brier=score.get("learning_improvement_brier"),
+                daily_net=score.get("daily_net"),
+                max_drawdown=score.get("max_drawdown_from_realized_path"),
+            )
+            if engine_name == "master_brain":
+                card["master_status"] = competition_report.get("master_status", "unknown")
+                card["validated_strategies"] = len(
+                    competition_report.get("master_validated_strategies", [])
+                )
+            log.info("PAPER BOT SUMMARY %s %s", engine_name,
+                     json.dumps(card, sort_keys=True, separators=(",", ":")))
         log.info(
             "PAPER COMPETITION paper_only=%s master_status=%s validated_strategies=%d "
             "shared_market_feed=%s engines=%s",
