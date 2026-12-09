@@ -1610,7 +1610,7 @@ class CompetitionArena:
                     "mean_entry": round(r[5], 4)} for r in losses],
                 "variants": variants}
 
-    def _copy_a_reward_audit(self, engine: str = "champion_copy_a") -> dict:
+    def _copy_a_reward_audit(self, engine: str = "champion_copy_a", *, consensus: bool = False) -> dict:
         """Read-only Copy A audit; predeclared variants, event-disjoint holdout."""
         losses = self.conn.execute(
             "SELECT strategy,category,close_reason,COUNT(*),SUM(realized_net),"
@@ -1622,7 +1622,7 @@ class CompetitionArena:
             "WITH ranked AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY "
             "COALESCE(NULLIF(event_ticker,''),ticker) ORDER BY created_at,id) rn "
             "FROM bot_competition_experiments WHERE engine=? AND status='settled' "
-            "AND filtered_reason='eligible' AND hold_net IS NOT NULL) "
+            "AND " + ("strategy='experiment_master_consensus'" if consensus else "filtered_reason='eligible'") + " AND hold_net IS NOT NULL) "
             "SELECT hold_net,exit_variants_json,raw_fair_value_yes,side,entry_fill_price,"
             "entry_fee,created_at,resolved_at FROM ranked WHERE rn=1 "
             "ORDER BY created_at,id", (engine,),
@@ -1725,6 +1725,60 @@ class CompetitionArena:
                 "shadow_validation": self._copy_a_reward_audit(engine)["variants"],
                 "activation": "shadow_only"}
 
+    def _master_source_weights(self) -> dict:
+        """Use only resolved, event-deduplicated competitor evidence."""
+        rows = self.conn.execute(
+            "SELECT engine,strategy,COALESCE(NULLIF(event_ticker,''),ticker),"
+            "closed_at,realized_net,fair_value_yes,entry_market_yes,market_result "
+            "FROM bot_competition_trades WHERE engine<> 'master_brain' "
+            "AND status='closed' AND market_result IN ('yes','no') "
+            "AND entry_market_yes IS NOT NULL ORDER BY closed_at,id"
+        ).fetchall()
+        groups = {}
+        for row in rows:
+            groups.setdefault((row[0],row[1]), {}).setdefault(row[2],row)
+        result = {}
+        for (engine,strategy), events in groups.items():
+            sample = list(events.values())
+            split = len(sample)*7//10
+            train, test = sample[:split], sample[split:]
+            if len(train)<14 or len(test)<6:
+                continue
+            def metrics(part):
+                gain = sum((r[6]-(r[7]=='yes'))**2 -
+                           (r[5]-(r[7]=='yes'))**2 for r in part)/len(part)
+                return sum(r[4] for r in part), gain
+            train_net, train_gain = metrics(train)
+            test_net, test_gain = metrics(test)
+            if min(train_net,test_net,train_gain,test_gain)>0:
+                result.setdefault(strategy,{})[engine] = {
+                    "events":len(sample),"holdout_net":round(test_net,4),
+                    "holdout_brier_gain":round(test_gain,6)}
+        return result
+
+    def _master_consensus_shadow(self, market, book, proposals, weights):
+        """One vote per strategy family, never per correlated account."""
+        votes = {}
+        for sig,fair,_ in proposals:
+            if sig.strategy in weights:
+                votes.setdefault(sig.strategy,float(fair))
+        if len(votes)<2 or (market.meta.get("_paper_intelligence") or {}).get("entry_allowed") is False:
+            return []
+        fair = sum(votes.values())/len(votes)
+        result = []
+        for side in ("yes","no"):
+            # Require agreement across independent strategy families, not copies.
+            if not all((p>0.5 if side=="yes" else p<0.5) for p in votes.values()):
+                continue
+            review = review_candidate(side=side,strategy_yes_probability=fair,
+                model_yes_probability=None,book=book,requested_contracts=1,
+                minimum_net_edge=0.01)
+            if review["allowed"]:
+                result.append((market,book,Signal(market.ticker,side,1,fair,
+                    reason="validated strategy-family consensus; shadow only",
+                    strategy="experiment_master_consensus"),fair))
+        return result
+
     def run(self, states: list[MarketState], books: dict[str, Book], context: Context,
             champion_strategies: list[Strategy], active_model: dict | None, *,
             engine_names: tuple[str, ...] = ENGINES) -> dict:
@@ -1750,6 +1804,7 @@ class CompetitionArena:
         technical_memory_report = (technical_memory.build(now_iso())
                                    if "technical_quant" in engine_names else {})
         approved_master = set(self._master_validated())
+        master_weights = self._master_source_weights() if "master_brain" in engine_names else {}
         summary = {engine: {"signals": 0, "entries": 0, "rejected": 0,
                             "reason_counts": Counter(), "paused_after_loss_streak": {},
                             "specialist_scope_markets": 0,
@@ -1861,10 +1916,14 @@ class CompetitionArena:
                                                      for _, size in book.asks[:5]),
                     })
                     research_market.meta["_paper_intelligence"] = research_features
-                for sig, fair, _ in self._candidates(
+                shadow_candidates = self._candidates(
                     engine, research_market, book, unfiltered_sets[engine], ctx, active_model,
                     approved_master, None, use_learning=False, relax_strategy_filters=True,
-                ):
+                )
+                if engine == "master_brain":
+                    unfiltered_proposals.extend(self._master_consensus_shadow(
+                        research_market, book, shadow_candidates, master_weights))
+                for sig, fair, _ in shadow_candidates:
                     unfiltered_proposals.append((research_market, book, sig, fair))
                 for sig, fair, model_probability in self._candidates(
                     engine, market, book, sets[engine], ctx, active_model, approved_master,
@@ -2054,6 +2113,12 @@ class CompetitionArena:
                 "WHERE engine=?", (equity, now_iso(), engine),
             )
         self.conn.commit()
+        if "master_brain" in engine_names and len(engine_names) > 1:
+            log.info("MASTER CONSENSUS AUDIT %s", json.dumps({
+                "paper_only":True,"activation":"shadow_only",
+                "validated_source_families":master_weights,
+                "shadow_validation":self._copy_a_reward_audit("master_brain", consensus=True)["variants"],
+            },sort_keys=True,separators=(",",":")))
         if "adaptive_intelligence" in engine_names and len(engine_names) > 1:
             log.info("ADAPTIVE DECISION AUDIT %s", json.dumps(
                 self._adaptive_decision_audit(books), sort_keys=True, separators=(",", ":")))
