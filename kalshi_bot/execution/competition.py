@@ -694,6 +694,7 @@ class CompetitionArena:
             (engine, strategy, engine, strategy, EXPERIMENT_CALIBRATION_LOOKBACK),
         ).fetchall()
         history = sorted(rows, key=lambda row: (row[1], row[0]))
+        history_events = {str(row[0]) for row in history}
         n = len(history)
         split = int(math.floor(n * 0.70))
         validation = history[split:]
@@ -722,7 +723,7 @@ class CompetitionArena:
             return probability, status
         status.update(active=True, correction=correction)
         current = str(event or "")
-        if current and current in grouped:
+        if current and current in history_events:
             return probability, status
         return max(0.01, min(0.99, probability + correction)), status
 

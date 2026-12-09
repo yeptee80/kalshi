@@ -49,6 +49,14 @@ def market(result=""):
     )
 
 
+def sports_market(result=""):
+    candidate = market(result)
+    candidate.ticker = "KXNBAGAME-TEST-EVENT"
+    candidate.meta.update({"event_ticker": candidate.ticker, "series_ticker": "KXNBAGAME",
+                           "_paper_category": "Sports"})
+    return candidate
+
+
 def test_four_accounts_are_isolated_and_master_holds_unvalidated_strategies(tmp_path):
     conn = state.connect(tmp_path / "competition.db")
     arena = CompetitionArena(conn)
@@ -90,7 +98,10 @@ def test_each_competitor_reviews_yes_and_no_for_every_strategy_signal(tmp_path):
     # side expansion applies uniformly, independent of strategy family.
     arena.strategy_sets = lambda champion: {engine: [PositiveEdge()] for engine in ENGINES}
     book = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
-    arena.run([market()], {"KXTEST-EVENT": book}, Context(), [PositiveEdge()], {})
+    financial = market()
+    sports = sports_market()
+    arena.run([financial, sports], {financial.ticker: book, sports.ticker: book},
+              Context(), [PositiveEdge()], {})
 
     for engine in ENGINES:
         sides = {row[0] for row in conn.execute(
@@ -363,19 +374,38 @@ def test_shadow_exits_apply_fees_slippage_and_resolve_rejected_opportunities(tmp
     candidate = market()
     candidate.ts = candidate.ts.replace(minute=(candidate.ts.minute // 5) * 5,
                                        second=0, microsecond=0) + dt.timedelta(seconds=5)
+    sports = sports_market()
+    sports.ts = candidate.ts
     ticker = candidate.ticker
-    arena.run([candidate], {ticker: Book(bids=[(0.35, 10)], asks=[(0.36, 10)])},
+    sports_ticker = sports.ticker
+    arena.run([candidate, sports], {
+        ticker: Book(bids=[(0.35, 10)], asks=[(0.36, 10)]),
+        sports_ticker: Book(bids=[(0.35, 10)], asks=[(0.36, 10)]),
+    },
               Context(), [WeakEdge()], {})
 
     candidate.ts += dt.timedelta(minutes=1)
-    arena.run([candidate], {ticker: Book(bids=[(0.70, 10)], asks=[(0.71, 10)])},
+    sports.ts += dt.timedelta(minutes=1)
+    arena.run([candidate, sports], {
+        ticker: Book(bids=[(0.70, 10)], asks=[(0.71, 10)]),
+        sports_ticker: Book(bids=[(0.70, 10)], asks=[(0.71, 10)]),
+    },
               Context(), [WeakEdge()], {})
     candidate.ts += dt.timedelta(minutes=1)
-    arena.run([candidate], {ticker: Book(bids=[(0.61, 10)], asks=[(0.62, 10)])},
+    sports.ts += dt.timedelta(minutes=1)
+    arena.run([candidate, sports], {
+        ticker: Book(bids=[(0.61, 10)], asks=[(0.62, 10)]),
+        sports_ticker: Book(bids=[(0.61, 10)], asks=[(0.62, 10)]),
+    },
               Context(), [WeakEdge()], {})
     candidate.ts += dt.timedelta(minutes=1)
+    sports.ts += dt.timedelta(minutes=1)
     candidate.meta["result"] = "yes"
-    report = arena.run([candidate], {ticker: Book(bids=[(0.61, 10)], asks=[(0.62, 10)])},
+    sports.meta["result"] = "yes"
+    report = arena.run([candidate, sports], {
+        ticker: Book(bids=[(0.61, 10)], asks=[(0.62, 10)]),
+        sports_ticker: Book(bids=[(0.61, 10)], asks=[(0.62, 10)]),
+    },
                        Context(), [WeakEdge()], {})
 
     rows = conn.execute(
@@ -457,40 +487,55 @@ def test_all_bot_exit_variants_share_shadow_path_and_record_reasons(tmp_path):
         "momentum_3": 0.02,
         "depth_imbalance": 0.0,
     }
+    sports = sports_market()
+    sports.ts = candidate.ts
+    sports.meta["_paper_intelligence"] = dict(candidate.meta["_paper_intelligence"])
     ticker = candidate.ticker
-    arena.run([candidate], {ticker: Book(bids=[(0.35, 20)], asks=[(0.36, 20)])},
-              Context(), [], {})
+    sports_ticker = sports.ticker
+
+    def run_cycle(book):
+        arena.run([candidate, sports], {ticker: book, sports_ticker: book}, Context(), [], {})
+
+    run_cycle(Book(bids=[(0.35, 20)], asks=[(0.36, 20)]))
 
     candidate.ts += dt.timedelta(minutes=1)
-    arena.run([candidate], {ticker: Book(bids=[(0.90, 20)], asks=[(0.91, 20)])},
-              Context(), [], {})
+    sports.ts += dt.timedelta(minutes=1)
+    run_cycle(Book(bids=[(0.90, 20)], asks=[(0.91, 20)]))
     candidate.ts += dt.timedelta(minutes=1)
-    arena.run([candidate], {ticker: Book(bids=[(0.70, 20)], asks=[(0.71, 20)])},
-              Context(), [], {})
+    sports.ts += dt.timedelta(minutes=1)
+    run_cycle(Book(bids=[(0.70, 20)], asks=[(0.71, 20)]))
     candidate.ts += dt.timedelta(minutes=1)
-    candidate.meta["_paper_intelligence"].update({
+    sports.ts += dt.timedelta(minutes=1)
+    changed_features = {
         "active_model_yes_probability": 0.60,
         "candle_bearish_score": 0.85,
         "momentum_3": -0.04,
-    })
-    arena.run([candidate], {ticker: Book(bids=[(0.10, 20)], asks=[(0.11, 20)])},
-              Context(), [], {})
+    }
+    candidate.meta["_paper_intelligence"].update(changed_features)
+    sports.meta["_paper_intelligence"].update(changed_features)
+    run_cycle(Book(bids=[(0.10, 20)], asks=[(0.11, 20)]))
     # The one-observation-later entry comparison uses the next five-minute
     # executable observation of this exact contract and event.
     candidate.ts += dt.timedelta(minutes=5)
-    arena.run([candidate], {ticker: Book(bids=[(0.55, 20)], asks=[(0.56, 20)])},
-              Context(), [], {})
+    sports.ts += dt.timedelta(minutes=5)
+    run_cycle(Book(bids=[(0.55, 20)], asks=[(0.56, 20)]))
     candidate.ts += dt.timedelta(minutes=1)
+    sports.ts += dt.timedelta(minutes=1)
     candidate.meta["result"] = "yes"
-    report = arena.run([candidate], {ticker: Book(bids=[(0.55, 20)], asks=[(0.56, 20)])},
-                       Context(), [], {})
+    sports.meta["result"] = "yes"
+    report = arena.run([candidate, sports], {
+        ticker: Book(bids=[(0.55, 20)], asks=[(0.56, 20)]),
+        sports_ticker: Book(bids=[(0.55, 20)], asks=[(0.56, 20)]),
+    }, Context(), [], {})
 
     for engine in ENGINES:
+        engine_ticker = sports_ticker if engine == "adaptive_intelligence" else ticker
+        expected_category = "Sports" if engine == "adaptive_intelligence" else "Financials"
         rows = conn.execute(
             "SELECT side,entry_reason,entry_context_json,exit_variants_json,"
             "exit_observation_count,exit_hold_reasons_json,hold_net FROM bot_competition_experiments "
             "WHERE engine=? AND strategy='test_weak_edge' AND ticker=? AND status='settled'",
-            (engine, ticker),
+            (engine, engine_ticker),
         ).fetchall()
         yes = next(row for row in rows if row[0] == "yes")
         variants = __import__("json").loads(yes[3])
@@ -502,12 +547,12 @@ def test_all_bot_exit_variants_share_shadow_path_and_record_reasons(tmp_path):
         assert variants["dynamic_stop"]["reason"].startswith("atr_volatility_time_liquidity_adjusted")
         assert variants["signal_invalidation"]["reason"] == "model_probability_fell_at_least_10_points"
         paired = report["unfiltered_shadow"]["paired_exit_comparison_by_engine"][engine][
-            "test_weak_edge"]["Other"]
+            "test_weak_edge"][expected_category]
         assert paired["fixed_10c"]["same_opportunity_samples"] == 2
         assert paired["fixed_20c"]["same_opportunity_samples"] == 2
         assert paired["dynamic_stop"]["same_opportunity_samples"] == 2
         timing = report["unfiltered_shadow"]["entry_timing_comparison_by_engine"][engine][
-            "test_weak_edge"]["Other"]
+            "test_weak_edge"][expected_category]
         assert timing["same_event_side_samples"] == 2
 
     assert report["master_status"] == "research_hold_insufficient_validation"
@@ -957,7 +1002,7 @@ def test_adaptive_engine_uses_validated_model_when_specialist_feeds_are_empty(tm
         "technical_quant": [], "master_brain": [],
     }
     monkeypatch.setattr("kalshi_bot.execution.competition.predict_yes", lambda model, features: 0.8)
-    candidate = market()
+    candidate = sports_market()
     candidate.meta["_paper_intelligence"] = {"entry_allowed": True}
     book = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
 
