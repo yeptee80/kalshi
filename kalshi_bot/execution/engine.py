@@ -989,9 +989,8 @@ class ExecutionEngine:
         failure_streak = 0
         delay = CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS
         while not self._stop.is_set():
+            iteration_started = asyncio.get_running_loop().time()
             try:
-                while self._cycle_in_progress and not self._stop.is_set():
-                    await asyncio.sleep(0.5)
                 quote_errors = await self._scan_champion_copy_b_once()
                 if quote_errors:
                     failure_streak += 1
@@ -1029,8 +1028,15 @@ class ExecutionEngine:
                     "Champion Copy B scan failed; backing off %.0fs (error=%s)",
                     delay, type(exc).__name__,
                 )
+            # Keep a start-to-start cadence even when a Copy B pass takes time.
+            # It shares the client's global request limiter with the regular
+            # cycle, so concurrent scanning still observes the same API budget.
+            remaining = max(
+                0.0,
+                delay - (asyncio.get_running_loop().time() - iteration_started),
+            )
             with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                await asyncio.wait_for(self._stop.wait(), timeout=remaining)
 
     async def _scan_champion_copy_b_once(self) -> None:
         """Refresh a rotating set of financial quotes and evaluate Copy B only."""
