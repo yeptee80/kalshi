@@ -1,4 +1,4 @@
-"""Isolated four-engine paper competition using shared, already-fetched data.
+"""Isolated paper competition using shared, already-fetched data.
 
 The arena never calls the exchange, the main paper executor, or the live-paper
 ledger. Each competitor has a separate cash ledger and positions. No strategy
@@ -31,7 +31,16 @@ from kalshi_bot.strategies import STRATEGIES
 from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
 
 log = logging.getLogger("kalshi_bot.competition")
-ENGINES = ("original_champion", "adaptive_intelligence", "technical_quant", "master_brain")
+ENGINES = (
+    "original_champion", "champion_copy_a", "champion_copy_b",
+    "adaptive_intelligence", "technical_quant", "master_brain",
+)
+CHAMPION_COPY_LIMITS = {
+    "champion_copy_a": {"per_trade_dollars": 25.0, "aggregate_dollars": 100.0,
+                        "max_open_positions": 4},
+    "champion_copy_b": {"per_trade_dollars": 10.0, "aggregate_dollars": 100.0,
+                        "max_open_positions": 10},
+}
 STARTING_CASH = 1000.0
 RESERVE_FRACTION = 0.20
 TRADE_CAP_FRACTION = 0.03
@@ -570,13 +579,18 @@ class CompetitionArena:
         # while the common fee/confidence/liquidity/risk review still gates all
         # entries. A losing Technical Quant strategy can be paused by itself
         # without silencing the alternative generators.
-        return {
-            "original_champion": distinct(
+        original = distinct(
                 [copy.deepcopy(item) for item in champion] + instantiate((
                     "cross_market_candles", "perception_gap", "long_horizon_carry", "tail_seller",
                     "politics_favorite", "cumulative_momentum",
                 ))
-            ),
+            )
+        return {
+            "original_champion": original,
+            # Copies receive independent strategy objects and engine-keyed
+            # paper records while inheriting the protected Champion's signals.
+            "champion_copy_a": copy.deepcopy(original),
+            "champion_copy_b": copy.deepcopy(original),
             "adaptive_intelligence": instantiate((
                 "perception_gap", "sports_devig", "inplay_favorite",
             )),
@@ -612,6 +626,8 @@ class CompetitionArena:
         ) if name in STRATEGIES)
         result = {
             "original_champion": original + copy.deepcopy(common),
+            "champion_copy_a": copy.deepcopy(original) + copy.deepcopy(common),
+            "champion_copy_b": copy.deepcopy(original) + copy.deepcopy(common),
             "adaptive_intelligence": adaptive + copy.deepcopy(common)
             + [_AdaptiveNbaAsymmetricExperiment("yes"),
                _AdaptiveNbaAsymmetricExperiment("no")],
@@ -632,7 +648,8 @@ class CompetitionArena:
             "SELECT strategy,COALESCE(NULLIF(event_ticker,''),ticker),closed_at,realized_net,"
             "fair_value_yes,entry_market_yes,market_result FROM bot_competition_trades "
             "WHERE status='closed' AND market_result IN ('yes','no') AND engine IN (?,?,?) "
-            "ORDER BY closed_at,id", (ENGINES[0], ENGINES[1], ENGINES[2]),
+            "ORDER BY closed_at,id",
+            ("original_champion", "adaptive_intelligence", "technical_quant"),
         ).fetchall()
         grouped: dict[str, dict[str, tuple]] = {}
         for row in rows:
@@ -1574,7 +1591,8 @@ class CompetitionArena:
                 if book is None or market.meta.get("_paper_position_only"):
                     continue
                 domain = _market_domain(market)
-                if ((engine in {"original_champion", "technical_quant"} and domain != "financial")
+                if ((engine in {"original_champion", "champion_copy_a", "champion_copy_b",
+                               "technical_quant"} and domain != "financial")
                         or (engine == "adaptive_intelligence" and domain != "sports")):
                     summary[engine]["out_of_scope_market_domains"][domain] += 1
                     continue
@@ -1667,11 +1685,16 @@ class CompetitionArena:
                     equity, open_exposure, _ = self._equity(engine, books)
                     available = max(0.0, equity * (1.0 - RESERVE_FRACTION))
                     executable_price = _entry_price(book, sig.side)
-                    sizing_budget = min(
-                        available * TRADE_CAP_FRACTION,
-                        max(0.0, available * OPEN_CAP_FRACTION - open_exposure),
-                        cash,
-                    )
+                    risk = CHAMPION_COPY_LIMITS.get(engine)
+                    if risk:
+                        aggregate_limit = min(float(risk["aggregate_dollars"]), equity * 0.10)
+                        sizing_budget = min(float(risk["per_trade_dollars"]),
+                                             max(0.0, aggregate_limit - open_exposure),
+                                             available, cash)
+                    else:
+                        aggregate_limit = available * OPEN_CAP_FRACTION
+                        sizing_budget = min(available * TRADE_CAP_FRACTION,
+                                            max(0.0, aggregate_limit - open_exposure), cash)
                     max_affordable = (int(sizing_budget / max(
                         executable_price + taker_fee(executable_price, 1.0), 1e-9,
                     )) if executable_price is not None else 0)
@@ -1709,6 +1732,13 @@ class CompetitionArena:
                 cash = float(account[0])
                 equity, open_exposure, _ = self._equity(engine, books)
                 available = max(0.0, equity * (1.0 - RESERVE_FRACTION))
+                risk = CHAMPION_COPY_LIMITS.get(engine)
+                aggregate_limit = (min(float(risk["aggregate_dollars"]), equity * 0.10)
+                                   if risk else available * OPEN_CAP_FRACTION)
+                current_open_positions = int(self.conn.execute(
+                    "SELECT COUNT(*) FROM bot_competition_trades WHERE engine=? AND status='open'",
+                    (engine,),
+                ).fetchone()[0])
                 price = _entry_price(book, sig.side)
                 reason = "eligible"
                 if engine == "master_brain" and sig.strategy not in approved_master:
@@ -1726,6 +1756,8 @@ class CompetitionArena:
                     (engine, market.ticker),
                 ).fetchone():
                     reason = "position_already_open"
+                elif risk and current_open_positions >= int(risk["max_open_positions"]):
+                    reason = "bot_max_positions_reached"
                 else:
                     day_start_equity = float(self.conn.execute(
                         "SELECT day_start_equity FROM bot_competition_accounts WHERE engine=?",
@@ -1733,15 +1765,19 @@ class CompetitionArena:
                     ).fetchone()[0])
                     if equity <= day_start_equity * (1.0 - DAILY_LOSS_FRACTION):
                         reason = "competition_daily_loss_stop"
-                    elif open_exposure >= available * OPEN_CAP_FRACTION:
+                    elif open_exposure >= aggregate_limit:
                         reason = "competition_aggregate_exposure_cap"
                     elif price >= cash:
                         reason = "insufficient_competition_cash"
                 contracts = 0
                 if reason == "eligible" and price is not None:
-                    max_cost = min(available * TRADE_CAP_FRACTION,
-                                   available * OPEN_CAP_FRACTION - open_exposure,
-                                   cash, available * OPEN_CAP_FRACTION)
+                    if risk:
+                        max_cost = min(float(risk["per_trade_dollars"]),
+                                       aggregate_limit - open_exposure, cash, available)
+                    else:
+                        max_cost = min(available * TRADE_CAP_FRACTION,
+                                       aggregate_limit - open_exposure,
+                                       cash, aggregate_limit)
                     # Use integral contract counts to make the competition's
                     # cash ledger exact and avoid assuming fractional fills.
                     contracts = min(int(max(0.0, sig.contracts)),
@@ -1862,7 +1898,9 @@ class CompetitionArena:
                 (engine,),
             ).fetchone()
             available_after_reserve = max(0.0, equity * (1.0 - RESERVE_FRACTION))
-            open_exposure_limit = available_after_reserve * OPEN_CAP_FRACTION
+            risk = CHAMPION_COPY_LIMITS.get(engine)
+            open_exposure_limit = (min(float(risk["aggregate_dollars"]), equity * 0.10)
+                                   if risk else available_after_reserve * OPEN_CAP_FRACTION)
             trailing = self.conn.execute(
                 "SELECT SUM(CASE WHEN trail_activated=1 THEN 1 ELSE 0 END),"
                 "SUM(CASE WHEN status='open' AND trail_activated=1 THEN 1 ELSE 0 END),"
@@ -1951,6 +1989,11 @@ class CompetitionArena:
                 "fees_paid": round(float(account[2]), 4), "open_exposure": round(exposure, 4),
                 "open_exposure_limit": round(open_exposure_limit, 4),
                 "exposure_within_current_limit": exposure <= open_exposure_limit + 1e-8,
+                "risk_profile": (dict(risk) if risk else {
+                    "per_trade_fraction_of_available": TRADE_CAP_FRACTION,
+                    "aggregate_fraction_of_available": OPEN_CAP_FRACTION,
+                    "max_open_positions": None,
+                }),
                 "shared_market_feed": shared_feed or {},
                 "trailing_positions_activated": int(trailing[0] or 0),
                 "trailing_open_positions": int(trailing[1] or 0),

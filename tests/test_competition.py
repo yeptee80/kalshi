@@ -39,6 +39,14 @@ class ModerateEdge(Strategy):
                        reason="small but positive conservative edge", strategy=self.name)]
 
 
+class LargePaperEntry(Strategy):
+    name = "test_large_paper_entry"
+
+    def generate_signals(self, market, ctx):
+        return [Signal(market.ticker, "yes", 1000, 0.80,
+                       reason="sizing-limit test", strategy=self.name)]
+
+
 def market(result=""):
     now = dt.datetime.now(dt.UTC)
     return MarketState(
@@ -77,6 +85,8 @@ def test_four_accounts_are_isolated_and_master_holds_unvalidated_strategies(tmp_
     assert accounts["adaptive_intelligence"] == 1000
     assert accounts["technical_quant"] == 1000
     assert accounts["master_brain"] == 1000
+    assert accounts["champion_copy_a"] > 1000
+    assert accounts["champion_copy_b"] > 1000
     assert conn.execute(
         "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='master_brain'"
     ).fetchone()[0] == 0
@@ -88,6 +98,49 @@ def test_four_accounts_are_isolated_and_master_holds_unvalidated_strategies(tmp_
     assert trade_trace[1] >= 1
     assert "waiting_for_net_gain_threshold" in trade_trace[2]
     assert "official_settlement" in trade_trace[3]
+    conn.close()
+
+
+def test_champion_copies_have_independent_financial_ledgers_and_position_caps(tmp_path):
+    conn = state.connect(tmp_path / "champion-copies.db")
+    arena = CompetitionArena(conn)
+    arena.strategy_sets = lambda champion: {
+        engine: [LargePaperEntry()] for engine in ENGINES
+    }
+    candidates = [market() for _ in range(12)]
+    for index, candidate in enumerate(candidates):
+        candidate.ticker = f"KXFIN-COPY-{index}"
+        candidate.meta["event_ticker"] = candidate.ticker
+    book = Book(bids=[(0.35, 1000)], asks=[(0.36, 1000)])
+
+    report = arena.run(candidates, {item.ticker: book for item in candidates},
+                       Context(), [LargePaperEntry()], {})
+
+    for engine, expected_positions, max_position_cost in (
+        ("champion_copy_a", 4, 25.0),
+        ("champion_copy_b", 10, 10.0),
+    ):
+        rows = conn.execute(
+            "SELECT ticker,contracts,entry_price,entry_fee FROM bot_competition_trades "
+            "WHERE engine=? AND status='open'", (engine,),
+        ).fetchall()
+        assert len(rows) == expected_positions
+        assert len({row[0] for row in rows}) == expected_positions
+        assert all(row[1] * row[2] + row[3] <= max_position_cost + 1e-8 for row in rows)
+        assert sum(row[1] * row[2] for row in rows) <= 100.0 + 1e-8
+        assert report["leaderboard"][engine]["exposure_within_current_limit"] is True
+        assert report["leaderboard"][engine]["risk_profile"]["max_open_positions"] == expected_positions
+
+    copy_a_trades = conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='champion_copy_a'"
+    ).fetchone()[0]
+    copy_b_trades = conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='champion_copy_b'"
+    ).fetchone()[0]
+    assert copy_a_trades == 4 and copy_b_trades == 10
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='master_brain'"
+    ).fetchone()[0] == 0
     conn.close()
 
 
@@ -984,8 +1037,10 @@ def test_competition_trailing_activation_and_reversal_are_reported(tmp_path):
         "SELECT status,trail_activated FROM bot_competition_trades WHERE engine='original_champion'"
     ).fetchone()
     assert tuple(row) == ("open", 1)
+    # The same independently funded opportunity is held by Original and both
+    # copies, so the shared quote closes all three paper positions.
     assert arena.monitor_quote(candidate.ticker,
-                               Book(bids=[(0.53, 100)], asks=[(0.54, 100)])) == 1
+                               Book(bids=[(0.53, 100)], asks=[(0.54, 100)])) == 3
     report = arena.leaderboard({})["original_champion"]
     assert report["trailing_positions_activated"] == 1
     assert report["trailing_exits_completed"] == 1
@@ -1106,7 +1161,7 @@ def test_competition_settlement_worker_uses_verified_market_result(tmp_path):
             return {"ticker": ticker, "status": "finalized", "result": "yes"}
 
     result = asyncio.run(arena.settle_expired(Client()))
-    assert result["settled"] == 1
+    assert result["settled"] == 3
     assert tuple(conn.execute(
         "SELECT status,market_result,close_reason FROM bot_competition_trades"
     ).fetchone()) == ("closed", "yes", "official_settlement")
