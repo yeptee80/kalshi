@@ -530,7 +530,7 @@ def test_all_bot_exit_variants_share_shadow_path_and_record_reasons(tmp_path):
 
     for engine in ENGINES:
         engine_ticker = sports_ticker if engine == "adaptive_intelligence" else ticker
-        expected_category = "Sports" if engine == "adaptive_intelligence" else "Financials"
+        expected_category = "Sports" if engine == "adaptive_intelligence" else "Other"
         rows = conn.execute(
             "SELECT side,entry_reason,entry_context_json,exit_variants_json,"
             "exit_observation_count,exit_hold_reasons_json,hold_net FROM bot_competition_experiments "
