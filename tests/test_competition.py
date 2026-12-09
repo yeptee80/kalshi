@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 
 from kalshi_bot.execution import state
 from kalshi_bot.execution.competition import (
@@ -622,6 +623,146 @@ def test_technical_river_shadow_can_select_no_using_yes_probability(tmp_path, mo
     assert conn.execute(
         "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='technical_quant'"
     ).fetchone()[0] == 0
+    conn.close()
+
+
+def test_original_nba_asymmetric_research_is_shadow_only_and_requires_reliable_data(tmp_path):
+    conn = state.connect(tmp_path / "champion-nba-shadow.db")
+    arena = CompetitionArena(conn)
+    before = {row[0]: row[1] for row in conn.execute(
+        "SELECT engine,cash FROM bot_competition_accounts"
+    )}
+    now = dt.datetime.now(dt.UTC)
+    yes = MarketState(
+        ticker="KXNBASTATAVG-PLAYER-PTS", ts=now, yes_bid=0.19, yes_ask=0.20,
+        last=0.19, volume=100, meta={"series_ticker": "KXNBASTATAVG",
+            "event_ticker": "KXNBA-PLAYER-PTS", "title": "Player 8.5+ points",
+            "_paper_category": "Sports", "_paper_intelligence": {
+                "entry_allowed": True, "active_model_yes_probability": 0.60}},
+    )
+    no = MarketState(
+        ticker="KXNBASTATAVG-PLAYER-REB", ts=now, yes_bid=0.20, yes_ask=0.21,
+        last=0.20, volume=100, meta={"series_ticker": "KXNBASTATAVG",
+            "event_ticker": "KXNBA-PLAYER-REB", "title": "Player 11.5+ rebounds",
+            "_paper_category": "Sports", "_paper_intelligence": {
+                "entry_allowed": True, "active_model_yes_probability": 0.05}},
+    )
+    bad = MarketState(
+        ticker="KXNBASTATAVG-PLAYER-AST", ts=now, yes_bid=0.10, yes_ask=0.11,
+        last=0.10, volume=100, meta={"series_ticker": "KXNBASTATAVG",
+            "event_ticker": "KXNBA-PLAYER-AST", "title": "Player 2.5+ assists",
+            "_paper_category": "Sports", "_paper_intelligence": {
+                "entry_allowed": False, "active_model_yes_probability": 0.70}},
+    )
+    books = {item.ticker: Book(bids=[(item.yes_bid, 20)], asks=[(item.yes_ask, 20)])
+             for item in (yes, no, bad)}
+    report = arena.run([yes, no, bad], books, Context(), [], {})
+    rows = conn.execute(
+        "SELECT ticker,side,strategy,entry_reason,entry_context_json FROM bot_competition_experiments "
+        "WHERE engine='original_champion' AND strategy LIKE 'experiment_champion_nba_%'"
+    ).fetchall()
+    assert {row[2] for row in rows} == {
+        "experiment_champion_nba_low_yes", "experiment_champion_nba_high_no",
+    }
+    assert {row[0] for row in rows} == {yes.ticker, no.ticker}
+    assert all("post-cost edge=" in row[3] for row in rows)
+    after = {row[0]: row[1] for row in conn.execute(
+        "SELECT engine,cash FROM bot_competition_accounts"
+    )}
+    assert before == after
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='original_champion'"
+    ).fetchone()[0] == 0
+    assert report["engines"]["original_champion"]["unfiltered_shadow_executable"] >= 2
+    conn.close()
+
+
+def test_original_researches_exactly_listed_nba_combos_with_55_supported_legs(tmp_path):
+    conn = state.connect(tmp_path / "champion-listed-combo-shadow.db")
+    arena = CompetitionArena(conn)
+    now = dt.datetime.now(dt.UTC)
+    legs, states, books = [], [], {}
+    for index in range(55):
+        ticker = f"KXNBASTATAVG-PLAYER-PTS-{index}"
+        item = MarketState(
+            ticker=ticker, ts=now, yes_bid=0.30, yes_ask=0.31, last=0.30, volume=100,
+            meta={"series_ticker": "KXNBASTATAVG", "event_ticker": f"NBA-EVENT-{index}",
+                  "title": "Player 12.5+ points", "_paper_category": "Sports",
+                  "_paper_intelligence": {"entry_allowed": True,
+                                           "active_model_yes_probability": 0.65}},
+        )
+        states.append(item)
+        books[ticker] = Book(bids=[(0.30, 20)], asks=[(0.31, 20)])
+        legs.append({"market_ticker": ticker, "side": "yes"})
+    combo = MarketState(
+        ticker="KXNBACOMBO-55", ts=now, yes_bid=0.10, yes_ask=0.11, last=0.10,
+        volume=100, meta={"series_ticker": "KXNBACOMBO", "event_ticker": "NBA-ALL",
+                          "title": "NBA points multi-game combo", "_paper_category": "Sports",
+                          "_paper_intelligence": {"entry_allowed": True}},
+    )
+    states.append(combo)
+    books[combo.ticker] = Book(bids=[(0.10, 20)], asks=[(0.11, 20)])
+    conn.execute(
+        "INSERT INTO bot_kalshi_combo_markets(ticker,selected_legs_json,yes_bid,yes_ask,updated_at) "
+        "VALUES(?,?,?,?,?)", (combo.ticker, json.dumps(legs), 0.10, 0.11, now.isoformat()),
+    )
+    before = {row[0]: row[1] for row in conn.execute(
+        "SELECT engine,cash FROM bot_competition_accounts"
+    )}
+
+    report = arena.run(states, books, Context(), [], {})
+
+    row = conn.execute(
+        "SELECT side,entry_context_json FROM bot_competition_experiments "
+        "WHERE engine='original_champion' AND strategy='experiment_champion_nba_listed_combo'"
+    ).fetchone()
+    assert row is not None and row[0] == "yes"
+    context = json.loads(row[1])["listed_combo_research"]
+    assert context["leg_count"] == 55
+    assert context["exceeds_25_legs"] is True
+    assert context["exact_listing_is_evidence_of_support"] is True
+    assert context["dependence_assumption"].startswith("distinct-event independence")
+    assert context["expected_net_per_contract_under_independence"] < 0
+    after = {row[0]: row[1] for row in conn.execute(
+        "SELECT engine,cash FROM bot_competition_accounts"
+    )}
+    assert before == after
+    assert report["master_status"] == "research_hold_insufficient_validation"
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='master_brain'"
+    ).fetchone()[0] == 0
+    conn.close()
+
+
+def test_leaderboard_exposes_adaptive_loss_and_event_exposure_diagnostics(tmp_path):
+    conn = state.connect(tmp_path / "adaptive-loss-diagnostics.db")
+    arena = CompetitionArena(conn)
+    conn.execute(
+        "INSERT INTO bot_competition_trades"
+        "(engine,ticker,contract_name,side,contracts,entry_price,entry_fee,exit_price,exit_fee,"
+        "realized_net,strategy,category,event_ticker,fair_value_yes,opened_at,closed_at,close_reason,status) "
+        "VALUES('adaptive_intelligence','KXBTC-LOSS','BTC down','no',2,0.60,0.04,0.10,0.03,"
+        "-1.17,'adaptive_model_edge','Crypto','BTC-EVENT',0.40,'2026-12-08T00:00:00+00:00',"
+        "'2026-12-08T01:30:00+00:00','official_settlement','closed')"
+    )
+    conn.execute(
+        "INSERT INTO bot_competition_trades"
+        "(engine,ticker,contract_name,side,contracts,entry_price,entry_fee,strategy,category,"
+        "event_ticker,fair_value_yes,opened_at,status) VALUES('adaptive_intelligence','KXBTC-OPEN','BTC up',"
+        "'yes',3,0.50,0.03,'adaptive_model_edge','Crypto','BTC-EVENT-2',0.60,"
+        "'2026-12-09T00:00:00+00:00','open')"
+    )
+    conn.commit()
+
+    row = arena.leaderboard({})["adaptive_intelligence"]
+
+    loss = row["losing_trade_diagnostics"][0]
+    assert loss["category"] == "Crypto"
+    assert loss["strategy"] == "adaptive_model_edge"
+    assert loss["net_loss_after_fees"] == -1.17
+    assert loss["average_fees_per_trade"] == 0.07
+    assert loss["average_holding_hours"] == 1.5
+    assert row["open_exposure_by_event_and_category"]["Crypto|BTC-EVENT-2"] == 1.5
     conn.close()
 
 
