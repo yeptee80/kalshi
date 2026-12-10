@@ -1460,11 +1460,70 @@ def test_competition_probability_learning_uses_engine_specific_resolved_holdout(
     )
 
     assert evidence["active"] is True
+    assert evidence["candidate_status"] == "validated_for_unseen_events"
     assert evidence["validation_samples"] == 12
     assert evidence["holdout_brier_gain"] > 0.005
+    assert evidence["frozen_holdout_brier"] > evidence["updated_holdout_brier"]
+    assert evidence["applied_to_current_event"] is True
     assert calibrated < 0.8
     assert untouched == 0.8 and other_engine["active"] is False
     assert held_out_event == 0.8 and same_event["active"] is True
+    assert same_event["candidate_status"] == "validated_but_blocked_same_event"
+    assert same_event["applied_to_current_event"] is False
+    conn.close()
+
+
+def test_shadow_probability_audit_reports_frozen_updated_and_rejected_models(tmp_path):
+    conn = state.connect(tmp_path / "shadow-learning-audit.db")
+    arena = CompetitionArena(conn)
+    for index in range(50):
+        event = f"SHADOW-CAL-EVENT-{index}"
+        result = "yes" if index % 5 in (0, 1, 2) else "no"
+        conn.execute(
+            "INSERT INTO bot_competition_experiments"
+            "(engine,ticker,side,strategy,event_ticker,time_bucket,status,raw_fair_value_yes,"
+            "learned_fair_value_yes,market_result,hold_net,created_at,resolved_at) "
+            "VALUES(?,?,?,?,?,?,'settled',?,?,?,?,?,?)",
+            ("adaptive_intelligence", f"SHADOW-CAL-{index}", "yes", "shadow_cal", event,
+             index, 0.8, 0.8, result, 0.1,
+             (dt.datetime(2026, 1, 1, tzinfo=dt.UTC) + dt.timedelta(days=index)).isoformat(),
+             (dt.datetime(2026, 1, 2, tzinfo=dt.UTC) + dt.timedelta(days=index)).isoformat()),
+        )
+    conn.commit()
+    probability, audit = arena._experiment_probability(
+        "adaptive_intelligence", "shadow_cal", "NEW-EVENT", 0.8,
+    )
+    assert audit["samples"] == 50
+    assert audit["candidate_status"] == "validated_for_unseen_events"
+    assert audit["frozen_holdout_brier"] > audit["updated_holdout_brier"]
+    assert probability < 0.8
+    conn.close()
+
+
+def test_calibration_reports_same_quote_fee_aware_review_crossings(tmp_path):
+    conn = state.connect(tmp_path / "learning-decision-crossings.db")
+    arena = CompetitionArena(conn)
+    for index in range(40):
+        observed = (dt.datetime(2026, 9, 1, tzinfo=dt.UTC)
+                    + dt.timedelta(days=index))
+        conn.execute(
+            "INSERT INTO bot_competition_trades"
+            "(engine,ticker,side,contracts,entry_price,entry_fee,exit_price,exit_fee,realized_net,"
+            "strategy,event_ticker,fair_value_yes,market_result,opened_at,closed_at,status) "
+            "VALUES('champion_copy_a',?,'yes',1,0.5,0,1,0,0,'test_weak_edge',?,'0.4',"
+            "?,?,?,'closed')",
+            (f"CROSS-{index}", f"CROSS-EVENT-{index}",
+             "yes" if index % 5 < 3 else "no", observed.isoformat(),
+             (observed + dt.timedelta(minutes=1)).isoformat()),
+        )
+    conn.commit()
+    arena._candidates(
+        "champion_copy_a", market(), Book(bids=[(0.35, 20)], asks=[(0.36, 20)]),
+        [WeakEdge()], Context(), None, set(),
+    )
+    effect = arena._learning_decision_effects["champion_copy_a"]["test_weak_edge"]
+    assert effect["probability_updates"] > 0
+    assert effect["fee_aware_entry_review_crossings"] > 0
     conn.close()
 
 

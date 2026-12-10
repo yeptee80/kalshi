@@ -2111,6 +2111,9 @@ class ExecutionEngine:
                 "settled_predictions": score.get("settled_predictions"),
                 "resolved_learning_coverage": score.get("resolved_learning_coverage"),
                 "prediction_confidence_calibration": score.get("prediction_confidence_calibration"),
+                "strategy_probability_learning": score.get("strategy_probability_learning"),
+                "learning_decision_effects": score.get("learning_decision_effects"),
+                "learning_validation_method": score.get("learning_validation_method"),
                 "yes_evaluated": score.get("yes_opportunities_evaluated"),
                 "no_evaluated": score.get("no_opportunities_evaluated"),
                 "unique_markets": score.get("unique_markets_evaluated"),
@@ -2175,6 +2178,16 @@ class ExecutionEngine:
                 active_learning_strategies=sum(
                     bool(item.get("active")) for item in learning.values()
                 ),
+                shadow_model_validation=learning,
+                changed_fee_aware_entry_reviews=sum(
+                    int(item.get("fee_aware_entry_review_crossings", 0) or 0)
+                    for item in (score.get("learning_decision_effects") or {}).values()
+                ),
+                updated_probabilities_on_unseen_quotes=sum(
+                    int(item.get("probability_updates", 0) or 0)
+                    for item in (score.get("learning_decision_effects") or {}).values()
+                ),
+                candlestick_feature_effects=summary.get("candlestick_effects"),
                 learning_improvement_brier=score.get("learning_improvement_brier"),
                 win_loss_sizing_audit=score.get("win_loss_sizing_audit"),
                 daily_net=score.get("daily_net"),

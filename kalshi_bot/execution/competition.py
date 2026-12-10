@@ -517,6 +517,9 @@ class CompetitionArena:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
         self._settlement_retry_at: dict[str, float] = {}
+        # Ephemeral diagnostics for this run only. Model parameters and training
+        # rows remain derived from the persistent, event-deduplicated ledger.
+        self._learning_decision_effects: dict[str, dict[str, dict[str, int]]] = {}
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute(
             "INSERT OR IGNORE INTO bot_competition_accounts"
@@ -932,7 +935,10 @@ class CompetitionArena:
                       for row in history
                   ),
                   "validation_samples": len(validation),
-                  "active": False, "holdout_brier_gain": None}
+                  "active": False, "candidate_status": "insufficient_chronological_samples",
+                  "holdout_brier_gain": None, "frozen_holdout_brier": None,
+                  "updated_holdout_brier": None, "correction": 0.0,
+                  "applied_to_current_event": False}
         if n < 40 or split < 28 or len(validation) < 12:
             return probability, status
         train = history[:split]
@@ -948,13 +954,19 @@ class CompetitionArena:
             raw_brier += (raw - truth) ** 2
             corrected_brier += (corrected - truth) ** 2
         gain = (raw_brier - corrected_brier) / len(validation)
+        status["frozen_holdout_brier"] = raw_brier / len(validation)
+        status["updated_holdout_brier"] = corrected_brier / len(validation)
         status["holdout_brier_gain"] = gain
         if gain <= 0.005:
+            status["candidate_status"] = "rejected_holdout_brier_not_improved"
             return probability, status
-        status.update(active=True, correction=correction)
+        status.update(active=True, candidate_status="validated_for_unseen_events",
+                       correction=correction)
         current = str(event or "")
         if current and current in history_events:
+            status["candidate_status"] = "validated_but_blocked_same_event"
             return probability, status
+        status["applied_to_current_event"] = True
         return max(0.01, min(0.99, probability + correction)), status
 
     def _loss_streak(self, engine: str, strategy: str) -> int:
@@ -1366,18 +1378,22 @@ class CompetitionArena:
                         {**(market.meta.get("_paper_intelligence") or {}),
                          "strategy_probability": float(sig.fair_value)},
                     )
-                    fair, _ = self._calibrate_probability(
+                    raw_fair = float(sig.fair_value)
+                    fair, learning_status = self._calibrate_probability(
                         engine, sig.strategy,
                         str(market.meta.get("event_ticker") or market.ticker),
-                        float(sig.fair_value),
+                        raw_fair,
                     )
                 else:
                     probability = None
                     fair = float(sig.fair_value)
+                    raw_fair = fair
+                    learning_status = None
                 # Adaptive Intelligence owns a separately calibrated estimate;
                 # the model is a bounded vote, never a replacement for evidence.
                 if engine == "adaptive_intelligence" and probability is not None:
                     fair = 0.5 * fair + 0.5 * float(probability)
+                    raw_fair = 0.5 * raw_fair + 0.5 * float(probability)
                 # Strategy signals express a YES probability regardless of the
                 # requested side. Review both executable contracts so that a
                 # directional strategy cannot hide a better NO/YES alternative.
@@ -1401,6 +1417,50 @@ class CompetitionArena:
                         ),
                         fair, probability,
                     ))
+                    if use_learning and learning_status is not None:
+                        # Compare the frozen and updated estimates on this same
+                        # unseen quote using the exact entry-review gate (fees,
+                        # spread, depth, slippage and uncertainty included).
+                        # This is a counterfactual gate crossing, not a claim
+                        # that the full portfolio/risk selector changed action.
+                        model_for_review = (
+                            probability if (engine in EXPERIMENTAL_FUNDED_ENGINES
+                                            or engine == ORIGINAL_PROTECTED_BENCHMARK)
+                            else None
+                        )
+                        min_edge = 0.005 if engine == ORIGINAL_PROTECTED_BENCHMARK else 0.01
+                        review_flags = {
+                            "require_validated_model_for_expensive_contract": (
+                                engine in EXPERIMENTAL_FUNDED_ENGINES
+                                or engine == ORIGINAL_PROTECTED_BENCHMARK
+                            ),
+                            "require_validated_model_for_high_confidence": (
+                                engine in EXPERIMENTAL_FUNDED_ENGINES
+                                or engine == ORIGINAL_PROTECTED_BENCHMARK
+                            ),
+                        }
+                        frozen_review = review_candidate(
+                            side=side, strategy_yes_probability=raw_fair,
+                            model_yes_probability=model_for_review, book=book,
+                            requested_contracts=1.0, minimum_net_edge=min_edge,
+                            **review_flags,
+                        )
+                        updated_review = review_candidate(
+                            side=side, strategy_yes_probability=fair,
+                            model_yes_probability=model_for_review, book=book,
+                            requested_contracts=1.0, minimum_net_edge=min_edge,
+                            **review_flags,
+                        )
+                        effect = self._learning_decision_effects.setdefault(
+                            engine, {}).setdefault(str(sig.strategy),
+                            {"reviewed_unseen_sides": 0, "probability_updates": 0,
+                             "fee_aware_entry_review_crossings": 0},
+                        )
+                        effect["reviewed_unseen_sides"] += 1
+                        if abs(fair - raw_fair) > 1e-12:
+                            effect["probability_updates"] += 1
+                        if bool(frozen_review["allowed"]) != bool(updated_review["allowed"]):
+                            effect["fee_aware_entry_review_crossings"] += 1
         # Keep Adaptive's direct model candidate in independent research only.
         # Its former funded path was sports-specific; financial replacements
         # must accumulate shadow evidence before they can receive capital.
@@ -1440,7 +1500,10 @@ class CompetitionArena:
         history = sorted(rows, key=lambda row: (row[1], row[0]))
         split = int(math.floor(len(history) * 0.70))
         train, holdout = history[:split], history[split:]
-        result = {"samples": len(history), "validation_samples": len(holdout), "active": False}
+        result = {"samples": len(history), "validation_samples": len(holdout),
+                  "active": False, "candidate_status": "insufficient_chronological_samples",
+                  "frozen_holdout_brier": None, "updated_holdout_brier": None,
+                  "holdout_brier_gain": None, "correction": 0.0}
         if len(train) < 28 or len(holdout) < 12:
             return probability, result
         correction = max(-0.10, min(0.10, sum(
@@ -1454,10 +1517,17 @@ class CompetitionArena:
             raw_brier += (raw - truth) ** 2
             corrected_brier += (corrected - truth) ** 2
         gain = (raw_brier - corrected_brier) / len(holdout)
+        result["frozen_holdout_brier"] = round(raw_brier / len(holdout), 6)
+        result["updated_holdout_brier"] = round(corrected_brier / len(holdout), 6)
         result["holdout_brier_gain"] = round(gain, 6)
         if gain <= 0.005 or (event and any(str(row[0]) == event for row in history)):
+            result["candidate_status"] = (
+                "rejected_holdout_brier_not_improved" if gain <= 0.005
+                else "validated_but_blocked_same_event"
+            )
             return probability, result
-        result.update(active=True, correction=round(correction, 6))
+        result.update(active=True, candidate_status="validated_for_unseen_events",
+                      correction=round(correction, 6))
         return max(0.01, min(0.99, probability + correction)), result
 
     def _experiment_close_fill(self, quote: float, fee_basis: float = 1.0) -> tuple[float, float, float]:
@@ -2407,6 +2477,7 @@ class CompetitionArena:
             champion_strategies: list[Strategy], active_model: dict | None, *,
             engine_names: tuple[str, ...] = ENGINES) -> dict:
         """Mark existing positions, then simulate bounded, fee-aware new entries."""
+        self._learning_decision_effects = {}
         engine_names = tuple(engine for engine in engine_names if engine in ENGINES)
         closed = self._mark_and_close(states, books, engine_names)
         self._update_experiments(states, books, engine_names)
@@ -3033,6 +3104,11 @@ class CompetitionArena:
                 "performance_by_duration": by_duration,
                 "strategy_performance": strategy_results,
                 "strategy_probability_learning": probability_learning,
+                "learning_decision_effects": self._learning_decision_effects.get(engine, {}),
+                "learning_validation_method": (
+                    "frozen versus updated probability on chronological event-deduplicated holdout; "
+                    "no correction applied to an event already in learning history"
+                ),
                 "strategy_validation_results": {
                     name: {"closed_trades": value["closed"], "net_pnl_after_fees": value["net_pnl"],
                            "wins": value["wins"], "losses": value["losses"],
