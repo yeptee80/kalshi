@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 
 import httpx
@@ -10,8 +11,91 @@ from kalshi_bot.api.client import KalshiAPIError, KalshiClient
 from kalshi_bot.config import Settings
 from kalshi_bot.execution import state
 from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
-from kalshi_bot.execution.engine import ExecutionEngine
+from kalshi_bot.execution.engine import ExecutionEngine, _copy_b_market_number
 from kalshi_bot.execution.paper import PaperExecutor
+
+
+def test_copy_b_market_numeric_fields_reject_malformed_values_safely():
+    assert _copy_b_market_number("12.5") == 12.5
+    assert _copy_b_market_number({"unexpected": "shape"}) == 0.0
+    assert _copy_b_market_number([1, 2]) == 0.0
+    assert _copy_b_market_number(float("nan")) == 0.0
+    assert _copy_b_market_number(-3) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_copy_b_scanner_records_empty_catalog_without_failing(tmp_path):
+    conn = state.connect(tmp_path / "copy-b-empty-catalog.db")
+
+    class Client:
+        base_url = "paper"
+        request_stats = {"requests": 0, "rate_limited": 0, "retries": 0}
+
+    client = Client()
+    engine = ExecutionEngine(
+        Settings(_env_file=None, trading_mode="paper"), "paper", [], ["AUTO"],
+        client, PaperExecutor(client, conn, starting_cash=1000), conn=conn,
+    )
+    engine.discovery.market_cache.clear()
+
+    assert await engine._scan_champion_copy_b_once() == 0
+    metrics = json.loads(state.get_status(conn, "champion_copy_b_fast_scan"))
+    assert metrics["runs"] == 1
+    assert metrics["empty_catalog_scans"] == 1
+    assert metrics["target_interval_seconds"] == 30.0
+    assert metrics["paper_only"] is True
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_copy_b_scanner_ignores_malformed_market_numeric_metadata(monkeypatch, tmp_path):
+    conn = state.connect(tmp_path / "copy-b-malformed-metadata.db")
+
+    class Client:
+        base_url = "paper"
+        request_stats = {"requests": 0, "rate_limited": 0, "retries": 0}
+
+        async def get_orderbook(self, ticker, depth=20):
+            return {"orderbook_fp": {
+                "yes_dollars": [["0.35", "20"]],
+                "no_dollars": [["0.64", "20"]],
+            }}
+
+    client = Client()
+    engine = ExecutionEngine(
+        Settings(_env_file=None, trading_mode="paper"), "paper", [], ["AUTO"],
+        client, PaperExecutor(client, conn, starting_cash=1000), conn=conn,
+    )
+    ticker = "KXBTC15M-MALFORMED"
+    engine.discovery.market_cache[ticker] = {
+        "ticker": ticker, "series_ticker": "KXBTC15M",
+        "_paper_category": "Financials", "_paper_market_type": "15_minute",
+        "volume_fp": {"not": "numeric"}, "volume_24h_fp": ["bad"],
+        "open_interest_fp": ["bad"],
+    }
+    observed = {}
+
+    class Competition:
+        def run(self, markets, books, context, strategies, model, *, engine_names):
+            observed["market"] = markets[0]
+            observed["engine_names"] = engine_names
+            return {"engines": {"champion_copy_b": {"entries": 0, "signals": 0, "rejected": 0}}}
+
+    engine.competition = Competition()
+    monkeypatch.setattr("kalshi_bot.execution.engine._fresh_crypto_spot", lambda *args: (None, None))
+    monkeypatch.setattr("kalshi_bot.execution.engine.extract_market_features", lambda *args, **kwargs: {})
+    monkeypatch.setattr("kalshi_bot.execution.engine.predict_yes", lambda *args: None)
+
+    assert await engine._scan_champion_copy_b_once() == 0
+    assert observed["market"].volume == 0.0
+    assert observed["market"].open_interest == 0.0
+    assert observed["engine_names"] == ("champion_copy_b",)
+    metrics = json.loads(state.get_status(conn, "champion_copy_b_fast_scan"))
+    assert metrics["runs"] == 1
+    assert metrics["markets_evaluated"] == 1
+    assert metrics["target_interval_seconds"] == 30.0
+    assert metrics["paper_only"] is True
+    conn.close()
 
 
 @pytest.mark.asyncio
