@@ -1064,6 +1064,9 @@ class ExecutionEngine:
                 self._copy_b_scan_metrics, sort_keys=True,
             ))
             self.conn.commit()
+            log.info("Champion Copy B fast scan %s", json.dumps(
+                self._copy_b_scan_metrics, sort_keys=True, separators=(",", ":"),
+            ))
             return 0
         started = asyncio.get_running_loop().time()
         cpu_started = time.process_time()
@@ -1137,6 +1140,9 @@ class ExecutionEngine:
                 self._copy_b_scan_metrics, sort_keys=True,
             ))
             self.conn.commit()
+            log.info("Champion Copy B fast scan %s", json.dumps(
+                self._copy_b_scan_metrics, sort_keys=True, separators=(",", ":"),
+            ))
             return 0
 
         books: dict[str, Book] = {}
@@ -1222,6 +1228,9 @@ class ExecutionEngine:
                 self._copy_b_scan_metrics, sort_keys=True,
             ))
             self.conn.commit()
+            log.info("Champion Copy B fast scan %s", json.dumps(
+                self._copy_b_scan_metrics, sort_keys=True, separators=(",", ":"),
+            ))
             return quote_errors
         # Use the same fee, liquidity, probability, candlestick, loss-streak and
         # exposure checks as Copy B's regular competition pass.
