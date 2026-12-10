@@ -29,7 +29,6 @@ from kalshi_bot.api.client import KalshiAPIError, PROD_BASE, KalshiClient
 from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.backtest.runner import load_context
 from kalshi_bot.config import DB_PATH, Settings, get_settings
-from kalshi_bot.data.external.sports_reference import update_market_references
 from kalshi_bot.data.external.market_sources import refresh_public_market_sources
 from kalshi_bot.data.store import decode_market_payload, dollars
 from kalshi_bot.execution import state
@@ -75,9 +74,7 @@ CHAMPION_COPY_B_SCAN_MARKET_LIMIT = 12
 CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS = 15.0
 
 DEFAULT_SERIES = ["AUTO"]
-DEFAULT_STRATEGIES = [
-    "cross_market_candles", "sports_devig", "inplay_favorite",
-]
+DEFAULT_STRATEGIES = ["cross_market_candles"]
 HIGH_PRICE_ENTRY_THRESHOLD = 0.85
 HIGH_PRICE_MIN_EXPECTED_NET = 0.01
 HIGH_PRICE_MIN_RETURN_ON_RISK = 0.10
@@ -1387,8 +1384,8 @@ class ExecutionEngine:
         except Exception:
             log.exception("external public data refresh failed; continuing paper scan")
 
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(self._refresh_listed_combo_markets(), timeout=5.0)
+        # Keep resolving already-open listed combo positions, but stop refreshing
+        # combo listings now that new sports combinations are disabled.
         try:
             combo_settlements = await asyncio.wait_for(
                 settle_simulated_combos(self.conn, self.client), timeout=5.0,
@@ -1398,54 +1395,7 @@ class ExecutionEngine:
         except Exception:
             log.exception("paper combo outcome observation failed")
 
-        # Optional sportsbook data. Budgeted requests are public GETs only and
-        # are skipped unless the user supplies their own API key.
-        if self.settings.odds_api_key:
-            try:
-                odds_status = await asyncio.wait_for(update_market_references(
-                    self.conn, self.settings.odds_api_key, markets,
-                    daily_credit_limit=self.settings.sports_odds_daily_credits,
-                ), timeout=8.0)
-                log.info(
-                    "sportsbook refresh: status=%s reason=%s sports_market_candidates=%d sports_requested=%d api_calls=%d "
-                    "matched_markets=%d credits_used_today=%s daily_credit_limit=%d",
-                    "updated" if odds_status.get("updated") else "skipped",
-                    odds_status.get("reason", "completed"),
-                    odds_status.get("sports_market_candidates", 0),
-                    len(odds_status.get("sports", [])),
-                    len(odds_status.get("requests", [])),
-                    odds_status.get("matched_markets", 0),
-                    odds_status.get("credits_used", "unknown"),
-                    self.settings.sports_odds_daily_credits,
-                )
-                self.conn.execute(
-                    "INSERT INTO bot_external_source_health(source,checked_at,status,detail) VALUES(?,?,?,?) "
-                    "ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,status=excluded.status,detail=excluded.detail",
-                    ("the_odds_api", now.isoformat(), "ok" if odds_status.get("updated") else "skipped",
-                     str(odds_status.get("reason") or f"matched {odds_status.get('matched_markets', 0)} markets")[:180]),
-                )
-                self.conn.commit()
-            except httpx.HTTPStatusError as exc:
-                # Never log request URLs: The Odds API key is passed as a query parameter.
-                log.error("sportsbook reference request failed: HTTP %s; key value redacted", exc.response.status_code)
-                state.set_status(self.conn, "sports_odds_last_refresh", now.isoformat())
-                self.conn.execute(
-                    "INSERT INTO bot_external_source_health(source,checked_at,status,detail) VALUES(?,?,?,?) "
-                    "ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,status=excluded.status,detail=excluded.detail",
-                    ("the_odds_api", now.isoformat(), "error", f"HTTP {exc.response.status_code}; key value redacted"),
-                )
-                self.conn.commit()
-            except Exception as exc:
-                log.error("sportsbook reference refresh failed (%s); continuing paper scan; details redacted", type(exc).__name__)
-                state.set_status(self.conn, "sports_odds_last_refresh", now.isoformat())
-                self.conn.execute(
-                    "INSERT INTO bot_external_source_health(source,checked_at,status,detail) VALUES(?,?,?,?) "
-                    "ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,status=excluded.status,detail=excluded.detail",
-                    ("the_odds_api", now.isoformat(), "error", "Provider request failed; see engine log"),
-                )
-                self.conn.commit()
-        else:
-            log.info("sportsbook refresh skipped: ODDS_API_KEY is not configured in the running service environment")
+        log.info("sportsbook requests disabled; existing sports positions remain eligible for settlement")
 
         # Build market states from public orderbooks.
         books: dict[str, Book] = {}
@@ -1785,6 +1735,8 @@ class ExecutionEngine:
         # and validated strategy shrinkage. No probability is synthesized here.
         ranked_signals = []
         for market_state in states:
+            if _market_domain(market_state) == "sports":
+                continue
             book = books.get(market_state.ticker)
             if book is None:
                 continue
@@ -1997,6 +1949,8 @@ class ExecutionEngine:
 
             n_acted += int(acted)
         for market_state in states:
+            if _market_domain(market_state) == "sports":
+                continue
             book = books.get(market_state.ticker)
             if book is None:
                 continue

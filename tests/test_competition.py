@@ -423,7 +423,7 @@ def test_unfiltered_experiment_tests_rejected_signals_without_touching_bot_cash(
     conn.close()
 
 
-def test_champion_and_technical_research_sets_expand_without_changing_adaptive(tmp_path):
+def test_adaptive_is_financial_shadow_only_while_other_strategy_sets_stay_intact(tmp_path):
     sets = CompetitionArena.strategy_sets([PositiveEdge()])
     assert {item.name for item in sets["original_champion"]} >= {
         "test_positive_edge", "cross_market_candles", "perception_gap", "tail_seller",
@@ -431,12 +431,17 @@ def test_champion_and_technical_research_sets_expand_without_changing_adaptive(t
     assert {item.name for item in sets["technical_quant"]} >= {
         "cross_market_candles", "expiry_convergence", "long_horizon_carry", "theta_harvest",
     }
-    assert {item.name for item in sets["adaptive_intelligence"]} == {
-        "perception_gap", "sports_devig", "inplay_favorite",
+    assert sets["adaptive_intelligence"] == []
+    experimental = CompetitionArena.experimental_strategy_sets(sets)
+    assert {item.name for item in experimental["adaptive_intelligence"]} >= {
+        "cross_market_candles", "cumulative_momentum", "perception_gap",
+        "experiment_candlestick_reversal", "experiment_probability_model",
     }
+    assert not any("sports" in item.name or "inplay" in item.name
+                   for item in experimental["adaptive_intelligence"])
 
 
-def test_specialist_scopes_filter_new_entries_but_keep_shared_feed_and_master(tmp_path):
+def test_all_engines_reject_new_sports_entries_but_keep_shared_feed(tmp_path):
     conn = state.connect(tmp_path / "specialist-scopes.db")
     arena = CompetitionArena(conn)
     arena.strategy_sets = lambda champion: {engine: [PositiveEdge()] for engine in ENGINES}
@@ -458,15 +463,51 @@ def test_specialist_scopes_filter_new_entries_but_keep_shared_feed_and_master(tm
     )}
     assert ("original_champion", financial.ticker) in traded
     assert ("technical_quant", financial.ticker) in traded
-    assert ("adaptive_intelligence", sports.ticker) in traded
+    assert ("adaptive_intelligence", sports.ticker) not in traded
+    assert not any(ticker == sports.ticker for _, ticker in traded)
     assert ("original_champion", sports.ticker) not in traded
     assert ("technical_quant", sports.ticker) not in traded
-    assert ("adaptive_intelligence", financial.ticker) not in traded
+    assert ("adaptive_intelligence", financial.ticker) in traded
     assert report["shared_market_feed"]["unique_markets"] == 2
     assert report["engines"]["original_champion"]["out_of_scope_market_domains"]["sports"] == 1
     assert report["engines"]["technical_quant"]["out_of_scope_market_domains"]["sports"] == 1
-    assert report["engines"]["adaptive_intelligence"]["out_of_scope_market_domains"]["financial"] == 1
-    assert report["engines"]["master_brain"]["specialist_scope_markets"] == 2
+    assert report["engines"]["adaptive_intelligence"]["out_of_scope_market_domains"]["sports"] == 1
+    assert report["engines"]["master_brain"]["out_of_scope_market_domains"]["sports"] == 1
+    assert report["engines"]["master_brain"]["specialist_scope_markets"] == 1
+    conn.close()
+
+
+def test_sports_shutdown_still_officially_settles_existing_positions(tmp_path):
+    conn = state.connect(tmp_path / "sports-settlement-after-shutdown.db")
+    arena = CompetitionArena(conn)
+    sport = sports_market(result="yes")
+    book = Book(bids=[(0.40, 100)], asks=[(0.41, 100)])
+    for engine in ENGINES:
+        conn.execute(
+            "INSERT INTO bot_competition_trades"
+            "(engine,ticker,contract_name,side,contracts,entry_price,entry_fee,strategy,"
+            "event_ticker,fair_value_yes,opened_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (engine, sport.ticker, "existing sports position", "yes", 2, 0.40, 0.02,
+             "legacy_sports_strategy", sport.ticker, 0.7,
+             "2026-12-09T00:00:00+00:00", "open"),
+        )
+        conn.execute(
+            "UPDATE bot_competition_accounts SET cash=cash-0.82 WHERE engine=?", (engine,),
+        )
+    conn.commit()
+
+    arena.run([sport], {sport.ticker: book}, Context(), [], {})
+
+    rows = conn.execute(
+        "SELECT engine,status,market_result,close_reason,realized_net "
+        "FROM bot_competition_trades ORDER BY engine"
+    ).fetchall()
+    assert len(rows) == len(ENGINES)
+    assert all(row[1:4] == ("closed", "yes", "official_settlement") for row in rows)
+    assert all(row[4] == pytest.approx(1.18) for row in rows)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE status='open'"
+    ).fetchone()[0] == 0
     conn.close()
 
 
@@ -518,37 +559,26 @@ def test_shadow_exits_apply_fees_slippage_and_resolve_rejected_opportunities(tmp
     candidate = market()
     candidate.ts = candidate.ts.replace(minute=(candidate.ts.minute // 5) * 5,
                                        second=0, microsecond=0) + dt.timedelta(seconds=5)
-    sports = sports_market()
-    sports.ts = candidate.ts
     ticker = candidate.ticker
-    sports_ticker = sports.ticker
-    arena.run([candidate, sports], {
+    arena.run([candidate], {
         ticker: Book(bids=[(0.35, 10)], asks=[(0.36, 10)]),
-        sports_ticker: Book(bids=[(0.35, 10)], asks=[(0.36, 10)]),
     },
               Context(), [WeakEdge()], {})
 
     candidate.ts += dt.timedelta(minutes=1)
-    sports.ts += dt.timedelta(minutes=1)
-    arena.run([candidate, sports], {
+    arena.run([candidate], {
         ticker: Book(bids=[(0.70, 10)], asks=[(0.71, 10)]),
-        sports_ticker: Book(bids=[(0.70, 10)], asks=[(0.71, 10)]),
     },
               Context(), [WeakEdge()], {})
     candidate.ts += dt.timedelta(minutes=1)
-    sports.ts += dt.timedelta(minutes=1)
-    arena.run([candidate, sports], {
+    arena.run([candidate], {
         ticker: Book(bids=[(0.61, 10)], asks=[(0.62, 10)]),
-        sports_ticker: Book(bids=[(0.61, 10)], asks=[(0.62, 10)]),
     },
               Context(), [WeakEdge()], {})
     candidate.ts += dt.timedelta(minutes=1)
-    sports.ts += dt.timedelta(minutes=1)
     candidate.meta["result"] = "yes"
-    sports.meta["result"] = "yes"
-    report = arena.run([candidate, sports], {
+    report = arena.run([candidate], {
         ticker: Book(bids=[(0.61, 10)], asks=[(0.62, 10)]),
-        sports_ticker: Book(bids=[(0.61, 10)], asks=[(0.62, 10)]),
     },
                        Context(), [WeakEdge()], {})
 
@@ -631,50 +661,38 @@ def test_all_bot_exit_variants_share_shadow_path_and_record_reasons(tmp_path):
         "momentum_3": 0.02,
         "depth_imbalance": 0.0,
     }
-    sports = sports_market()
-    sports.ts = candidate.ts
-    sports.meta["_paper_intelligence"] = dict(candidate.meta["_paper_intelligence"])
     ticker = candidate.ticker
-    sports_ticker = sports.ticker
 
     def run_cycle(book):
-        arena.run([candidate, sports], {ticker: book, sports_ticker: book}, Context(), [], {})
+        arena.run([candidate], {ticker: book}, Context(), [], {})
 
     run_cycle(Book(bids=[(0.35, 20)], asks=[(0.36, 20)]))
 
     candidate.ts += dt.timedelta(minutes=1)
-    sports.ts += dt.timedelta(minutes=1)
     run_cycle(Book(bids=[(0.90, 20)], asks=[(0.91, 20)]))
     candidate.ts += dt.timedelta(minutes=1)
-    sports.ts += dt.timedelta(minutes=1)
     run_cycle(Book(bids=[(0.70, 20)], asks=[(0.71, 20)]))
     candidate.ts += dt.timedelta(minutes=1)
-    sports.ts += dt.timedelta(minutes=1)
     changed_features = {
         "active_model_yes_probability": 0.60,
         "candle_bearish_score": 0.85,
         "momentum_3": -0.04,
     }
     candidate.meta["_paper_intelligence"].update(changed_features)
-    sports.meta["_paper_intelligence"].update(changed_features)
     run_cycle(Book(bids=[(0.10, 20)], asks=[(0.11, 20)]))
     # The one-observation-later entry comparison uses the next five-minute
     # executable observation of this exact contract and event.
     candidate.ts += dt.timedelta(minutes=5)
-    sports.ts += dt.timedelta(minutes=5)
     run_cycle(Book(bids=[(0.55, 20)], asks=[(0.56, 20)]))
     candidate.ts += dt.timedelta(minutes=1)
-    sports.ts += dt.timedelta(minutes=1)
     candidate.meta["result"] = "yes"
-    sports.meta["result"] = "yes"
-    report = arena.run([candidate, sports], {
+    report = arena.run([candidate], {
         ticker: Book(bids=[(0.55, 20)], asks=[(0.56, 20)]),
-        sports_ticker: Book(bids=[(0.55, 20)], asks=[(0.56, 20)]),
     }, Context(), [], {})
 
     for engine in ENGINES:
-        engine_ticker = sports_ticker if engine == "adaptive_intelligence" else ticker
-        expected_category = "Sports" if engine == "adaptive_intelligence" else "Other"
+        engine_ticker = ticker
+        expected_category = "Other"
         rows = conn.execute(
             "SELECT side,entry_reason,entry_context_json,exit_variants_json,"
             "exit_observation_count,exit_hold_reasons_json,hold_net FROM bot_competition_experiments "
@@ -849,7 +867,7 @@ def test_technical_river_shadow_can_select_no_using_yes_probability(tmp_path, mo
     conn.close()
 
 
-def test_adaptive_nba_asymmetric_research_is_shadow_only_and_requires_reliable_data(tmp_path):
+def test_adaptive_stops_emitting_nba_sports_experiments(tmp_path):
     conn = state.connect(tmp_path / "champion-nba-shadow.db")
     arena = CompetitionArena(conn)
     before = {row[0]: row[1] for row in conn.execute(
@@ -884,11 +902,7 @@ def test_adaptive_nba_asymmetric_research_is_shadow_only_and_requires_reliable_d
         "SELECT ticker,side,strategy,entry_reason,entry_context_json FROM bot_competition_experiments "
         "WHERE engine='adaptive_intelligence' AND strategy LIKE 'experiment_adaptive_nba_%'"
     ).fetchall()
-    assert {row[2] for row in rows} == {
-        "experiment_adaptive_nba_low_yes", "experiment_adaptive_nba_high_no",
-    }
-    assert {row[0] for row in rows} == {yes.ticker, no.ticker}
-    assert all("post-cost edge=" in row[3] for row in rows)
+    assert rows == []
     after = {row[0]: row[1] for row in conn.execute(
         "SELECT engine,cash FROM bot_competition_accounts"
     )}
@@ -899,12 +913,12 @@ def test_adaptive_nba_asymmetric_research_is_shadow_only_and_requires_reliable_d
     assert conn.execute(
         "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine='original_champion'"
     ).fetchone()[0] == 0
-    assert report["engines"]["adaptive_intelligence"]["unfiltered_shadow_executable"] >= 2
+    assert report["engines"]["adaptive_intelligence"]["unfiltered_shadow_executable"] == 0
     assert report["engines"]["original_champion"]["out_of_scope_market_domains"]["sports"] == 3
     conn.close()
 
 
-def test_adaptive_researches_exactly_listed_sports_combos_with_55_supported_legs(tmp_path):
+def test_sports_combo_research_is_disabled_without_touching_existing_records(tmp_path):
     conn = state.connect(tmp_path / "champion-listed-combo-shadow.db")
     arena = CompetitionArena(conn)
     now = dt.datetime.now(dt.UTC)
@@ -943,13 +957,10 @@ def test_adaptive_researches_exactly_listed_sports_combos_with_55_supported_legs
         "SELECT side,entry_context_json FROM bot_competition_experiments "
         "WHERE engine='adaptive_intelligence' AND strategy='experiment_adaptive_sports_listed_combo'"
     ).fetchone()
-    assert row is not None and row[0] == "yes"
-    context = json.loads(row[1])["listed_combo_research"]
-    assert context["leg_count"] == 55
-    assert context["exceeds_25_legs"] is True
-    assert context["exact_listing_is_evidence_of_support"] is True
-    assert context["dependence_assumption"].startswith("distinct-event independence")
-    assert context["expected_net_per_contract_under_independence"] < 0
+    assert row is None
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE status='open'"
+    ).fetchone()[0] == 0
     after = {row[0]: row[1] for row in conn.execute(
         "SELECT engine,cash FROM bot_competition_accounts"
     )}
@@ -1148,7 +1159,7 @@ def test_adaptive_engine_uses_validated_model_when_specialist_feeds_are_empty(tm
         "technical_quant": [], "master_brain": [],
     }
     monkeypatch.setattr("kalshi_bot.execution.competition.predict_yes", lambda model, features: 0.8)
-    candidate = sports_market()
+    candidate = market()
     candidate.meta["_paper_intelligence"] = {"entry_allowed": True}
     book = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
 
@@ -1402,7 +1413,7 @@ def test_adaptive_sustained_loss_quarantine_is_isolated(tmp_path, monkeypatch):
         )
     conn.commit()
     assert arena._adaptive_loss_quarantine()["adaptive_model_edge"]["events"] == 20
-    candidate = sports_market()
+    candidate = market()
     candidate.meta["_paper_intelligence"] = {"entry_allowed": True}
     report = arena.run([candidate], {candidate.ticker: Book(bids=[(0.35, 100)], asks=[(0.36, 100)])},
                        Context(), [], {"validated": True})

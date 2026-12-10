@@ -671,9 +671,10 @@ class CompetitionArena:
             # paper records while inheriting the protected Champion's signals.
             "champion_copy_a": copy.deepcopy(original),
             "champion_copy_b": copy.deepcopy(original),
-            "adaptive_intelligence": instantiate((
-                "perception_gap", "sports_devig", "inplay_favorite",
-            )),
+            # Adaptive is now a financial-market research specialist. Candidate
+            # strategies remain shadow-only until independent validation clears
+            # the existing promotion gates.
+            "adaptive_intelligence": [],
             "technical_quant": instantiate((
                 "cross_market_candles", "cumulative_momentum", "expiry_convergence",
                 "perception_gap", "long_horizon_carry", "tail_seller", "theta_harvest",
@@ -702,15 +703,14 @@ class CompetitionArena:
         ) if name in STRATEGIES)
         adaptive = copy.deepcopy(filtered["adaptive_intelligence"])
         adaptive.extend(STRATEGIES[name]() for name in (
-            "sports_devig", "inplay_favorite",
+            "cross_market_candles", "cumulative_momentum", "expiry_convergence",
+            "perception_gap", "long_horizon_carry", "theta_harvest", "tail_seller",
         ) if name in STRATEGIES)
         result = {
             "original_champion": original + copy.deepcopy(common),
             "champion_copy_a": copy.deepcopy(original) + copy.deepcopy(common),
             "champion_copy_b": copy.deepcopy(original) + copy.deepcopy(common),
-            "adaptive_intelligence": adaptive + copy.deepcopy(common)
-            + [_AdaptiveNbaAsymmetricExperiment("yes"),
-               _AdaptiveNbaAsymmetricExperiment("no")],
+            "adaptive_intelligence": adaptive + copy.deepcopy(common),
             "technical_quant": technical + copy.deepcopy(common)
             + [_TechnicalQuantMemoryExperiment()],
             # Shadow observations let Master evaluate every candidate family
@@ -2404,8 +2404,8 @@ class CompetitionArena:
                             for name in (strategy.name,)})
             sets["master_brain"] = [STRATEGIES[name]() for name in names if name in STRATEGIES]
         unfiltered_sets = self.experimental_strategy_sets(sets)
-        adaptive_sports_combos = (self._adaptive_listed_sports_combos(states, books)
-                                  if "adaptive_intelligence" in engine_names else [])
+        # No new combo observations are created. Existing combo positions still
+        # pass through _mark_and_close above and can settle from official data.
         technical_memory = TechnicalQuantMemory(self.conn)
         technical_memory_report = (technical_memory.build(now_iso())
                                    if "technical_quant" in engine_names else {})
@@ -2457,9 +2457,10 @@ class CompetitionArena:
                 if book is None or market.meta.get("_paper_position_only"):
                     continue
                 domain = _market_domain(market)
-                if ((engine in {"original_champion", "champion_copy_a", "champion_copy_b",
-                               "technical_quant"} and domain != "financial")
-                        or (engine == "adaptive_intelligence" and domain != "sports")):
+                if (domain == "sports"
+                        or (engine in {"original_champion", "champion_copy_a", "champion_copy_b",
+                                       "technical_quant", "adaptive_intelligence"}
+                            and domain != "financial")):
                     summary[engine]["out_of_scope_market_domains"][domain] += 1
                     continue
                 summary[engine]["specialist_scope_markets"] += 1
@@ -2518,8 +2519,8 @@ class CompetitionArena:
                     )
                     research_market.meta["_paper_intelligence"] = research_features
                 elif engine == "adaptive_intelligence":
-                    # NBA asymmetric probes belong to Adaptive's sports-only
-                    # shadow research; Original's benchmark sees no sports.
+                    # Financial-only candidate features are isolated from the
+                    # shared market object while Adaptive research stays shadow.
                     research_market = copy.copy(market)
                     research_market.meta = dict(market.meta)
                     research_features = dict(market.meta.get("_paper_intelligence") or {})
@@ -2726,8 +2727,6 @@ class CompetitionArena:
                     summary[engine]["rejected"] += 1
                     summary[engine]["reason_counts"][reason] += 1
             paused_names = set(summary[engine]["paused_after_loss_streak"])
-            if engine == "adaptive_intelligence":
-                unfiltered_proposals.extend(adaptive_sports_combos)
             for market, book, sig, raw_fair in unfiltered_proposals:
                 decision = candidate_decisions.get((market.ticker, sig.side, sig.strategy))
                 if decision is None:
