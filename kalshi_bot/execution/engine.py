@@ -1095,7 +1095,9 @@ class ExecutionEngine:
         eligible.sort(key=lambda m: (
             not bool(m.get("_paper_newly_opened")),
             m.get("_paper_market_type") != "15_minute",
-            self.discovery._analysis_times.get(str(m.get("ticker") or ""), 0.0),
+            _copy_b_market_number(
+                self.discovery._analysis_times.get(str(m.get("ticker") or ""), 0.0)
+            ),
             -_copy_b_market_number(m.get("volume_fp") or m.get("volume")),
             str(m.get("ticker") or ""),
         ))

@@ -17,6 +17,7 @@ from kalshi_bot.execution.paper import PaperExecutor
 
 def test_copy_b_market_numeric_fields_reject_malformed_values_safely():
     assert _copy_b_market_number("12.5") == 12.5
+    assert _copy_b_market_number(None) == 0.0
     assert _copy_b_market_number({"unexpected": "shape"}) == 0.0
     assert _copy_b_market_number([1, 2]) == 0.0
     assert _copy_b_market_number(float("nan")) == 0.0
