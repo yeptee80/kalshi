@@ -1193,11 +1193,78 @@ def test_master_validation_requires_distinct_events_and_positive_later_holdout(t
         )
     conn.commit()
     assert "candidate" in arena._master_validated()
+    audit = arena._master_validation_audit()["strategies"]["candidate"]
+    assert audit["eligible"] is True
+    assert audit["training_events"] == 14
+    assert audit["holdout_events"] == 6
+    assert audit["failed_gates"] == []
 
     # Twenty contracts tied to one event still represent only one independent outcome.
     conn.execute("UPDATE bot_competition_trades SET event_ticker='E0'")
     conn.commit()
     assert "candidate" not in arena._master_validated()
+    audit = arena._master_validation_audit()["strategies"]["candidate"]
+    assert audit["eligible"] is False
+    assert "fewer_than_20_distinct_official_events" in audit["failed_gates"]
+    conn.close()
+
+
+def test_master_source_gate_audit_explains_holdout_and_never_counts_copies_as_same_engine(tmp_path):
+    conn = state.connect(tmp_path / "master-source-gate.db")
+    arena = CompetitionArena(conn)
+    for index in range(20):
+        conn.execute(
+            "INSERT INTO bot_competition_trades"
+            "(engine,ticker,side,contracts,entry_price,entry_fee,exit_price,exit_fee,realized_net,"
+            "strategy,category,duration_bucket,event_ticker,fair_value_yes,entry_market_yes,market_result,"
+            "opened_at,closed_at,close_reason,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'closed')",
+            ("technical_quant", f"SRC-{index}", "yes", 1, 0.5, 0.01, 1, 0, 0.49,
+             "source_candidate", "Test", "under_1h", f"SRC-EVENT-{index}", 0.9, 0.5, "yes",
+             f"2026-11-{(index % 28) + 1:02}T00:00:00+00:00",
+             f"2026-12-{index + 1:02}T00:01:00+00:00", "official_settlement"),
+        )
+    conn.commit()
+    audit = arena._master_source_validation_audit()
+    candidate = audit["source_families"]["technical_quant:source_candidate"]
+    assert candidate["distinct_events"] == 20
+    assert candidate["training_events"] == 14
+    assert candidate["holdout_events"] == 6
+    assert candidate["eligible"] is True
+    assert arena._master_source_weights()["source_candidate"]["technical_quant"]["events"] == 20
+
+    # Losses across the later holdout fail its net gate; the source
+    # audit names the reason while the existing thresholds remain unchanged.
+    conn.execute(
+        "UPDATE bot_competition_trades SET realized_net=-1 "
+        "WHERE ticker IN ('SRC-14','SRC-15','SRC-16','SRC-17','SRC-18','SRC-19')"
+    )
+    conn.commit()
+    audit = arena._master_source_validation_audit()
+    candidate = audit["source_families"]["technical_quant:source_candidate"]
+    assert candidate["eligible"] is False
+    assert "holdout_net_after_fees_not_positive" in candidate["failed_gates"]
+    assert "source_candidate" not in arena._master_source_weights()
+    conn.close()
+
+
+def test_master_validation_audit_handles_insufficient_empty_holdout(tmp_path):
+    conn = state.connect(tmp_path / "master-small-sample.db")
+    arena = CompetitionArena(conn)
+    conn.execute(
+        "INSERT INTO bot_competition_trades"
+        "(engine,ticker,side,contracts,entry_price,entry_fee,exit_price,exit_fee,realized_net,"
+        "strategy,category,duration_bucket,event_ticker,fair_value_yes,entry_market_yes,market_result,"
+        "opened_at,closed_at,close_reason,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'closed')",
+        ("technical_quant", "SMALL-1", "yes", 1, 0.5, 0.01, 1, 0, 0.49,
+         "small_sample", "Test", "under_1h", "SMALL-EVENT-1", 0.9, 0.5, "yes",
+         "2026-12-01T00:00:00+00:00", "2026-12-01T00:01:00+00:00",
+         "official_settlement"),
+    )
+    conn.commit()
+    report = arena._master_validation_audit()["strategies"]["small_sample"]
+    assert report["eligible"] is False
+    assert report["holdout_events"] == 0
+    assert "fewer_than_5_chronological_holdout_events" in report["failed_gates"]
     conn.close()
 
 

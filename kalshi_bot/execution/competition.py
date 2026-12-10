@@ -723,7 +723,14 @@ class CompetitionArena:
                               if not (strategy.name in seen or seen.add(strategy.name))]
         return result
 
-    def _master_validated(self) -> list[str]:
+    def _master_validation_audit(self) -> dict:
+        """Explain each strategy-family promotion decision without changing it.
+
+        Copies are deliberately omitted from promotion evidence. Their paper
+        outcomes can inform source-family research, but cannot add independent
+        events to the production gate. The chronological split and all legacy
+        acceptance conditions are kept identical to ``_master_validated``.
+        """
         rows = self.conn.execute(
             "SELECT strategy,COALESCE(NULLIF(event_ticker,''),ticker),closed_at,realized_net,"
             "fair_value_yes,entry_market_yes,market_result FROM bot_competition_trades "
@@ -736,17 +743,15 @@ class CompetitionArena:
             # One outcome per independent event prevents sibling contracts or
             # the same prediction in two accounts from inflating evidence.
             grouped.setdefault(str(row[0]), {}).setdefault(str(row[1]), row)
-        passed = []
+        audit = {}
         for strategy, events in grouped.items():
             sample = sorted(events.values(), key=lambda item: item[2])
-            if len(sample) < 20:
-                continue
             split = max(12, int(math.floor(len(sample) * 0.70)))
             train, holdout = sample[:split], sample[split:]
-            if len(holdout) < 5:
-                continue
 
             def score(items):
+                if not items:
+                    return 0.0, 1.0, 1.0
                 briers, market_briers, pnls = [], [], []
                 for item in items:
                     truth = 1.0 if item[6] == "yes" else 0.0
@@ -758,11 +763,119 @@ class CompetitionArena:
                 return (sum(pnls), sum(briers) / len(briers),
                         sum(market_briers) / len(market_briers) if market_briers else 1.0)
 
-            train_pnl, _, _ = score(train)
+            train_pnl, train_brier, train_market_brier = score(train)
             hold_pnl, model_brier, market_brier = score(holdout)
-            if train_pnl > 0 and hold_pnl > 0 and model_brier < market_brier:
-                passed.append(strategy)
-        return passed
+            failures = []
+            if len(sample) < 20:
+                failures.append("fewer_than_20_distinct_official_events")
+            if len(holdout) < 5:
+                failures.append("fewer_than_5_chronological_holdout_events")
+            if train_pnl <= 0:
+                failures.append("training_net_not_positive")
+            if hold_pnl <= 0:
+                failures.append("holdout_net_not_positive")
+            if model_brier >= market_brier:
+                failures.append("holdout_brier_does_not_beat_market")
+            audit[strategy] = {
+                "distinct_events": len(sample),
+                "training_events": len(train),
+                "holdout_events": len(holdout),
+                "training_net_after_fees": round(train_pnl, 6),
+                "holdout_net_after_fees": round(hold_pnl, 6),
+                "holdout_model_brier": round(model_brier, 6),
+                "holdout_market_brier": round(market_brier, 6),
+                "training_model_brier": round(train_brier, 6),
+                "training_market_brier": round(train_market_brier, 6),
+                "eligible": not failures,
+                "failed_gates": failures,
+            }
+        validated = sorted(name for name, result in audit.items() if result["eligible"])
+        return {
+            "source_engines": ["original_champion", "adaptive_intelligence", "technical_quant"],
+            "copy_engines_excluded_from_promotion_evidence": [
+                "champion_copy_a", "champion_copy_b"],
+            "deduplication": "one earliest official outcome per strategy and event",
+            "split": "chronological 70/30; training split retains minimum 12 events",
+            "minimum_distinct_events": 20,
+            "requirements": [
+                "positive training and holdout net after fees",
+                "holdout probability Brier score below market Brier score",
+            ],
+            "strategies": audit,
+            "validated_strategies": validated,
+        }
+
+    def _master_validated(self) -> list[str]:
+        return self._master_validation_audit()["validated_strategies"]
+
+    def _master_source_validation_audit(self) -> dict:
+        """Explain the stricter source-family gate used for Master shadow votes."""
+        rows = self.conn.execute(
+            "SELECT engine,strategy,COALESCE(NULLIF(event_ticker,''),ticker),"
+            "closed_at,realized_net,fair_value_yes,entry_market_yes,market_result "
+            "FROM bot_competition_trades WHERE engine<> 'master_brain' "
+            "AND status='closed' AND market_result IN ('yes','no') "
+            "AND entry_market_yes IS NOT NULL ORDER BY closed_at,id"
+        ).fetchall()
+        groups = {}
+        for row in rows:
+            groups.setdefault((row[0], row[1]), {}).setdefault(row[2], row)
+        audit = {}
+        for (engine, strategy), events in groups.items():
+            sample = list(events.values())
+            split = len(sample) * 7 // 10
+            train, holdout = sample[:split], sample[split:]
+            def metrics(part):
+                if not part:
+                    return 0.0, 0.0
+                gain = sum((float(row[6]) - (row[7] == 'yes')) ** 2 -
+                           (float(row[5]) - (row[7] == 'yes')) ** 2
+                           for row in part) / len(part)
+                return sum(float(row[4] or 0.0) for row in part), gain
+            train_net, train_gain = metrics(train)
+            holdout_net, holdout_gain = metrics(holdout)
+            failed = []
+            if len(train) < 14:
+                failed.append("fewer_than_14_training_events")
+            if len(holdout) < 6:
+                failed.append("fewer_than_6_chronological_holdout_events")
+            if train_net <= 0:
+                failed.append("training_net_after_fees_not_positive")
+            if holdout_net <= 0:
+                failed.append("holdout_net_after_fees_not_positive")
+            if train_gain <= 0:
+                failed.append("training_brier_does_not_beat_market")
+            if holdout_gain <= 0:
+                failed.append("holdout_brier_does_not_beat_market")
+            audit[f"{engine}:{strategy}"] = {
+                "engine": engine, "strategy": strategy,
+                "distinct_events": len(sample),
+                "training_events": len(train), "holdout_events": len(holdout),
+                "training_net_after_fees": round(train_net, 6),
+                "holdout_net_after_fees": round(holdout_net, 6),
+                "training_brier_gain_vs_market": round(train_gain, 6),
+                "holdout_brier_gain_vs_market": round(holdout_gain, 6),
+                "eligible": not failed, "failed_gates": failed,
+            }
+        validated = {}
+        for item in audit.values():
+            if item["eligible"]:
+                validated.setdefault(item["strategy"], {})[item["engine"]] = {
+                    "events": item["distinct_events"],
+                    "holdout_net": item["holdout_net_after_fees"],
+                    "holdout_brier_gain": item["holdout_brier_gain_vs_market"],
+                }
+        return {
+            "deduplication": "one earliest closed resolved trade per engine, strategy and event",
+            "chronological_split": "70/30",
+            "requirements": [
+                "at least 14 training and 6 holdout events",
+                "positive training and holdout net after fees",
+                "model Brier beats market in both windows",
+            ],
+            "source_families": audit,
+            "validated_source_families": validated,
+        }
 
     def _calibrate_probability(self, engine: str, strategy: str, event: str,
                                probability: float) -> tuple[float, dict]:
@@ -2247,34 +2360,7 @@ class CompetitionArena:
 
     def _master_source_weights(self) -> dict:
         """Use only resolved, event-deduplicated competitor evidence."""
-        rows = self.conn.execute(
-            "SELECT engine,strategy,COALESCE(NULLIF(event_ticker,''),ticker),"
-            "closed_at,realized_net,fair_value_yes,entry_market_yes,market_result "
-            "FROM bot_competition_trades WHERE engine<> 'master_brain' "
-            "AND status='closed' AND market_result IN ('yes','no') "
-            "AND entry_market_yes IS NOT NULL ORDER BY closed_at,id"
-        ).fetchall()
-        groups = {}
-        for row in rows:
-            groups.setdefault((row[0],row[1]), {}).setdefault(row[2],row)
-        result = {}
-        for (engine,strategy), events in groups.items():
-            sample = list(events.values())
-            split = len(sample)*7//10
-            train, test = sample[:split], sample[split:]
-            if len(train)<14 or len(test)<6:
-                continue
-            def metrics(part):
-                gain = sum((r[6]-(r[7]=='yes'))**2 -
-                           (r[5]-(r[7]=='yes'))**2 for r in part)/len(part)
-                return sum(r[4] for r in part), gain
-            train_net, train_gain = metrics(train)
-            test_net, test_gain = metrics(test)
-            if min(train_net,test_net,train_gain,test_gain)>0:
-                result.setdefault(strategy,{})[engine] = {
-                    "events":len(sample),"holdout_net":round(test_net,4),
-                    "holdout_brier_gain":round(test_gain,6)}
-        return result
+        return self._master_source_validation_audit()["validated_source_families"]
 
     def _master_consensus_shadow(self, market, book, proposals, weights):
         """One vote per strategy family, never per correlated account."""
@@ -2323,8 +2409,12 @@ class CompetitionArena:
         technical_memory = TechnicalQuantMemory(self.conn)
         technical_memory_report = (technical_memory.build(now_iso())
                                    if "technical_quant" in engine_names else {})
-        approved_master = set(self._master_validated())
-        master_weights = self._master_source_weights() if "master_brain" in engine_names else {}
+        master_validation_audit = (
+            self._master_validation_audit() if "master_brain" in engine_names else {})
+        master_source_validation_audit = (
+            self._master_source_validation_audit() if "master_brain" in engine_names else {})
+        approved_master = set(master_validation_audit.get("validated_strategies", []))
+        master_weights = master_source_validation_audit.get("validated_source_families", {})
         if "adaptive_intelligence" in engine_names:
             backfilled = self._adaptive_backfill_learning_labels()
             if backfilled:
@@ -2661,9 +2751,16 @@ class CompetitionArena:
             )
         self.conn.commit()
         if "master_brain" in engine_names and len(engine_names) > 1:
+            log.info("MASTER VALIDATION AUDIT %s", json.dumps(
+                master_validation_audit, sort_keys=True, separators=(",", ":")))
+            log.info("MASTER SOURCE GATE AUDIT %s", json.dumps(
+                master_source_validation_audit, sort_keys=True, separators=(",", ":")))
             log.info("MASTER CONSENSUS AUDIT %s", json.dumps({
                 "paper_only":True,"activation":"shadow_only",
                 "validated_source_families":master_weights,
+                "consensus_generation_status": (
+                    "no_source_families_passed_validation"
+                    if not master_weights else "source_family_consensus_observed_in_shadow"),
                 "shadow_validation":self._copy_a_reward_audit("master_brain", consensus=True)["variants"],
             },sort_keys=True,separators=(",",":")))
         if "adaptive_intelligence" in engine_names and len(engine_names) > 1:
@@ -2678,6 +2775,8 @@ class CompetitionArena:
         return {"status": "running", "paper_only": True, "closed": closed["closed"],
                 "master_validated_strategies": sorted(approved_master),
                 "master_status": "active" if approved_master else "research_hold_insufficient_validation",
+                "master_validation_audit": master_validation_audit,
+                "master_source_validation_audit": master_source_validation_audit,
                 "engines": {name: {**item,
                                    "reason_counts": dict(item["reason_counts"]),
                                    "out_of_scope_market_domains": dict(
