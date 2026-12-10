@@ -136,6 +136,62 @@ async def test_copy_b_scanner_ignores_malformed_market_numeric_metadata(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_competition_fast_scanner_reuses_underlying_analysis_per_asset(monkeypatch, tmp_path):
+    conn = state.connect(tmp_path / "asset-cache-fast-scan.db")
+
+    class Client:
+        base_url = "paper"
+        request_stats = {"requests": 0, "rate_limited": 0, "retries": 0}
+
+        async def get_orderbook(self, ticker, depth=20):
+            return {"orderbook_fp": {
+                "yes_dollars": [["0.35", "20"]],
+                "no_dollars": [["0.64", "20"]],
+            }}
+
+    client = Client()
+    engine = ExecutionEngine(
+        Settings(_env_file=None, trading_mode="paper"), "paper", [], ["AUTO"],
+        client, PaperExecutor(client, conn, starting_cash=1000), conn=conn,
+    )
+    for suffix in ("A", "B"):
+        ticker = f"KXBTC15M-CACHE-{suffix}"
+        engine.discovery.market_cache[ticker] = {
+            "ticker": ticker, "series_ticker": "KXBTC15M",
+            "_paper_category": "Crypto", "_paper_market_type": "15_minute",
+            "volume_fp": "20",
+        }
+
+    calls = {"candles": 0, "spot": 0, "analysis": 0}
+    def candles(*args, **kwargs):
+        calls["candles"] += 1
+        return []
+    def spot(*args, **kwargs):
+        calls["spot"] += 1
+        return 100.0
+    def analysis(*args, **kwargs):
+        calls["analysis"] += 1
+        return {}
+    monkeypatch.setattr("kalshi_bot.execution.engine._historical_crypto_candles", candles)
+    monkeypatch.setattr("kalshi_bot.execution.engine._fresh_crypto_spot_for_asset", spot)
+    monkeypatch.setattr("kalshi_bot.execution.engine.analyze_candles", analysis)
+    monkeypatch.setattr("kalshi_bot.execution.engine.extract_market_features", lambda *a, **k: {})
+    monkeypatch.setattr("kalshi_bot.execution.engine.predict_yes", lambda *a: None)
+
+    class Competition:
+        def run(self, *args, engine_names, **kwargs):
+            return {"engines": {engine_names[0]: {"entries": 0, "signals": 0, "rejected": 0}}}
+    engine.competition = Competition()
+
+    assert await engine._scan_champion_copy_b_once() == 0
+    assert calls == {"candles": 1, "spot": 1, "analysis": 1}
+    metrics = json.loads(state.get_status(conn, "champion_copy_b_fast_scan"))
+    assert metrics["underlying_assets_refreshed"] == 1
+    assert metrics["underlying_asset_cache_hits"] == 1
+    conn.close()
+
+
+@pytest.mark.asyncio
 async def test_429_retries_honor_shared_backoff_and_recover():
     calls = 0
 

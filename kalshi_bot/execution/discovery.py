@@ -2,7 +2,8 @@
 
 The execution loop reads this cache without awaiting a catalog scan. Discovery
 refreshes the highest-priority 15-minute series first, then rotates through
-sports series and one page of the broad market catalog at a time.
+the broad market catalog. Sports contracts are excluded from new discovery;
+held contracts remain available through the position-only execution lane.
 """
 
 from __future__ import annotations
@@ -205,6 +206,10 @@ class IncrementalMarketDiscovery:
         for row in rows:
             try:
                 market = decode_market_payload(row["raw"])
+                ticker = str(market.get("ticker") or "")
+                if self._is_sports_market(market) and not self._is_open_position(ticker):
+                    self._deactivate_sports_scan_row(ticker)
+                    continue
                 market, reason = self._prepare_market(market)
                 ticker = str(market.get("ticker") or "") if market else ""
                 if not ticker:
@@ -218,6 +223,29 @@ class IncrementalMarketDiscovery:
                 continue
         self.report["cache_markets"] = len(self.market_cache)
         return loaded
+
+    def _is_sports_market(self, market: dict) -> bool:
+        ticker = str(market.get("ticker") or "")
+        series_ticker = str(market.get("series_ticker") or ticker.split("-", 1)[0])
+        series = self._series.get(series_ticker, {})
+        category = str(series.get("category") or market.get("_paper_category")
+                       or market.get("category") or "").strip().lower()
+        return (
+            category in {"sport", "sports"}
+            or series_ticker.upper().startswith(SPORTS_SERIES_PREFIXES)
+            or sports_market_kind(market, series) is not None
+        )
+
+    def _deactivate_sports_scan_row(self, ticker: str) -> None:
+        if not ticker:
+            return
+        try:
+            self.conn.execute(
+                "UPDATE bot_market_scan_state SET active=0,rejection_reason='sports_entries_disabled',"
+                "updated_at=? WHERE ticker=?", (time.time(), ticker),
+            )
+        except Exception:
+            pass
 
     def _load_analysis_times(self) -> None:
         try:
@@ -333,21 +361,19 @@ class IncrementalMarketDiscovery:
             if isinstance(row, dict) and row.get("ticker")
         }
         short = set(REQUIRED_FIFTEEN_MINUTE_SERIES)
-        sports = set()
         for ticker, row in self._series.items():
             if is_fifteen_minute_series(row):
                 short.add(ticker)
-            category = str(row.get("category") or "").lower()
-            if category == "sports" or ticker.upper().startswith(SPORTS_SERIES_PREFIXES):
-                sports.add(ticker)
         short.update(self._additional_series)
         self._short_series = sorted(short)
-        self._sports_series = sorted(sports)
+        # Existing sports positions remain monitored through the required
+        # position lane; sports are not scanned for new opportunities.
+        self._sports_series = []
         self._last_catalog_refresh = time.monotonic()
         self._catalog_retry_at = 0.0
         self._catalog_failures = 0
         self.report["short_series"] = len(self._short_series)
-        self.report["sports_series"] = len(self._sports_series)
+        self.report["sports_series"] = 0
         self.report["malformed_series_rows"] = malformed
         self.report.pop("catalog_error", None)
 
@@ -431,6 +457,15 @@ class IncrementalMarketDiscovery:
             if ticker:
                 self._iteration_seen_tickers.add(ticker)
             candidate = dict(raw)
+            if self._is_sports_market(candidate) and not self._is_open_position(ticker):
+                counts["sports_disabled"] += 1
+                self.market_cache.pop(ticker, None)
+                self._seen_at.pop(ticker, None)
+                self._analysis_times.pop(ticker, None)
+                self._deactivate_sports_scan_row(ticker)
+                # Do not cache, announce, persist, or promote sports discovery
+                # rows. Existing positions are loaded from durable state below.
+                continue
             market, reason = self._prepare_market(candidate)
             counts[reason] += 1
             if ticker:
@@ -748,7 +783,6 @@ class IncrementalMarketDiscovery:
                                                     "market series catalog refresh failed; continuing priority scans",
                                                     exc_info=True)
                 counts.update(await self._scan_priority())
-                counts.update(await self._scan_sports_rotation())
                 counts.update(await self._scan_global_page())
                 counts.update(await self._scan_global_upcoming())
             except asyncio.CancelledError:
@@ -803,8 +837,9 @@ class IncrementalMarketDiscovery:
                 "total_discovered_last_iteration": len(self._iteration_seen_tickers),
                 "filtered_last_iteration": sum(counts[key] for key in (
                     "upcoming", "unsupported_market_type", "not_open", "expired",
-                    "missing_ticker", "malformed_market_row",
+                    "missing_ticker", "malformed_market_row", "sports_disabled",
                 )),
+                "sports_disabled_last_iteration": counts["sports_disabled"],
                 "eligible_last_iteration": len(self._iteration_eligible_tickers),
                 "upcoming_last_iteration": len(self._iteration_upcoming_tickers),
                 "upcoming_watchlist_count": upcoming_count,

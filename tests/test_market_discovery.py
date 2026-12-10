@@ -231,9 +231,42 @@ async def test_incremental_scan_report_counts_unique_tickers_across_lanes(tmp_pa
 
     await discovery.run(stop)
 
-    assert discovery.report["rows_seen_last_iteration"] == 4
+    assert discovery.report["rows_seen_last_iteration"] == 3
     assert discovery.report["unique_discovered_last_iteration"] == 1
     assert discovery.report["eligible_last_iteration"] == 1
+    conn.close()
+
+
+def test_new_sports_markets_are_filtered_but_held_sports_positions_remain_monitored(tmp_path):
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "sports-discovery-disabled.db")
+
+    class Client:
+        pass
+
+    discovery = IncrementalMarketDiscovery(Client(), conn)
+    discovery._series["KXNFLGAME"] = {"ticker": "KXNFLGAME", "category": "Sports"}
+    sports = market("KXNFLGAME-EXAMPLE", "Football game winner") | {
+        "series_ticker": "KXNFLGAME", "category": "Sports",
+    }
+
+    counts = discovery._ingest([sports])
+    assert counts["sports_disabled"] == 1
+    assert sports["ticker"] not in discovery.market_cache
+    assert conn.execute("SELECT 1 FROM markets WHERE ticker=?", (sports["ticker"],)).fetchone() is None
+    assert conn.execute("SELECT 1 FROM bot_upcoming_markets WHERE ticker=?", (sports["ticker"],)).fetchone() is None
+
+    conn.execute(
+        "INSERT INTO bot_positions(ticker,mode,contracts,avg_price,strategy,updated_at) "
+        "VALUES(?,?,?,?,?,?)",
+        (sports["ticker"], "paper", 2, 0.5, "legacy_sports_position", dt.datetime.now(dt.UTC).isoformat()),
+    )
+    conn.commit()
+    counts = discovery._ingest([sports])
+    assert counts["eligible"] == 1
+    assert sports["ticker"] in discovery.market_cache
+    assert discovery.cycle_batch({sports["ticker"]}, limit=1)[0]["ticker"] == sports["ticker"]
     conn.close()
 
 

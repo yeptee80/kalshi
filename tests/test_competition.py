@@ -1373,6 +1373,47 @@ def test_master_validation_requires_distinct_events_and_positive_later_holdout(t
     conn.close()
 
 
+def test_master_audits_six_competitors_but_deduplicates_shared_events(tmp_path):
+    conn = state.connect(tmp_path / "master-six-bot-dedup.db")
+    arena = CompetitionArena(conn)
+    engines = (
+        "original_champion", "champion_copy_a", "champion_copy_b",
+        "adaptive_intelligence", "technical_quant", "aggressive_champion",
+    )
+    for index in range(20):
+        common = (
+            f"SHARED-{index}", "yes", 1, 0.5, 0.01, 1, 0, 0.49,
+            "all_six_candidate", "Test", "under_1h", f"SHARED-EVENT-{index}",
+            0.9, 0.5, "yes", f"2026-11-{(index % 28) + 1:02}T00:00:00+00:00",
+            f"2026-12-{index + 1:02}T00:01:00+00:00", "official_settlement",
+        )
+        for engine in engines:
+            conn.execute(
+                "INSERT INTO bot_competition_trades"
+                "(engine,ticker,side,contracts,entry_price,entry_fee,exit_price,exit_fee,realized_net,"
+                "strategy,category,duration_bucket,event_ticker,fair_value_yes,entry_market_yes,market_result,"
+                "opened_at,closed_at,close_reason,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'closed')",
+                (engine, *common),
+            )
+    conn.commit()
+
+    audit = arena._master_validation_audit()
+    assert audit["source_engines"] == list(engines)
+    candidate = audit["strategies"]["all_six_candidate"]
+    assert candidate["distinct_events"] == 20
+    assert candidate["resolved_trade_rows_before_event_dedup"] == 120
+    assert candidate["correlated_rows_excluded"] == 100
+    assert candidate["training_events"] == 14
+    assert candidate["holdout_events"] == 6
+    # The source-family report still evaluates each competitor separately;
+    # consensus consumes a strategy family only once.
+    source = arena._master_source_validation_audit()
+    assert source["source_engines"] == list(engines)
+    assert set(source["engine_resolved_event_rows"]) == set(engines)
+    assert source["cross_engine_correlated_event_duplicates"] == 100
+    conn.close()
+
+
 def test_master_source_gate_audit_explains_holdout_and_never_counts_copies_as_same_engine(tmp_path):
     conn = state.connect(tmp_path / "master-source-gate.db")
     arena = CompetitionArena(conn)

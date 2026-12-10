@@ -736,24 +736,30 @@ class CompetitionArena:
         return result
 
     def _master_validation_audit(self) -> dict:
-        """Explain each strategy-family promotion decision without changing it.
+        """Evaluate all six competitors with one sample per strategy/event.
 
-        Copies are deliberately omitted from promotion evidence. Their paper
-        outcomes can inform source-family research, but cannot add independent
-        events to the production gate. The chronological split and all legacy
-        acceptance conditions are kept identical to ``_master_validated``.
+        Multiple accounts can act on the same event. Those records remain
+        visible in the audit, but only the earliest resolved observation enters
+        the pooled promotion sample. Existing chronological gates are intact.
         """
+        source_engines = (
+            "original_champion", "champion_copy_a", "champion_copy_b",
+            "adaptive_intelligence", "technical_quant", "aggressive_champion",
+        )
+        slots = ",".join("?" for _ in source_engines)
         rows = self.conn.execute(
             "SELECT strategy,COALESCE(NULLIF(event_ticker,''),ticker),closed_at,realized_net,"
             "fair_value_yes,entry_market_yes,market_result FROM bot_competition_trades "
-            "WHERE status='closed' AND market_result IN ('yes','no') AND engine IN (?,?,?) "
+            f"WHERE status='closed' AND market_result IN ('yes','no') AND engine IN ({slots}) "
             "ORDER BY closed_at,id",
-            ("original_champion", "adaptive_intelligence", "technical_quant"),
+            source_engines,
         ).fetchall()
         grouped: dict[str, dict[str, tuple]] = {}
+        rows_by_strategy: dict[str, int] = Counter()
         for row in rows:
+            rows_by_strategy[str(row[0])] += 1
             # One outcome per independent event prevents sibling contracts or
-            # the same prediction in two accounts from inflating evidence.
+            # correlated accounts from inflating evidence.
             grouped.setdefault(str(row[0]), {}).setdefault(str(row[1]), row)
         audit = {}
         for strategy, events in grouped.items():
@@ -790,6 +796,8 @@ class CompetitionArena:
                 failures.append("holdout_brier_does_not_beat_market")
             audit[strategy] = {
                 "distinct_events": len(sample),
+                "resolved_trade_rows_before_event_dedup": rows_by_strategy[strategy],
+                "correlated_rows_excluded": rows_by_strategy[strategy] - len(sample),
                 "training_events": len(train),
                 "holdout_events": len(holdout),
                 "training_net_after_fees": round(train_pnl, 6),
@@ -803,10 +811,8 @@ class CompetitionArena:
             }
         validated = sorted(name for name, result in audit.items() if result["eligible"])
         return {
-            "source_engines": ["original_champion", "adaptive_intelligence", "technical_quant"],
-            "copy_engines_excluded_from_promotion_evidence": [
-                "champion_copy_a", "champion_copy_b"],
-            "deduplication": "one earliest official outcome per strategy and event",
+            "source_engines": list(source_engines),
+            "deduplication": "one earliest official outcome per strategy and event across all six competitors",
             "split": "chronological 70/30; training split retains minimum 12 events",
             "minimum_distinct_events": 20,
             "requirements": [
@@ -822,16 +828,25 @@ class CompetitionArena:
 
     def _master_source_validation_audit(self) -> dict:
         """Explain the stricter source-family gate used for Master shadow votes."""
+        source_engines = (
+            "original_champion", "champion_copy_a", "champion_copy_b",
+            "adaptive_intelligence", "technical_quant", "aggressive_champion",
+        )
+        slots = ",".join("?" for _ in source_engines)
         rows = self.conn.execute(
             "SELECT engine,strategy,COALESCE(NULLIF(event_ticker,''),ticker),"
             "closed_at,realized_net,fair_value_yes,entry_market_yes,market_result "
-            "FROM bot_competition_trades WHERE engine<> 'master_brain' "
+            f"FROM bot_competition_trades WHERE engine IN ({slots}) "
             "AND status='closed' AND market_result IN ('yes','no') "
-            "AND entry_market_yes IS NOT NULL ORDER BY closed_at,id"
+            "AND entry_market_yes IS NOT NULL ORDER BY closed_at,id", source_engines,
         ).fetchall()
         groups = {}
+        engine_event_counts = Counter()
+        correlated_event_engines: dict[tuple[str, str], set[str]] = {}
         for row in rows:
             groups.setdefault((row[0], row[1]), {}).setdefault(row[2], row)
+            engine_event_counts[row[0]] += 1
+            correlated_event_engines.setdefault((row[1], row[2]), set()).add(row[0])
         audit = {}
         for (engine, strategy), events in groups.items():
             sample = list(events.values())
@@ -878,6 +893,14 @@ class CompetitionArena:
                     "holdout_brier_gain": item["holdout_brier_gain_vs_market"],
                 }
         return {
+            "source_engines": list(source_engines),
+            "engine_resolved_event_rows": {
+                engine: engine_event_counts[engine] for engine in source_engines
+            },
+            "cross_engine_correlated_event_duplicates": sum(
+                len(engines) - 1 for engines in correlated_event_engines.values()
+                if len(engines) > 1
+            ),
             "deduplication": "one earliest closed resolved trade per engine, strategy and event",
             "chronological_split": "70/30",
             "requirements": [

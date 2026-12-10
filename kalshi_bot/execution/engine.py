@@ -202,9 +202,15 @@ def _refresh_accounting_gate(conn: sqlite3.Connection, cash: float) -> dict:
 
 
 def _fresh_crypto_spot(conn: sqlite3.Connection, market: dict, now_ts: int) -> tuple[str | None, float | None]:
+    asset = _crypto_asset_for_market(market)
+    if not asset:
+        return None, None
+    return asset, _fresh_crypto_spot_for_asset(conn, asset, now_ts)
+
+
+def _crypto_asset_for_market(market: dict) -> str | None:
     text = " ".join(str(market.get(key) or "") for key in ("ticker", "title", "subtitle", "yes_sub_title")).lower()
     ticker_text = " ".join(str(market.get(key) or "") for key in ("ticker", "series_ticker")).upper()
-    asset = None
     asset_aliases = {
         "BTC": ("bitcoin", "btc"), "ETH": ("ethereum", "eth"),
         "SOL": ("solana", "sol"), "ZEC": ("zcash", "zec"),
@@ -217,10 +223,12 @@ def _fresh_crypto_spot(conn: sqlite3.Connection, market: dict, now_ts: int) -> t
                          for alias in aliases if len(alias) <= 4)
         compact_ticker = f"KX{symbol}" in ticker_text
         if named or standalone or compact_ticker:
-            asset = symbol
-            break
-    if not asset:
-        return None, None
+            return symbol
+    return None
+
+
+def _fresh_crypto_spot_for_asset(conn: sqlite3.Connection, asset: str,
+                                 now_ts: int) -> float | None:
     rows = conn.execute(
         "SELECT source,close,candle_ts FROM bot_external_candles WHERE asset=? AND candle_ts>=? "
         "AND candle_ts<=? ORDER BY candle_ts DESC", (asset, now_ts - 180, now_ts + 2),
@@ -229,8 +237,8 @@ def _fresh_crypto_spot(conn: sqlite3.Connection, market: dict, now_ts: int) -> t
     for row in rows:
         latest_by_source.setdefault(row["source"], float(row["close"]))
     if len(latest_by_source) < 2:
-        return asset, None
-    return asset, median(latest_by_source.values())
+        return None
+    return median(latest_by_source.values())
 
 
 def _historical_crypto_candles(conn: sqlite3.Connection, asset: str | None,
@@ -1227,6 +1235,12 @@ class ExecutionEngine:
         fresh_quotes = 0
         shared_reused = 0
         quote_errors = 0
+        # Multiple contracts on the same underlying share identical external
+        # candle/spot snapshots during this scan. Read/analyze each asset once.
+        underlying_candle_cache: dict[str, list[dict]] = {}
+        underlying_report_cache: dict[str, dict] = {}
+        spot_cache: dict[str, float | None] = {}
+        asset_cache_hits = 0
         for market in markets:
             ticker = str(market.get("ticker") or "")
             if not ticker:
@@ -1258,13 +1272,23 @@ class ExecutionEngine:
             recent_candles = state.recent_live_candles(
                 self.conn, int(now.timestamp()) - 4 * 3600, ticker=ticker,
             ).get(ticker, [])
-            asset, spot = _fresh_crypto_spot(self.conn, market, int(now.timestamp()))
-            underlying_candles = _historical_crypto_candles(
-                self.conn, asset, int(now.timestamp()), hours=24,
-            ) if asset else []
-            underlying_report = analyze_candles(
-                underlying_candles, observed_at=now.timestamp(),
-            ) if asset else None
+            asset = _crypto_asset_for_market(market)
+            if asset:
+                if asset in underlying_candle_cache:
+                    asset_cache_hits += 1
+                else:
+                    underlying_candle_cache[asset] = _historical_crypto_candles(
+                        self.conn, asset, int(now.timestamp()), hours=24,
+                    )
+                    underlying_report_cache[asset] = analyze_candles(
+                        underlying_candle_cache[asset], observed_at=now.timestamp(),
+                    )
+                    spot_cache[asset] = _fresh_crypto_spot_for_asset(
+                        self.conn, asset, int(now.timestamp()),
+                    )
+            spot = spot_cache.get(asset or "")
+            underlying_candles = underlying_candle_cache.get(asset or "", [])
+            underlying_report = underlying_report_cache.get(asset or "")
             volume = _copy_b_market_number(
                 market.get("volume_24h_fp") or market.get("volume_fp") or market.get("volume")
             )
@@ -1332,6 +1356,8 @@ class ExecutionEngine:
             "rss_delta_megabytes": round(rss_after - rss_before, 2)
             if rss_after is not None and rss_before is not None else None,
             "financial_markets_available": len(eligible),
+            "underlying_assets_refreshed": len(underlying_candle_cache),
+            "underlying_asset_cache_hits": asset_cache_hits,
             "malformed_market_rows": metrics["malformed_market_rows"] + malformed_rows,
             "markets_evaluated": len(states),
             "new_entries": report.get("engines", {}).get(engine_name, {}).get("entries", 0),
@@ -1518,6 +1544,7 @@ class ExecutionEngine:
         skipped_books_budget = 0
         quote_attempts = Counter()
         quote_successes = Counter()
+        book_failure_samples: list[str] = []
         books_started = asyncio.get_running_loop().time()
         for market in markets:
             ticker = market["ticker"]
@@ -1547,9 +1574,8 @@ class ExecutionEngine:
                     f"{market.get('_paper_category') or market.get('category') or 'Other'}|"
                     f"{market.get('_paper_duration_bucket') or 'unknown'}|{type(exc).__name__}"
                 ] += 1
-                log.warning(
-                    "paper orderbook unavailable for %s (%s)", ticker, type(exc).__name__,
-                )
+                if len(book_failure_samples) < 5:
+                    book_failure_samples.append(f"{ticker}:{type(exc).__name__}")
                 continue
 
             if book.empty:
@@ -2063,6 +2089,11 @@ class ExecutionEngine:
         competition_report = self.competition.run(
             states, books, ctx, self.strategies, active_model,
         )
+        if book_failures:
+            log.warning(
+                "paper orderbook refresh failures count=%d reasons=%s samples=%s",
+                sum(book_failures.values()), dict(book_failures), book_failure_samples,
+            )
         try:
             recovery = await self.competition.recover_adaptive_official_outcomes(
                 self.client, max_markets=5,
