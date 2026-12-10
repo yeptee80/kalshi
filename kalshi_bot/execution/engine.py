@@ -2058,6 +2058,7 @@ class ExecutionEngine:
                     bool(item.get("active")) for item in learning.values()
                 ),
                 learning_improvement_brier=score.get("learning_improvement_brier"),
+                win_loss_sizing_audit=score.get("win_loss_sizing_audit"),
                 daily_net=score.get("daily_net"),
                 max_drawdown=score.get("max_drawdown_from_realized_path"),
             )

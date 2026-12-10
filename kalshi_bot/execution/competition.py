@@ -56,6 +56,10 @@ EXPERIMENT_TRAIL_GIVEBACK = 0.05
 EXPERIMENT_EARLY_LOSS_STOP = -0.10
 EXPERIMENT_FIXED_STOPS = {"fixed_10c": 0.10, "fixed_20c": 0.20}
 EXPERIMENT_CALIBRATION_LOOKBACK = 500
+EXPERIMENTAL_FUNDED_ENGINES = frozenset({
+    "champion_copy_a", "champion_copy_b", "adaptive_intelligence",
+    "technical_quant", "master_brain",
+})
 
 
 def _shadow_exit_context(market: MarketState, book: Book, side: str,
@@ -165,6 +169,29 @@ def _adaptive_trail_giveback(context: dict) -> tuple[float, str]:
     if seconds is not None and float(seconds) <= 3600:
         giveback = max(0.025, giveback * 0.70)
     return giveback, "volatility_and_time_adjusted_trailing_giveback"
+
+
+def _risk_adjusted_contract_count(requested: float, price: float | None,
+                                  conservative_net: float | None,
+                                  visible_contracts: float) -> int:
+    """Only scale a proposed lot down; reject poor net reward per dollar at risk."""
+    if price is None or conservative_net is None or not all(
+            math.isfinite(float(value)) for value in (price, conservative_net, requested, visible_contracts)):
+        return 0
+    requested_count = max(0, int(requested))
+    visible = max(0, int(visible_contracts))
+    if requested_count < 1 or visible < 1 or price <= 0 or conservative_net <= 0:
+        return 0
+    # Conservative edge already includes probability disagreement, quote width,
+    # fees, slippage allowance and an uncertainty haircut from review_candidate.
+    # A sub-10% reward/risk opportunity is not allowed to use a full lot. Larger
+    # proposed lots are reduced proportionally and never increased.
+    reward_risk = float(conservative_net) / max(float(price), 0.05)
+    if reward_risk < 0.10:
+        return 0
+    scale = min(1.0, reward_risk / 0.20)
+    scaled = int(math.floor(requested_count * scale))
+    return min(requested_count, visible, scaled)
 
 
 class _OrderBookImbalanceExperiment(Strategy):
@@ -929,7 +956,7 @@ class CompetitionArena:
         sql = (
             "SELECT id,engine,ticker,side,contracts,entry_price,entry_fee,"
             "peak_net_per_contract,trail_activated,fair_value_yes,hold_decision_count,"
-            "hold_reason_counts_json FROM bot_competition_trades WHERE status='open'"
+            "hold_reason_counts_json,entry_context_json FROM bot_competition_trades WHERE status='open'"
         )
         params: tuple = ()
         if engine_names is not None:
@@ -940,7 +967,7 @@ class CompetitionArena:
         rows = self.conn.execute(sql, params).fetchall()
         for row in rows:
             (trade_id, engine, ticker, side, contracts, entry, entry_fee, peak, activated,
-             fair_yes, hold_count, hold_reasons_json) = row
+             fair_yes, hold_count, hold_reasons_json, entry_context_json) = row
             market = by_ticker.get(ticker)
             book = books.get(ticker)
             if book is None:
@@ -970,11 +997,50 @@ class CompetitionArena:
                            - float(entry_fee) / max(float(contracts), 1e-9)
                            - taker_fee(exit_price, 1.0))
                 next_peak = max(float(peak), net_per)
-                active = bool(activated) or next_peak >= TRAIL_ACTIVATION_NET_PER_CONTRACT
-                if active and net_per <= next_peak - max(0.05, 0.25 * max(0.0, next_peak)):
+                is_experiment = engine in EXPERIMENTAL_FUNDED_ENGINES
+                position_peak = next_peak * float(contracts)
+                active = bool(activated) or (
+                    (position_peak if is_experiment else next_peak)
+                    >= (0.20 if is_experiment else TRAIL_ACTIVATION_NET_PER_CONTRACT)
+                )
+                trail_giveback = (max(0.05, 0.25 * max(0.0, position_peak))
+                                  if is_experiment else
+                                  max(0.05, 0.25 * max(0.0, next_peak)))
+                entry_context = {}
+                try:
+                    entry_context = json.loads(entry_context_json or "{}")
+                except (TypeError, ValueError):
+                    pass
+                current_features = (market.meta.get("_paper_intelligence") or {}
+                                    if market is not None else {})
+                current_fair = current_features.get("active_model_yes_probability")
+                if current_fair is None:
+                    current_fair = fair_yes if fair_yes is not None else 0.5
+                context_now = (_shadow_exit_context(
+                    market, book, str(side), float(current_fair), float(entry),
+                ) if market is not None else entry_context)
+                dynamic_stop, _ = _dynamic_stop_loss(context_now, float(entry))
+                invalidation = _signal_invalidation(context_now, entry_context, net_per)
+                exit_levels = book.bids if side == "yes" else book.asks
+                exit_depth = sum(max(0.0, float(size)) for _, size in exit_levels[:5])
+                enough_exit_depth = exit_depth + 1e-9 >= float(contracts)
+                if (is_experiment and invalidation and enough_exit_depth):
+                    close_reason = f"experimental_signal_invalidation:{invalidation}"
+                elif (is_experiment and net_per <= -dynamic_stop
+                        and enough_exit_depth):
+                    close_reason = "experimental_dynamic_loss_protection"
+                elif (active and (
+                      ((next_peak - net_per) * float(contracts) >= trail_giveback)
+                      if is_experiment else (net_per <= next_peak - trail_giveback)
+                      )
+                      and (not is_experiment or enough_exit_depth)):
                     close_reason = "trailing_reversal_after_activation"
                 elif active:
                     hold_reason = "trailing_active_floor_not_crossed"
+                    if is_experiment and not enough_exit_depth:
+                        hold_reason = "trailing_active_exit_liquidity_below_position_size"
+                elif is_experiment and net_per <= -dynamic_stop:
+                    hold_reason = "dynamic_loss_trigger_waiting_for_exit_liquidity"
                 else:
                     hold_reason = "trailing_not_activated; waiting_for_net_gain_threshold"
                 if active and not bool(activated):
@@ -1012,6 +1078,8 @@ class CompetitionArena:
                 continue
 
             if close_reason != "official_settlement":
+                if engine in EXPERIMENTAL_FUNDED_ENGINES:
+                    exit_price = max(0.0, float(exit_price) - EXPERIMENT_EXIT_SLIPPAGE)
                 exit_fee = taker_fee(float(exit_price), float(contracts))
             gross = (float(exit_price) - float(entry)) * float(contracts)
             net = gross - float(entry_fee) - exit_fee
@@ -1970,6 +2038,11 @@ class CompetitionArena:
                         # All other engines retain the existing one-cent floor.
                         minimum_net_edge=0.005 if engine == "original_champion" else 0.01,
                     )
+                    if engine in EXPERIMENTAL_FUNDED_ENGINES:
+                        planned_contracts = _risk_adjusted_contract_count(
+                            float(sig.contracts), executable_price,
+                            review.get("conservative_net_per_contract"), visible_contracts,
+                        )
                     features = market.meta.get("_paper_intelligence") or {}
                     if features.get("entry_allowed") is False:
                         review["allowed"] = False
@@ -2034,7 +2107,7 @@ class CompetitionArena:
                                        cash, aggregate_limit)
                     # Use integral contract counts to make the competition's
                     # cash ledger exact and avoid assuming fractional fills.
-                    contracts = min(int(max(0.0, sig.contracts)),
+                    contracts = min(int(max(0, planned_contracts)),
                                     int(max_cost / max(price + taker_fee(price, 1.0), 1e-9)),
                                     int(review.get("filled_visible_contracts") or 0))
                     if contracts < 1:
@@ -2275,6 +2348,7 @@ class CompetitionArena:
                 "closed_trades": int(completed[0] or 0), "wins": int(completed[1] or 0),
                 "losses": int(completed[2] or 0), "average_win": completed[3],
                 "average_loss": completed[4],
+                "win_loss_sizing_audit": self._outcome_sizing_diagnostics(engine),
                 "profit_factor": (float(completed[5] or 0) / float(completed[6])
                                   if completed[6] else None),
                 "max_drawdown_from_realized_path": self._max_drawdown(engine),
@@ -2345,6 +2419,68 @@ class CompetitionArena:
                  "average_holding_hours": round(float(row[7]), 3) if row[7] is not None else None,
                  "worst_trade_net": round(float(row[8] or 0), 4)} for row in rows]
 
+    def _outcome_sizing_diagnostics(self, engine: str) -> dict:
+        """Compare filled size, price, probability, costs and payout limits by result."""
+        rows = self.conn.execute(
+            "SELECT side,contracts,entry_price,entry_fee,exit_fee,realized_net,"
+            "fair_value_yes,entry_context_json,COALESCE(close_reason,'unknown') "
+            "FROM bot_competition_trades WHERE engine=? AND status='closed' "
+            "AND realized_net IS NOT NULL ORDER BY closed_at,id", (engine,),
+        ).fetchall()
+        groups: dict[str, list[dict]] = {"wins": [], "losses": [], "breakeven": []}
+        for side, qty, price, entry_fee, exit_fee, net, fair_yes, raw_context, reason in rows:
+            side = str(side or "yes")
+            qty, price = float(qty or 0), float(price or 0)
+            entry_fee, exit_fee = float(entry_fee or 0), float(exit_fee or 0)
+            costs = entry_fee + exit_fee
+            try:
+                context = json.loads(raw_context or "{}")
+            except (TypeError, ValueError):
+                context = {}
+            probability = ((float(fair_yes) if side == "yes" else 1.0 - float(fair_yes))
+                           if fair_yes is not None else None)
+            row = {
+                "contracts": qty,
+                "entry_price": price,
+                "entry_notional": qty * price,
+                "round_trip_fees": costs,
+                "side_probability": probability,
+                "expected_edge_at_entry": probability - price - (entry_fee / qty if qty else 0)
+                if probability is not None else None,
+                "maximum_net_profit_at_payout": max(0.0, qty * (1.0 - price) - costs),
+                "maximum_loss_including_entry_fees": qty * price + entry_fee,
+                "entry_spread": context.get("spread"),
+                "visible_depth_top5": context.get(
+                    "ask_depth_top5" if side == "yes" else "bid_depth_top5"
+                ),
+                "realized_net": float(net),
+                "exit_reason": str(reason),
+            }
+            bucket = "wins" if float(net) > 0 else "losses" if float(net) < 0 else "breakeven"
+            groups[bucket].append(row)
+        report = {}
+        for bucket, items in groups.items():
+            def avg(field: str):
+                values = [float(item[field]) for item in items if item[field] is not None]
+                return round(sum(values) / len(values), 6) if values else None
+            report[bucket] = {
+                "trades": len(items),
+                "average_contracts": avg("contracts"),
+                "average_entry_price": avg("entry_price"),
+                "average_entry_notional": avg("entry_notional"),
+                "average_predicted_side_probability": avg("side_probability"),
+                "average_expected_edge_at_entry": avg("expected_edge_at_entry"),
+                "average_maximum_net_profit_at_payout": avg("maximum_net_profit_at_payout"),
+                "average_maximum_loss_including_entry_fees": avg("maximum_loss_including_entry_fees"),
+                "average_round_trip_fees": avg("round_trip_fees"),
+                "average_entry_spread": avg("entry_spread"),
+                "average_visible_depth_top5": avg("visible_depth_top5"),
+                "average_realized_net": avg("realized_net"),
+                "exit_reasons": dict(sorted(Counter(item["exit_reason"] for item in items).items())),
+            }
+        report["method"] = "all completed trades grouped by realized net; payout/loss are entry-time bounds"
+        return report
+
     def _open_exposure_groups(self, engine: str) -> dict:
         groups: dict[str, float] = {}
         for event, category, exposure in self.conn.execute(
@@ -2359,20 +2495,30 @@ class CompetitionArena:
     def _recent_trade_records(self, engine: str, limit: int = 10) -> list[dict]:
         rows = self.conn.execute(
             "SELECT t.ticker,COALESCE(NULLIF(t.contract_name,''),m.title,t.ticker),t.side,"
-            "t.entry_price,t.exit_price,t.entry_fee,t.exit_fee,t.realized_net,t.status,t.strategy,"
-            "t.category,t.opened_at,t.closed_at FROM bot_competition_trades t "
+            "t.contracts,t.entry_price,t.exit_price,t.entry_fee,t.exit_fee,t.realized_net,t.status,"
+            "t.strategy,t.category,t.opened_at,t.closed_at,t.close_reason,t.fair_value_yes "
+            "FROM bot_competition_trades t "
             "LEFT JOIN markets m ON m.ticker=t.ticker WHERE t.engine=? "
             "ORDER BY COALESCE(t.closed_at,t.opened_at) DESC,t.id DESC LIMIT ?",
             (engine, max(1, int(limit))),
         ).fetchall()
         return [{"ticker": str(row[0]), "contract_name": str(row[1] or row[0]),
-                 "direction": str(row[2]).upper(), "entry_price": round(float(row[3]), 4),
-                 "exit_price": round(float(row[4]), 4) if row[4] is not None else None,
-                 "entry_fee": round(float(row[5] or 0), 4),
-                 "exit_fee": round(float(row[6] or 0), 4),
-                 "net_pnl_after_fees": round(float(row[7]), 4) if row[7] is not None else None,
-                 "status": str(row[8]), "strategy": str(row[9]), "category": str(row[10]),
-                 "opened_at": str(row[11]), "closed_at": str(row[12]) if row[12] else None}
+                 "direction": str(row[2]).upper(), "contracts": round(float(row[3]), 4),
+                 "entry_price": round(float(row[4]), 4),
+                 "exit_price": round(float(row[5]), 4) if row[5] is not None else None,
+                 "entry_fee": round(float(row[6] or 0), 4),
+                 "exit_fee": round(float(row[7] or 0), 4),
+                 "net_pnl_after_fees": round(float(row[8]), 4) if row[8] is not None else None,
+                 "status": str(row[9]), "strategy": str(row[10]), "category": str(row[11]),
+                 "opened_at": str(row[12]), "closed_at": str(row[13]) if row[13] else None,
+                 "exit_reason": str(row[14] or "open"),
+                 "predicted_yes_probability": round(float(row[15]), 6)
+                 if row[15] is not None else None,
+                 "entry_notional": round(float(row[3]) * float(row[4]), 4),
+                 "max_profit_at_payout_before_exit_fees": round(
+                     max(0.0, float(row[3]) * (1.0 - float(row[4])) - float(row[6] or 0)), 4),
+                 "max_loss_including_entry_fee": round(
+                     float(row[3]) * float(row[4]) + float(row[6] or 0), 4)}
                 for row in rows]
 
     def _pnl_groups(self, engine: str, key: str) -> dict:

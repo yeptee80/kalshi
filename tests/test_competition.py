@@ -7,7 +7,7 @@ import json
 from kalshi_bot.execution import state
 from kalshi_bot.execution.competition import (
     CompetitionArena, ENGINES, _adaptive_trail_giveback,
-    _dynamic_stop_loss, _signal_invalidation,
+    _dynamic_stop_loss, _signal_invalidation, _risk_adjusted_contract_count,
 )
 from kalshi_bot.execution.util import Book
 from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
@@ -141,6 +141,60 @@ def test_champion_copies_have_independent_financial_ledgers_and_position_caps(tm
     assert conn.execute(
         "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='master_brain'"
     ).fetchone()[0] == 0
+    conn.close()
+
+
+def test_experimental_sizing_only_scales_down_for_net_reward_risk_and_liquidity():
+    assert _risk_adjusted_contract_count(100, 0.40, 0.08, 80) == 80
+    assert _risk_adjusted_contract_count(100, 0.80, 0.08, 100) < 100
+    assert _risk_adjusted_contract_count(100, 0.80, 0.04, 100) == 0
+    assert _risk_adjusted_contract_count(100, 0.40, 0.20, 2) == 2
+
+
+def test_copy_trailing_activates_on_twenty_cents_net_position_profit(tmp_path):
+    conn = state.connect(tmp_path / "copy-position-trail.db")
+    arena = CompetitionArena(conn)
+    arena.strategy_sets = lambda champion: {
+        engine: [PositiveEdge()] for engine in ENGINES
+    }
+    candidate = market()
+    initial = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
+    arena.run([candidate], {candidate.ticker: initial}, Context(), [PositiveEdge()], {})
+
+    # About 15c net per contract across a ten-contract lot exceeds 20c for
+    # the position, while staying below Original's protected 20c/contract rule.
+    arena.monitor_quote(candidate.ticker, Book(bids=[(0.51, 100)], asks=[(0.52, 100)]))
+    rows = {row[0]: tuple(row[1:]) for row in conn.execute(
+        "SELECT engine,status,trail_activated FROM bot_competition_trades"
+    )}
+    assert rows["original_champion"] == ("open", 0)
+    assert rows["champion_copy_a"] == ("open", 1)
+    assert rows["champion_copy_b"] == ("open", 1)
+    assert rows["technical_quant"] == ("open", 1)
+    conn.close()
+
+
+def test_early_loss_protection_closes_experimental_positions_not_original(tmp_path):
+    conn = state.connect(tmp_path / "copy-loss-stop.db")
+    arena = CompetitionArena(conn)
+    arena.strategy_sets = lambda champion: {
+        engine: [PositiveEdge()] for engine in ENGINES
+    }
+    candidate = market()
+    initial = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
+    arena.run([candidate], {candidate.ticker: initial}, Context(), [PositiveEdge()], {})
+
+    arena.monitor_quote(candidate.ticker, Book(bids=[(0.20, 100)], asks=[(0.21, 100)]))
+    rows = {row[0]: tuple(row[1:]) for row in conn.execute(
+        "SELECT engine,status,close_reason FROM bot_competition_trades"
+    )}
+    assert rows["original_champion"][0] == "open"
+    assert rows["champion_copy_a"] == ("closed", "experimental_dynamic_loss_protection")
+    assert rows["champion_copy_b"] == ("closed", "experimental_dynamic_loss_protection")
+    assert rows["technical_quant"] == ("closed", "experimental_dynamic_loss_protection")
+    assert conn.execute(
+        "SELECT realized_net FROM bot_competition_trades WHERE engine='champion_copy_a'"
+    ).fetchone()[0] > -3.0
     conn.close()
 
 
