@@ -1151,7 +1151,7 @@ def test_competition_trailing_activation_and_reversal_are_reported(tmp_path):
     conn.close()
 
 
-def test_adaptive_engine_uses_validated_model_when_specialist_feeds_are_empty(tmp_path, monkeypatch):
+def test_adaptive_financial_model_stays_shadow_only_until_validated(tmp_path, monkeypatch):
     conn = state.connect(tmp_path / "competition-adaptive-model.db")
     arena = CompetitionArena(conn)
     arena.strategy_sets = lambda champion: {
@@ -1165,11 +1165,16 @@ def test_adaptive_engine_uses_validated_model_when_specialist_feeds_are_empty(tm
 
     report = arena.run([candidate], {candidate.ticker: book}, Context(), [], {"validated": True})
 
-    assert report["engines"]["adaptive_intelligence"]["signals"] == 2
-    assert report["engines"]["adaptive_intelligence"]["entries"] == 1
-    assert tuple(conn.execute(
-        "SELECT strategy FROM bot_competition_trades WHERE engine='adaptive_intelligence'"
-    ).fetchone()) == ("adaptive_model_edge",)
+    assert report["engines"]["adaptive_intelligence"]["signals"] == 0
+    assert report["engines"]["adaptive_intelligence"]["entries"] == 0
+    assert report["engines"]["adaptive_intelligence"]["unfiltered_shadow_signals"] >= 2
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine='adaptive_intelligence' "
+        "AND strategy='adaptive_model_edge'"
+    ).fetchone()[0] >= 1
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='adaptive_intelligence'"
+    ).fetchone()[0] == 0
     conn.close()
 
 
@@ -1419,8 +1424,11 @@ def test_adaptive_sustained_loss_quarantine_is_isolated(tmp_path, monkeypatch):
                        Context(), [], {"validated": True})
     adaptive = report["engines"]["adaptive_intelligence"]
     assert adaptive["entries"] == 0
-    assert adaptive["reason_counts"]["adaptive_sustained_loss_quarantine"] == 2
     assert adaptive["unfiltered_shadow_signals"] >= 2
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine='adaptive_intelligence' "
+        "AND strategy='adaptive_model_edge'"
+    ).fetchone()[0] >= 1
     assert conn.execute("SELECT COUNT(*) FROM bot_competition_trades").fetchone()[0] == 20
     conn.close()
 

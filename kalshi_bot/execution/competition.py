@@ -1381,12 +1381,10 @@ class CompetitionArena:
                         ),
                         fair, probability,
                     ))
-        # Adaptive Intelligence also evaluates the independently validated
-        # market model directly. Its historical feature samples were otherwise
-        # only passive records: the four specialist strategies above require
-        # optional sportsbook/weather/options feeds and can all be silent on a
-        # perfectly usable market. Never use an unvalidated candidate model.
-        if engine == "adaptive_intelligence" and (not proposals or relax_strategy_filters):
+        # Keep Adaptive's direct model candidate in independent research only.
+        # Its former funded path was sports-specific; financial replacements
+        # must accumulate shadow evidence before they can receive capital.
+        if engine == "adaptive_intelligence" and relax_strategy_filters:
             features = market.meta.get("_paper_intelligence") or {}
             model_probability = predict_yes(active_model, features)
             if (model_probability is not None and (relax_strategy_filters
