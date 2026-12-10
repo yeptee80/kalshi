@@ -46,7 +46,7 @@ RESERVE_FRACTION = 0.20
 TRADE_CAP_FRACTION = 0.03
 OPEN_CAP_FRACTION = 0.10
 DAILY_LOSS_FRACTION = 0.10
-TRAIL_ACTIVATION_NET_PER_CONTRACT = 0.20
+TRAIL_ACTIVATION_NET_DOLLARS = 0.20
 STRATEGY_LOSS_STREAK_PAUSE = 4
 EXPERIMENT_ENTRY_SLIPPAGE = 0.01
 EXPERIMENT_EXIT_SLIPPAGE = 0.01
@@ -60,6 +60,7 @@ EXPERIMENTAL_FUNDED_ENGINES = frozenset({
     "champion_copy_a", "champion_copy_b", "adaptive_intelligence",
     "technical_quant", "master_brain",
 })
+ORIGINAL_PROTECTED_BENCHMARK = "original_champion"
 
 
 def _shadow_exit_context(market: MarketState, book: Book, side: str,
@@ -203,6 +204,28 @@ def _risk_adjusted_contract_count(requested: float, price: float | None,
     scale = min(1.0, reward_risk / 0.20)
     scaled = int(math.floor(requested_count * scale))
     return min(requested_count, visible, scaled)
+
+
+def _original_risk_adjusted_contract_count(requested: float, price: float | None,
+                                           conservative_net: float | None,
+                                           visible_contracts: float) -> int:
+    """Apply Original's downside scale without growing its one-contract signals.
+
+    A one-contract signal already has no smaller executable size. It may pass
+    only with a positive conservative net edge; larger lots use the stricter
+    reward-to-risk scaler used by the independently tested engines.
+    """
+    requested_count = max(0, int(requested))
+    visible = max(0, int(visible_contracts))
+    if requested_count <= 1:
+        if (requested_count and visible and price is not None and conservative_net is not None
+                and math.isfinite(float(price)) and math.isfinite(float(conservative_net))
+                and float(price) > 0 and float(conservative_net) > 0):
+            return min(requested_count, visible)
+        return 0
+    return _risk_adjusted_contract_count(
+        requested_count, price, conservative_net, visible_contracts,
+    )
 
 
 class _OrderBookImbalanceExperiment(Strategy):
@@ -1039,13 +1062,15 @@ class CompetitionArena:
                            - taker_fee(exit_price, 1.0))
                 next_peak = max(float(peak), net_per)
                 is_experiment = engine in EXPERIMENTAL_FUNDED_ENGINES
+                is_original_repaired = engine == ORIGINAL_PROTECTED_BENCHMARK
+                has_repaired_protection = is_experiment or is_original_repaired
                 position_peak = next_peak * float(contracts)
                 active = bool(activated) or (
-                    (position_peak if is_experiment else next_peak)
-                    >= (0.20 if is_experiment else TRAIL_ACTIVATION_NET_PER_CONTRACT)
+                    (position_peak if has_repaired_protection else next_peak)
+                    >= TRAIL_ACTIVATION_NET_DOLLARS
                 )
                 trail_giveback = (max(0.05, 0.25 * max(0.0, position_peak))
-                                  if is_experiment else
+                                  if has_repaired_protection else
                                   max(0.05, 0.25 * max(0.0, next_peak)))
                 entry_context = {}
                 try:
@@ -1065,22 +1090,24 @@ class CompetitionArena:
                 exit_levels = book.bids if side == "yes" else book.asks
                 exit_depth = sum(max(0.0, float(size)) for _, size in exit_levels[:5])
                 enough_exit_depth = exit_depth + 1e-9 >= float(contracts)
-                if (is_experiment and invalidation and enough_exit_depth):
-                    close_reason = f"experimental_signal_invalidation:{invalidation}"
-                elif (is_experiment and net_per <= -dynamic_stop
+                if (has_repaired_protection and invalidation and enough_exit_depth):
+                    prefix = "original" if is_original_repaired else "experimental"
+                    close_reason = f"{prefix}_signal_invalidation:{invalidation}"
+                elif (has_repaired_protection and net_per <= -dynamic_stop
                         and enough_exit_depth):
-                    close_reason = "experimental_dynamic_loss_protection"
+                    close_reason = ("original_dynamic_loss_protection" if is_original_repaired
+                                    else "experimental_dynamic_loss_protection")
                 elif (active and (
                       ((next_peak - net_per) * float(contracts) >= trail_giveback)
-                      if is_experiment else (net_per <= next_peak - trail_giveback)
+                      if has_repaired_protection else (net_per <= next_peak - trail_giveback)
                       )
-                      and (not is_experiment or enough_exit_depth)):
+                      and (not has_repaired_protection or enough_exit_depth)):
                     close_reason = "trailing_reversal_after_activation"
                 elif active:
                     hold_reason = "trailing_active_floor_not_crossed"
-                    if is_experiment and not enough_exit_depth:
+                    if has_repaired_protection and not enough_exit_depth:
                         hold_reason = "trailing_active_exit_liquidity_below_position_size"
-                elif is_experiment and net_per <= -dynamic_stop:
+                elif has_repaired_protection and net_per <= -dynamic_stop:
                     hold_reason = "dynamic_loss_trigger_waiting_for_exit_liquidity"
                 else:
                     hold_reason = "trailing_not_activated; waiting_for_net_gain_threshold"
@@ -1119,7 +1146,7 @@ class CompetitionArena:
                 continue
 
             if close_reason != "official_settlement":
-                if engine in EXPERIMENTAL_FUNDED_ENGINES:
+                if engine in EXPERIMENTAL_FUNDED_ENGINES or engine == ORIGINAL_PROTECTED_BENCHMARK:
                     exit_price = max(0.0, float(exit_price) - EXPERIMENT_EXIT_SLIPPAGE)
                 exit_fee = taker_fee(float(exit_price), float(contracts))
             gross = (float(exit_price) - float(entry)) * float(contracts)
@@ -2150,23 +2177,29 @@ class CompetitionArena:
                     review = review_candidate(
                         side=sig.side, strategy_yes_probability=fair,
                         model_yes_probability=(
-                            model_probability if engine in EXPERIMENTAL_FUNDED_ENGINES else None
+                            model_probability if (engine in EXPERIMENTAL_FUNDED_ENGINES
+                                                 or engine == ORIGINAL_PROTECTED_BENCHMARK) else None
                         ),
                         book=book, requested_contracts=float(max(1, planned_contracts)),
-                        # Original Champion is the experimental aggressive
-                        # personality: accept a smaller positive conservative
-                        # edge, but never a negative fee/slippage-adjusted edge.
-                        # All other engines retain the existing one-cent floor.
+                        # Original keeps its existing smaller positive-edge
+                        # floor; independent probability, reward/risk and
+                        # liquidity checks scale down or reject the exposure.
                         minimum_net_edge=0.005 if engine == "original_champion" else 0.01,
                         require_validated_model_for_expensive_contract=(
                             engine in EXPERIMENTAL_FUNDED_ENGINES
+                            or engine == ORIGINAL_PROTECTED_BENCHMARK
                         ),
                         require_validated_model_for_high_confidence=(
                             engine in EXPERIMENTAL_FUNDED_ENGINES
+                            or engine == ORIGINAL_PROTECTED_BENCHMARK
                         ),
                     )
-                    if engine in EXPERIMENTAL_FUNDED_ENGINES:
-                        planned_contracts = _risk_adjusted_contract_count(
+                    if (engine in EXPERIMENTAL_FUNDED_ENGINES
+                            or engine == ORIGINAL_PROTECTED_BENCHMARK):
+                        scaler = (_original_risk_adjusted_contract_count
+                                  if engine == ORIGINAL_PROTECTED_BENCHMARK
+                                  else _risk_adjusted_contract_count)
+                        planned_contracts = scaler(
                             float(sig.contracts), executable_price,
                             review.get("conservative_net_per_contract"), visible_contracts,
                         )
@@ -2372,6 +2405,18 @@ class CompetitionArena:
             risk = CHAMPION_COPY_LIMITS.get(engine)
             open_exposure_limit = (min(float(risk["aggregate_dollars"]), equity * 0.10)
                                    if risk else available_after_reserve * OPEN_CAP_FRACTION)
+            risk_profile = (dict(risk) if risk else {
+                "per_trade_fraction_of_available": TRADE_CAP_FRACTION,
+                "aggregate_fraction_of_available": OPEN_CAP_FRACTION,
+                "max_open_positions": None,
+            })
+            if engine == ORIGINAL_PROTECTED_BENCHMARK:
+                risk_profile.update({
+                    "position_size_policy": "down_only_conservative_net_reward_risk_and_visible_depth",
+                    "expensive_or_extreme_probability_requires_validated_model": True,
+                    "early_loss_and_reversal_exits": True,
+                    "trail_activation_net_position_dollars": TRAIL_ACTIVATION_NET_DOLLARS,
+                })
             trailing = self.conn.execute(
                 "SELECT SUM(CASE WHEN trail_activated=1 THEN 1 ELSE 0 END),"
                 "SUM(CASE WHEN status='open' AND trail_activated=1 THEN 1 ELSE 0 END),"
@@ -2460,11 +2505,7 @@ class CompetitionArena:
                 "fees_paid": round(float(account[2]), 4), "open_exposure": round(exposure, 4),
                 "open_exposure_limit": round(open_exposure_limit, 4),
                 "exposure_within_current_limit": exposure <= open_exposure_limit + 1e-8,
-                "risk_profile": (dict(risk) if risk else {
-                    "per_trade_fraction_of_available": TRADE_CAP_FRACTION,
-                    "aggregate_fraction_of_available": OPEN_CAP_FRACTION,
-                    "max_open_positions": None,
-                }),
+                "risk_profile": risk_profile,
                 "shared_market_feed": shared_feed or {},
                 "trailing_positions_activated": int(trailing[0] or 0),
                 "trailing_open_positions": int(trailing[1] or 0),

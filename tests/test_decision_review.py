@@ -53,6 +53,19 @@ def test_experimental_expensive_contract_requires_independent_validated_probabil
     assert validated["expensive_contract_requires_validated_model"] is False
 
 
+def test_original_extreme_probability_requires_independent_validation():
+    book = Book(bids=[(0.92, 50)], asks=[(0.93, 50)])
+    review = review_candidate(
+        side="yes", strategy_yes_probability=0.988, model_yes_probability=None,
+        book=book, requested_contracts=25,
+        require_validated_model_for_expensive_contract=True,
+        require_validated_model_for_high_confidence=True,
+    )
+    assert review["allowed"] is False
+    assert review["expensive_contract_requires_validated_model"] is True
+    assert review["extreme_probability_requires_validated_model"] is True
+
+
 def test_extreme_probability_cannot_size_experimental_trade_without_model_validation():
     book = Book(bids=[(0.39, 100)], asks=[(0.40, 100)])
     review = review_candidate(
