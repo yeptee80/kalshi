@@ -1303,3 +1303,64 @@ def test_probability_learning_deduplicates_completed_outcomes_once_per_event(tmp
     assert coverage["unique_strategy_event_labels"] == 1
     assert coverage["duplicate_trade_labels_collapsed"] == 1
     conn.close()
+
+
+def test_adaptive_sustained_loss_quarantine_is_isolated(tmp_path, monkeypatch):
+    conn = state.connect(tmp_path / "adaptive-quarantine.db")
+    arena = CompetitionArena(conn)
+    arena.strategy_sets = lambda champion: {
+        "original_champion": [], "adaptive_intelligence": [],
+        "technical_quant": [], "master_brain": [],
+    }
+    monkeypatch.setattr("kalshi_bot.execution.competition.predict_yes", lambda model, features: 0.8)
+    for i in range(20):
+        conn.execute(
+            "INSERT INTO bot_competition_trades "
+            "(engine,ticker,side,contracts,entry_price,entry_fee,realized_net,"
+            "strategy,event_ticker,fair_value_yes,opened_at,closed_at,status) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'closed')",
+            ("adaptive_intelligence", f"LOSS-{i}", "yes", 1, 0.4, 0.01, -0.2,
+             "adaptive_model_edge", f"EVENT-{i}", 0.8,
+             f"2026-11-{i+1:02d}T00:00:00+00:00",
+             f"2026-11-{i+1:02d}T00:01:00+00:00"),
+        )
+    conn.commit()
+    assert arena._adaptive_loss_quarantine()["adaptive_model_edge"]["events"] == 20
+    candidate = sports_market()
+    candidate.meta["_paper_intelligence"] = {"entry_allowed": True}
+    report = arena.run([candidate], {candidate.ticker: Book(bids=[(0.35, 100)], asks=[(0.36, 100)])},
+                       Context(), [], {"validated": True})
+    adaptive = report["engines"]["adaptive_intelligence"]
+    assert adaptive["entries"] == 0
+    assert adaptive["reason_counts"]["adaptive_sustained_loss_quarantine"] == 2
+    assert adaptive["unfiltered_shadow_signals"] >= 2
+    assert conn.execute("SELECT COUNT(*) FROM bot_competition_trades").fetchone()[0] == 20
+    conn.close()
+
+
+def test_adaptive_backfill_official_labels_without_changing_money(tmp_path):
+    conn = state.connect(tmp_path / "adaptive-label-backfill.db")
+    arena = CompetitionArena(conn)
+    for engine in ("adaptive_intelligence", "original_champion"):
+        conn.execute(
+            "INSERT INTO bot_competition_trades "
+            "(engine,ticker,side,contracts,entry_price,entry_fee,realized_net,"
+            "strategy,event_ticker,fair_value_yes,opened_at,closed_at,status) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'closed')",
+            (engine, "KXRESULT", "yes", 1, 0.4, 0.01, -0.2,
+             "sports_devig", "EVENT", 0.8, "2026-11-01T00:00:00+00:00",
+             "2026-11-01T00:01:00+00:00"),
+        )
+    conn.execute("INSERT INTO markets(ticker,event_ticker,result) VALUES(?,?,?)",
+                 ("KXRESULT", "EVENT", "yes"))
+    conn.commit()
+    accounts = [tuple(r) for r in conn.execute("SELECT * FROM bot_competition_accounts")]
+    assert arena._adaptive_backfill_learning_labels() == 1
+    assert arena._adaptive_backfill_learning_labels() == 0
+    assert tuple(conn.execute(
+        "SELECT market_result,realized_net FROM bot_competition_trades WHERE engine='adaptive_intelligence'"
+    ).fetchone()) == ("yes", -0.2)
+    assert conn.execute("SELECT market_result FROM bot_competition_trades WHERE engine='original_champion'").fetchone()[0] is None
+    assert accounts == [tuple(r) for r in conn.execute("SELECT * FROM bot_competition_accounts")]
+    assert arena._resolved_learning_coverage("adaptive_intelligence")["unique_strategy_event_labels"] == 1
+    conn.close()
