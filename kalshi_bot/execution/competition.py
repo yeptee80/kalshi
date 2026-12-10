@@ -1883,6 +1883,77 @@ class CompetitionArena:
                 }
         return result
 
+    def _adaptive_exit_vs_official_hold(self) -> dict:
+        """Compare each labeled Adaptive close with holding that same fill to settlement.
+
+        This uses the same entry, side, contracts, and official binary result. It is
+        a terminal-outcome counterfactual, not a quote-path replay: it cannot say
+        whether an intermediate exit would have been executable at the observed
+        time. Unlabeled early exits are reported separately rather than guessed.
+        """
+        rows = self.conn.execute(
+            "SELECT strategy,COALESCE(NULLIF(event_ticker,''),ticker),ticker,side,contracts,"
+            "entry_price,entry_fee,exit_fee,realized_net,close_reason,market_result "
+            "FROM bot_competition_trades WHERE engine='adaptive_intelligence' AND status='closed' "
+            "AND realized_net IS NOT NULL ORDER BY closed_at,id"
+        ).fetchall()
+        groups: dict[str, dict] = {}
+        total_labeled = 0
+        total_unlabeled = 0
+        for (strategy, event, ticker, side, contracts, entry, entry_fee, exit_fee,
+             actual_net, close_reason, result) in rows:
+            reason = str(close_reason or "unknown")
+            side = str(side or "").lower()
+            result = str(result or "").lower()
+            group = groups.setdefault(reason, {
+                "positions": 0, "labeled_positions": 0, "events": {},
+                "actual_net_after_fees": 0.0, "hold_to_settlement_net": 0.0,
+                "hold_positive_positions": 0, "actual_positive_positions": 0,
+            })
+            group["positions"] += 1
+            group["actual_net_after_fees"] += float(actual_net or 0.0)
+            if result not in {"yes", "no"} or side not in {"yes", "no"}:
+                total_unlabeled += 1
+                continue
+            total_labeled += 1
+            group["labeled_positions"] += 1
+            payout = 1.0 if result == side else 0.0
+            hold_net = (payout - float(entry or 0.0)) * float(contracts or 0.0) - float(entry_fee or 0.0)
+            group["hold_to_settlement_net"] += hold_net
+            group["hold_positive_positions"] += int(hold_net > 0.0)
+            group["actual_positive_positions"] += int(float(actual_net or 0.0) > 0.0)
+            event_key = (str(strategy or "unknown"), str(event or ticker))
+            event_totals = group["events"].setdefault(event_key, [0.0, 0.0, 0])
+            event_totals[0] += float(actual_net or 0.0)
+            event_totals[1] += hold_net
+            event_totals[2] += 1
+
+        by_reason = {}
+        for reason, group in groups.items():
+            events = list(group["events"].values())
+            actual = float(group["actual_net_after_fees"])
+            hold = float(group["hold_to_settlement_net"])
+            by_reason[reason] = {
+                "positions": group["positions"],
+                "labeled_positions": group["labeled_positions"],
+                "unlabeled_positions": group["positions"] - group["labeled_positions"],
+                "unique_strategy_events": len(events),
+                "actual_net_all_positions": round(actual, 4),
+                "actual_net_labeled_positions": round(sum(e[0] for e in events), 4),
+                "hold_to_settlement_net_labeled_positions": round(hold, 4),
+                "hold_minus_actual_labeled_positions": round(hold - sum(e[0] for e in events), 4),
+                "hold_would_be_positive_positions": group["hold_positive_positions"],
+                "actual_positive_labeled_positions": group["actual_positive_positions"],
+                "event_aggregated_hold_minus_actual": round(sum(e[1] - e[0] for e in events), 4),
+            }
+        return {
+            "method": "same completed fills held to cached official binary settlement; actual exit includes recorded fees; settlement counterfactual subtracts entry cost and entry fee; no path replay",
+            "closed_positions": len(rows),
+            "officially_labeled_positions": total_labeled,
+            "unlabeled_positions_not_guessed": total_unlabeled,
+            "by_exit_reason": by_reason,
+        }
+
     def _adaptive_decision_audit(self, books: dict[str, Book]) -> dict:
         """Audit early versus later results and independent sports forecasts."""
         engine = "adaptive_intelligence"
@@ -1931,6 +2002,7 @@ class CompetitionArena:
                 "within_limit": current_exposure <= limit + 1e-8,
                 "shadow_validation": self._copy_a_reward_audit(engine)["variants"],
                 "loss_quarantine": self._adaptive_loss_quarantine(),
+                "same_position_exit_vs_official_hold": self._adaptive_exit_vs_official_hold(),
                 "activation": "shadow_only"}
 
     def _master_source_weights(self) -> dict:

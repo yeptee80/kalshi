@@ -1372,3 +1372,40 @@ def test_adaptive_backfill_official_labels_without_changing_money(tmp_path):
     assert accounts == [tuple(r) for r in conn.execute("SELECT * FROM bot_competition_accounts")]
     assert arena._resolved_learning_coverage("adaptive_intelligence")["unique_strategy_event_labels"] == 1
     conn.close()
+
+
+def test_adaptive_exit_audit_compares_same_fill_with_official_hold_and_keeps_unknowns(tmp_path):
+    conn = state.connect(tmp_path / "adaptive-exit-counterfactual.db")
+    arena = CompetitionArena(conn)
+    trades = (
+        ("EXIT-WOULD-RECOVER", "yes", 0.40, 0.01, -0.20, "yes"),
+        ("EXIT-REMAINS-LOSS", "no", 0.30, 0.01, -0.35, "yes"),
+        ("EXIT-UNLABELED", "yes", 0.50, 0.01, -0.12, None),
+    )
+    for index, (ticker, side, entry, fee, actual, result) in enumerate(trades):
+        conn.execute(
+            "INSERT INTO bot_competition_trades "
+            "(engine,ticker,side,contracts,entry_price,entry_fee,exit_fee,realized_net,"
+            "strategy,event_ticker,fair_value_yes,market_result,opened_at,closed_at,close_reason,status) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'closed')",
+            ("adaptive_intelligence", ticker, side, 1, entry, fee, 0.02, actual,
+             "adaptive_model_edge", f"EVENT-{index}", 0.7, result,
+             f"2026-11-{index + 1:02d}T00:00:00+00:00",
+             f"2026-11-{index + 1:02d}T00:01:00+00:00",
+             "experimental_dynamic_loss_protection"),
+        )
+    conn.commit()
+
+    audit = arena._adaptive_exit_vs_official_hold()
+    dynamic = audit["by_exit_reason"]["experimental_dynamic_loss_protection"]
+
+    assert audit["closed_positions"] == 3
+    assert audit["officially_labeled_positions"] == 2
+    assert audit["unlabeled_positions_not_guessed"] == 1
+    assert dynamic["unique_strategy_events"] == 2
+    assert dynamic["actual_net_all_positions"] == -0.67
+    assert dynamic["hold_to_settlement_net_labeled_positions"] == 0.28
+    assert dynamic["hold_minus_actual_labeled_positions"] == 0.83
+    assert dynamic["hold_would_be_positive_positions"] == 1
+    assert dynamic["actual_positive_labeled_positions"] == 0
+    conn.close()
