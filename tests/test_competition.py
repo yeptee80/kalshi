@@ -1248,3 +1248,58 @@ def test_competition_settlement_worker_uses_verified_market_result(tmp_path):
         "SELECT status,market_result,close_reason FROM bot_competition_trades"
     ).fetchone()) == ("closed", "yes", "official_settlement")
     conn.close()
+
+
+def test_competition_scalar_settlement_uses_official_value_and_preserves_ledgers(tmp_path):
+    conn = state.connect(tmp_path / "competition-scalar-settlement.db")
+    arena = CompetitionArena(conn)
+    book = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
+    arena.run([market()], {"KXTEST-EVENT": book}, Context(), [PositiveEdge()], {})
+    before_cash = conn.execute(
+        "SELECT cash FROM bot_competition_accounts WHERE engine='original_champion'"
+    ).fetchone()[0]
+
+    settled = arena._settle_ticker("KXTEST-EVENT", "scalar", 0.70)
+
+    assert settled == 3
+    row = conn.execute(
+        "SELECT status,market_result,exit_price,realized_net FROM bot_competition_trades "
+        "WHERE engine='original_champion'"
+    ).fetchone()
+    assert tuple(row[:3]) == ("closed", "scalar", 0.70)
+    expected_cash = before_cash + 0.70 * conn.execute(
+        "SELECT contracts FROM bot_competition_trades WHERE engine='original_champion'"
+    ).fetchone()[0]
+    assert conn.execute(
+        "SELECT cash FROM bot_competition_accounts WHERE engine='original_champion'"
+    ).fetchone()[0] == expected_cash
+    conn.close()
+
+
+def test_probability_learning_deduplicates_completed_outcomes_once_per_event(tmp_path):
+    conn = state.connect(tmp_path / "adaptive-learning-dedup.db")
+    arena = CompetitionArena(conn)
+    for index, ticker in enumerate(("LEARN-A", "LEARN-B")):
+        conn.execute(
+            "INSERT INTO bot_competition_trades"
+            "(engine,ticker,side,contracts,entry_price,entry_fee,exit_price,exit_fee,realized_net,"
+            "strategy,event_ticker,fair_value_yes,market_result,opened_at,closed_at,status) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'closed')",
+            ("adaptive_intelligence", ticker, "yes", 1, 0.4, 0.01, 1, 0, 0.59,
+             "sports_devig", "SAME-EVENT", 0.8, "yes",
+             f"2026-12-0{index + 1}T00:00:00+00:00",
+             f"2026-12-0{index + 1}T00:01:00+00:00"),
+        )
+    conn.commit()
+
+    _, evidence = arena._calibrate_probability(
+        "adaptive_intelligence", "sports_devig", "NEW-EVENT", 0.8,
+    )
+    coverage = arena._resolved_learning_coverage("adaptive_intelligence")
+
+    assert evidence["samples"] == 1
+    assert evidence["completed_trade_samples"] == 1
+    assert coverage["eligible_binary_trade_rows"] == 2
+    assert coverage["unique_strategy_event_labels"] == 1
+    assert coverage["duplicate_trade_labels_collapsed"] == 1
+    conn.close()

@@ -107,10 +107,13 @@ def observe_shadow_quotes(
 def settle_shadow_trades(
     conn: sqlite3.Connection, ticker: str, result: str, *,
     market_close_time: str | None = None,
+    settlement_value: float | None = None,
 ) -> int:
     """Resolve shadow holds when the venue publishes the market result."""
     result = str(result or "").lower()
-    if result not in ("yes", "no", "void"):
+    if result not in ("yes", "no", "void", "scalar"):
+        return 0
+    if result == "scalar" and (settlement_value is None or not 0.0 <= float(settlement_value) <= 1.0):
         return 0
     rows = conn.execute(
         "SELECT id,side,entry_price,entry_fee FROM bot_shadow_trades "
@@ -123,6 +126,10 @@ def settle_shadow_trades(
             hold_pnl = None
         elif result == "void":
             hold_pnl = -float(row["entry_fee"])
+        elif result == "scalar":
+            payout = (float(settlement_value) if row["side"] == "yes"
+                      else 1.0 - float(settlement_value))
+            hold_pnl = payout - float(row["entry_price"]) - float(row["entry_fee"])
         else:
             payout = 1.0 if row["side"] == result else 0.0
             hold_pnl = payout - float(row["entry_price"]) - float(row["entry_fee"])

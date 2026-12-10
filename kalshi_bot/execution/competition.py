@@ -140,6 +140,17 @@ def _dynamic_stop_loss(context: dict, entry_fill: float) -> tuple[float, str]:
     return stop, "atr_volatility_time_liquidity_adjusted"
 
 
+def _official_scalar_value(market) -> float | None:
+    """Read Kalshi's official scalar dollar payout only when it is valid."""
+    if not isinstance(market, dict) or market.get("settlement_value_dollars") is None:
+        return None
+    try:
+        value = float(market["settlement_value_dollars"])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) and 0.0 <= value <= 1.0 else None
+
+
 def _signal_invalidation(context: dict, entry_context: dict, net: float) -> str | None:
     """Return an auditable invalidation cause from refreshed signal features."""
     side = str(entry_context.get("side") or "yes")
@@ -557,8 +568,13 @@ class CompetitionArena:
                     errors += 1
                     continue
                 result = str((result_market or {}).get("result") or "").lower()
-                if result in ("yes", "no", "void"):
-                    settled += self._settle_ticker(ticker, result)
+                scalar_value = _official_scalar_value(result_market) if result == "scalar" else None
+                if result in ("yes", "no", "void") or (
+                    result == "scalar" and scalar_value is not None
+                    and str(result_market.get("status") or "").lower()
+                    in {"settled", "finalized", "determined", "resolved", "closed"}
+                ):
+                    settled += self._settle_ticker(ticker, result, scalar_value)
                     self._settlement_retry_at.pop(ticker, None)
                 else:
                     self._settlement_retry_at[ticker] = now + 60.0
@@ -569,25 +585,39 @@ class CompetitionArena:
                 self._settlement_retry_at[ticker] = now + 60.0
         return {"attempted": attempted, "settled": settled, "deferred": deferred, "errors": errors}
 
-    def _settle_ticker(self, ticker: str, result: str) -> int:
-        rows = self.conn.execute(
-            "SELECT id,engine,side,contracts,entry_price,entry_fee FROM bot_competition_trades "
-            "WHERE ticker=? AND status='open'", (ticker,),
-        ).fetchall()
-        for trade_id, engine, side, contracts, entry, entry_fee in rows:
-            payout = 0.5 if result == "void" else 1.0 if result == side else 0.0
-            net = (payout - float(entry)) * float(contracts) - float(entry_fee)
-            self.conn.execute(
-                "UPDATE bot_competition_trades SET exit_price=?,realized_net=?,market_result=?,"
-                "closed_at=?,close_reason='official_settlement',status='closed' WHERE id=? AND status='open'",
-                (payout, net, result, now_iso(), trade_id),
-            )
-            self.conn.execute(
-                "UPDATE bot_competition_accounts SET cash=cash+?,realized_net=realized_net+?,updated_at=? "
-                "WHERE engine=?", (payout * float(contracts), net, now_iso(), engine),
-            )
-        self.conn.commit()
-        return len(rows)
+    def _settle_ticker(self, ticker: str, result: str,
+                       settlement_value: float | None = None) -> int:
+        if result == "scalar" and (
+            settlement_value is None or not math.isfinite(float(settlement_value))
+            or not 0.0 <= float(settlement_value) <= 1.0
+        ):
+            return 0
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            rows = self.conn.execute(
+                "SELECT id,engine,side,contracts,entry_price,entry_fee FROM bot_competition_trades "
+                "WHERE ticker=? AND status='open'", (ticker,),
+            ).fetchall()
+            for trade_id, engine, side, contracts, entry, entry_fee in rows:
+                if result == "scalar":
+                    payout = float(settlement_value) if side == "yes" else 1.0 - float(settlement_value)
+                else:
+                    payout = 0.5 if result == "void" else 1.0 if result == side else 0.0
+                net = (payout - float(entry)) * float(contracts) - float(entry_fee)
+                self.conn.execute(
+                    "UPDATE bot_competition_trades SET exit_price=?,realized_net=?,market_result=?,"
+                    "closed_at=?,close_reason='official_settlement',status='closed' WHERE id=? AND status='open'",
+                    (payout, net, result, now_iso(), trade_id),
+                )
+                self.conn.execute(
+                    "UPDATE bot_competition_accounts SET cash=cash+?,realized_net=realized_net+?,updated_at=? "
+                    "WHERE engine=?", (payout * float(contracts), net, now_iso(), engine),
+                )
+            self.conn.commit()
+            return len(rows)
+        except Exception:
+            self.conn.rollback()
+            raise
 
     @staticmethod
     def strategy_sets(champion: list[Strategy]) -> dict[str, list[Strategy]]:
@@ -988,10 +1018,21 @@ class CompetitionArena:
             hold_reason = ""
             next_peak = float(peak)
             net_per = None
-            if result in ("yes", "no", "void"):
+            scalar_value = _official_scalar_value(market.meta) if result == "scalar" and market else None
+            if result in ("yes", "no", "void") or (
+                result == "scalar" and scalar_value is not None
+                and str(market.meta.get("status") or "").lower()
+                in {"settled", "finalized", "determined", "resolved", "closed"}
+            ):
                 exit_price = (0.5 if result == "void" else
+                              (scalar_value if side == "yes" else 1.0 - scalar_value)
+                              if result == "scalar" else
                               1.0 if (result == side) else 0.0)
                 close_reason = "official_settlement"
+            elif result == "scalar":
+                # A terminal scalar result without an official payout value is
+                # not an executable quote; leave the position untouched.
+                hold_reason = "official_scalar_value_missing_or_unverified"
             elif exit_price is not None:
                 net_per = (exit_price - float(entry)
                            - float(entry_fee) / max(float(contracts), 1e-9)
@@ -1288,18 +1329,46 @@ class CompetitionArena:
              entry_context_json, exit_variants_json, observation_count, hold_reasons_json) = row
             market = by_ticker.get(str(ticker))
             result = str((market.meta.get("result") if market else old_result) or "").lower()
-            if result not in ("yes", "no", "void"):
+            resolved_meta = market.meta if market else {}
+            if result not in ("yes", "no", "void", "scalar"):
                 settled = self.conn.execute(
-                    "SELECT lower(COALESCE(result,'')) FROM markets WHERE ticker=?", (str(ticker),),
+                    "SELECT raw FROM markets WHERE ticker=?", (str(ticker),),
                 ).fetchone()
-                result = str(settled[0] or "") if settled else ""
-            if result in ("yes", "no", "void"):
-                payout = 0.5 if result == "void" else 1.0 if result == side else 0.0
+                if settled:
+                    try:
+                        from kalshi_bot.data.store import decode_market_payload
+                        resolved_meta = decode_market_payload(settled[0]) or {}
+                        result = str(resolved_meta.get("result") or "").lower()
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        result = ""
+            scalar_value = _official_scalar_value(resolved_meta) if result == "scalar" else None
+            scalar_terminal = (result == "scalar" and scalar_value is not None
+                               and str(resolved_meta.get("status") or "").lower()
+                               in {"settled", "finalized", "determined", "resolved", "closed"})
+            if result in ("yes", "no", "void") or scalar_terminal:
+                if result == "void":
+                    payout = 0.5
+                elif result == "scalar":
+                    payout = scalar_value if side == "yes" else 1.0 - scalar_value
+                else:
+                    payout = 1.0 if result == side else 0.0
                 hold_net = payout - float(entry) - float(entry_fee)
                 self.conn.execute(
                     "UPDATE bot_competition_experiments SET market_result=?,hold_net=?,"
                     "hold_exit_price=?,status='settled',resolved_at=? WHERE id=?",
                     (result, hold_net, payout, now_iso(), experiment_id),
+                )
+                continue
+            if result == "scalar":
+                reasons = json.loads(hold_reasons_json or "{}")
+                reasons["official_scalar_value_unverified"] = int(
+                    reasons.get("official_scalar_value_unverified", 0)
+                ) + 1
+                self.conn.execute(
+                    "UPDATE bot_competition_experiments SET exit_observation_count=?,"
+                    "exit_hold_reasons_json=? WHERE id=?",
+                    (int(observation_count or 0) + 1,
+                     json.dumps(reasons, sort_keys=True), experiment_id),
                 )
                 continue
             book = books.get(str(ticker))
@@ -2361,6 +2430,8 @@ class CompetitionArena:
                 "settled_predictions": sample_count, "prediction_accuracy": accuracy,
                 "prediction_brier": model_brier, "market_implied_brier": market_brier,
                 "learning_improvement_brier": learning_improvement,
+                "resolved_learning_coverage": self._resolved_learning_coverage(engine),
+                "prediction_confidence_calibration": self._confidence_calibration(engine),
                 "performance_by_category": by_category,
                 "performance_by_requested_category": by_requested_category,
                 "losing_trade_diagnostics": self._loss_diagnostics(engine),
@@ -2400,6 +2471,59 @@ class CompetitionArena:
         for result in groups.values():
             result["net_pnl_after_fees"] = round(result["net_pnl_after_fees"], 4)
         return groups
+
+    def _resolved_learning_coverage(self, engine: str) -> dict:
+        """Count official binary labels once per strategy/event; report scalar separately."""
+        rows = self.conn.execute(
+            "SELECT strategy,COALESCE(NULLIF(event_ticker,''),ticker) event_key,"
+            "market_result,COUNT(*) AS n FROM bot_competition_trades WHERE engine=? "
+            "AND status='closed' AND market_result IN ('yes','no','scalar') "
+            "GROUP BY strategy,event_key,market_result", (engine,),
+        ).fetchall()
+        binary_rows = sum(int(row[3]) for row in rows if row[2] in ("yes", "no"))
+        binary_events = {(str(row[0]), str(row[1])) for row in rows
+                         if row[2] in ("yes", "no")}
+        scalar_rows = sum(int(row[3]) for row in rows if row[2] == "scalar")
+        return {
+            "eligible_binary_trade_rows": binary_rows,
+            "unique_strategy_event_labels": len(binary_events),
+            "duplicate_trade_labels_collapsed": max(0, binary_rows - len(binary_events)),
+            "scalar_outcomes_excluded_from_binary_probability_learning": scalar_rows,
+            "deduplication_key": "engine + strategy + official event; one directional label",
+        }
+
+    def _confidence_calibration(self, engine: str) -> dict:
+        """Audit directional forecast confidence against unique official outcomes."""
+        rows = self.conn.execute(
+            "WITH ranked AS (SELECT fair_value_yes,side,market_result,realized_net,"
+            "ROW_NUMBER() OVER (PARTITION BY COALESCE(NULLIF(event_ticker,''),ticker) "
+            "ORDER BY closed_at,id) AS rn FROM bot_competition_trades WHERE engine=? "
+            "AND status='closed' AND market_result IN ('yes','no')) "
+            "SELECT fair_value_yes,side,market_result,realized_net FROM ranked WHERE rn=1",
+            (engine,),
+        ).fetchall()
+        bounds = ((0.0, 0.60), (0.60, 0.80), (0.80, 0.90),
+                  (0.90, 0.95), (0.95, 0.99), (0.99, 1.000001))
+        bins = []
+        for low, high in bounds:
+            selected = []
+            for row in rows:
+                fair, side, result = float(row[0]), str(row[1]), str(row[2])
+                confidence = fair if side == "yes" else 1.0 - fair
+                if low <= confidence < high:
+                    selected.append((confidence, float(result == side), float(row[3] or 0.0)))
+            if selected:
+                bins.append({
+                    "confidence_range": f"{low:.2f}-{min(high, 1.0):.2f}",
+                    "unique_events": len(selected),
+                    "mean_predicted_side_probability": round(sum(x[0] for x in selected) / len(selected), 6),
+                    "empirical_side_win_rate": round(sum(x[1] for x in selected) / len(selected), 6),
+                    "overconfidence_gap": round(
+                        sum(x[0] - x[1] for x in selected) / len(selected), 6),
+                    "mean_realized_net": round(sum(x[2] for x in selected) / len(selected), 6),
+                })
+        return {"unique_official_binary_events": len(rows), "confidence_bins": bins,
+                "method": "one earliest closed trade per event; directional side probability"}
 
     def _loss_diagnostics(self, engine: str) -> list[dict]:
         """Summarize realized loss causes without changing trading decisions."""

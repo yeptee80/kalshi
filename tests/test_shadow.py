@@ -70,6 +70,32 @@ def test_shadow_learning_waits_for_distinct_market_sample_floor(tmp_path):
     conn.close()
 
 
+def test_scalar_shadow_result_is_fee_aware_and_settled_once(tmp_path):
+    conn = state.connect(tmp_path / "scalar-shadow.db")
+    stamp = dt.datetime.now(dt.UTC)
+    yes = Signal("SCALAR-YES", "yes", 1, 0.8, strategy="scalar-test")
+    no = Signal("SCALAR-NO", "no", 1, 0.2, strategy="scalar-test")
+    record_shadow_signal(conn, yes, 0.40, observed_at=stamp, skip_reason="validation")
+    record_shadow_signal(conn, no, 0.40, observed_at=stamp, skip_reason="validation")
+
+    assert settle_shadow_trades(conn, "SCALAR-YES", "scalar", settlement_value=0.70) == 1
+    assert settle_shadow_trades(conn, "SCALAR-YES", "scalar", settlement_value=0.70) == 0
+    assert settle_shadow_trades(conn, "SCALAR-NO", "scalar", settlement_value=0.70) == 1
+    yes_pnl = conn.execute(
+        "SELECT hold_pnl FROM bot_shadow_trades WHERE ticker='SCALAR-YES'"
+    ).fetchone()[0]
+    no_pnl = conn.execute(
+        "SELECT hold_pnl FROM bot_shadow_trades WHERE ticker='SCALAR-NO'"
+    ).fetchone()[0]
+    assert yes_pnl == pytest.approx(0.30 - conn.execute(
+        "SELECT entry_fee FROM bot_shadow_trades WHERE ticker='SCALAR-YES'"
+    ).fetchone()[0])
+    assert no_pnl == pytest.approx(-0.10 - conn.execute(
+        "SELECT entry_fee FROM bot_shadow_trades WHERE ticker='SCALAR-NO'"
+    ).fetchone()[0])
+    conn.close()
+
+
 def test_shadow_research_deduplicates_repeated_contracts_by_event(tmp_path):
     conn = state.connect(tmp_path / "shadow-dedup.db")
     conn.execute("INSERT INTO markets(ticker,event_ticker,status,result) VALUES('A','EVENT-1','settled','no')")

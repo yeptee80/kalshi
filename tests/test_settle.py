@@ -104,6 +104,67 @@ def test_void_refunds_cost_basis(tmp_path):
     assert state.get_positions(conn, "paper") == {}
 
 
+def test_official_scalar_settlement_uses_published_value_for_both_sides(tmp_path):
+    conn = _conn(tmp_path)
+    state.apply_fill_to_position(conn, "paper", "KXSCALAR-YES", 10.0, 0.40, "s")
+    state.apply_fill_to_position(conn, "paper", "KXSCALAR-NO", -10.0, 0.60, "s")
+    client = FakeClient({
+        "KXSCALAR-YES": {"ticker": "KXSCALAR-YES", "status": "finalized",
+                         "result": "scalar", "settlement_value_dollars": "0.70"},
+        "KXSCALAR-NO": {"ticker": "KXSCALAR-NO", "status": "determined",
+                        "result": "scalar", "settlement_value_dollars": "0.70"},
+    })
+
+    records = asyncio.run(settle.settle_open_positions(client, conn, "paper"))
+
+    by_ticker = {record.ticker: record for record in records}
+    assert by_ticker["KXSCALAR-YES"].payout == pytest.approx(7.0)
+    assert by_ticker["KXSCALAR-YES"].realized_pnl == pytest.approx(3.0)
+    assert by_ticker["KXSCALAR-NO"].payout == pytest.approx(3.0)
+    assert by_ticker["KXSCALAR-NO"].realized_pnl == pytest.approx(-1.0)
+    assert state.get_positions(conn, "paper") == {}
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_trade_outcomes WHERE outcome='scalar'"
+    ).fetchone()[0] == 2
+    assert conn.execute(
+        "SELECT SUM(amount) FROM bot_cash_ledger WHERE kind='settlement'"
+    ).fetchone()[0] == pytest.approx(10.0)
+    assert asyncio.run(settle.settle_open_positions(client, conn, "paper")) == []
+    assert conn.execute("SELECT COUNT(*) FROM bot_settlements").fetchone()[0] == 2
+
+
+def test_cached_official_scalar_value_can_settle_without_relookup(tmp_path):
+    conn = _conn(tmp_path)
+    ticker = "KXSCALAR-CACHED"
+    state.apply_fill_to_position(conn, "paper", ticker, -5.0, 0.20, "s")
+    upsert_market(conn, {
+        "ticker": ticker, "status": "determined", "result": "scalar",
+        "settlement_value_dollars": "0.70",
+    }, "KXSCALAR")
+
+    class UnavailableClient:
+        async def get_market(self, _ticker):
+            raise AssertionError("cached official scalar value should be used")
+
+    records = asyncio.run(settle.settle_open_positions(UnavailableClient(), conn, "paper"))
+    assert records[0].payout == pytest.approx(1.5)
+    assert state.get_positions(conn, "paper") == {}
+
+
+def test_scalar_without_official_value_does_not_settle_or_change_cash(tmp_path):
+    conn = _conn(tmp_path)
+    state.apply_fill_to_position(conn, "paper", "KXSCALAR-MISSING", 10.0, 0.40, "s")
+    client = FakeClient({
+        "KXSCALAR-MISSING": {"ticker": "KXSCALAR-MISSING", "status": "determined",
+                             "result": "scalar"},
+    })
+
+    assert asyncio.run(settle.settle_open_positions(client, conn, "paper")) == []
+    assert "KXSCALAR-MISSING" in state.get_positions(conn, "paper")
+    assert conn.execute("SELECT COUNT(*) FROM bot_settlements").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM bot_trade_outcomes").fetchone()[0] == 0
+
+
 def test_undetermined_left_open(tmp_path):
     conn = _conn(tmp_path)
     _seed_no_position(conn)

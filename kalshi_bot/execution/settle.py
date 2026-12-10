@@ -45,6 +45,7 @@ from kalshi_bot.execution.util import market_close_time
 log = logging.getLogger("kalshi_bot.settle")
 
 DECISIVE = {"yes", "no", "void"}
+SCALAR_RESULT = "scalar"
 # Kalshi's public market API reports the official final state as
 # ``determined`` for many contracts (including the ZEC contract held by the
 # paper account). Only decisive outcomes are accepted below, so recognizing
@@ -145,6 +146,8 @@ def _refresh_position_market_metadata(conn: sqlite3.Connection, ticker: str, mar
             row is None
             or str(row["status"] or "") != str(market.get("status") or "")
             or str(row["result"] or "") != str(market.get("result") or "")
+            or (market.get("settlement_value_dollars") is not None
+                and payload.get("settlement_value_dollars") != market.get("settlement_value_dollars"))
             or (incoming_close and str(row["close_time"] or "") != str(incoming_close))
             or (incoming_expiration and str(row["expiration_time"] or "") != str(incoming_expiration))
             or (stored_category_missing and bool(payload.get("_paper_category") or payload.get("category")))
@@ -178,7 +181,9 @@ def _market_priority(conn: sqlite3.Connection, ticker: str, now_ts: float) -> tu
         except (TypeError, ValueError, json.JSONDecodeError):
             pass
     close_ts = _parse_market_time(close_time)
-    if status in TERMINAL_STATUSES and result in DECISIVE:
+    if status in TERMINAL_STATUSES and (
+        result in DECISIVE or (result == SCALAR_RESULT and _scalar_settlement_value(row["raw"] if row else None) is not None)
+    ):
         bucket = 0
     elif close_ts is not None and close_ts <= now_ts:
         bucket = 1
@@ -204,7 +209,11 @@ def _cached_decisive_market(conn: sqlite3.Connection, ticker: str) -> dict | Non
         market = {}
     result = str(row["result"] or market.get("result") or "").lower()
     status = str(row["status"] or market.get("status") or "").lower()
-    if result not in DECISIVE or status not in TERMINAL_STATUSES:
+    if result not in DECISIVE and not (
+        result == SCALAR_RESULT and _scalar_settlement_value(market) is not None
+    ):
+        return None
+    if status not in TERMINAL_STATUSES:
         return None
     market.update({"ticker": ticker, "status": row["status"], "result": result})
     return market
@@ -215,19 +224,40 @@ class SettlementRecord:
     ticker: str
     strategy: str
     contracts: float   # signed yes-contracts settled
-    result: str        # 'yes' | 'no' | 'void'
+    result: str        # 'yes' | 'no' | 'void' | 'scalar'
     payout: float
     cost_basis: float
     realized_pnl: float
 
 
-def _payout(qty: float, avg: float, result: str) -> tuple[float, float, float]:
+def _scalar_settlement_value(market) -> float | None:
+    """Accept only Kalshi's official dollar settlement value, in [0, 1]."""
+    if isinstance(market, (str, bytes)):
+        try:
+            market = decode_market_payload(market)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+    if not isinstance(market, dict) or market.get("settlement_value_dollars") is None:
+        return None
+    try:
+        value = float(market["settlement_value_dollars"])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if 0.0 <= value <= 1.0 else None
+
+
+def _payout(qty: float, avg: float, result: str,
+            settlement_value: float | None = None) -> tuple[float, float, float]:
     """Return (cost_basis, payout, realized_pnl) for a decisive result."""
     cost_basis = qty * avg if qty > 0 else -qty * (1.0 - avg)
     if result == "yes":
         payout = max(qty, 0.0)
     elif result == "no":
         payout = max(-qty, 0.0)
+    elif result == SCALAR_RESULT:
+        if settlement_value is None or not 0.0 <= settlement_value <= 1.0:
+            raise ValueError("official scalar settlement value is missing or invalid")
+        payout = max(qty, 0.0) * settlement_value + max(-qty, 0.0) * (1.0 - settlement_value)
     else:  # void -> refund
         payout = cost_basis
     return cost_basis, payout, payout - cost_basis
@@ -378,27 +408,33 @@ async def settle_open_positions(
         _refresh_position_market_metadata(conn, ticker, market)
         result = str(market.get("result") or "").lower()
         status = str(market.get("status") or "").lower()
-        if result not in DECISIVE or status not in TERMINAL_STATUSES:
+        scalar_value = _scalar_settlement_value(market) if result == SCALAR_RESULT else None
+        decisive = result in DECISIVE or (result == SCALAR_RESULT and scalar_value is not None)
+        if not decisive or status not in TERMINAL_STATUSES:
+            reason = ("official scalar settlement value missing or invalid" if result == SCALAR_RESULT
+                      else "official settlement result pending")
             log.info("settle: %s not decisive (status=%s result=%r); skip",
                      ticker, market.get("status"), result)
             if pos is not None:
                 _log_settlement_hold(conn, pos, ticker, "market expiration observed but public result is not decisive; keep position open")
             _record_settlement_retry(
                 conn, progress, ticker,
-                reason=f"official result pending status={status or 'unknown'}",
+                reason=f"{reason}; status={status or 'unknown'}",
                 retry_after=60.0,
             )
             continue
-        try:
-            resolve_feature_sample(conn, ticker, result)
-        except Exception:
-            log.exception("settle: market-feature label update failed for %s", ticker)
+        if result in DECISIVE:
+            try:
+                resolve_feature_sample(conn, ticker, result)
+            except Exception:
+                log.exception("settle: market-feature label update failed for %s", ticker)
         # Observation/learning sidecars must never prevent a real paper
         # position from being settled if their own persistence has a problem.
         try:
             settled_shadow = settle_shadow_trades(
                 conn, ticker, result,
                 market_close_time=market.get("close_time") or market.get("expiration_time"),
+                settlement_value=scalar_value,
             )
         except Exception:
             settled_shadow = 0
@@ -414,7 +450,7 @@ async def settle_open_positions(
         if pos is None:
             continue
         qty, avg, strategy = pos["contracts"], pos["avg_price"], pos["strategy"]
-        cost_basis, payout, pnl = _payout(qty, avg, result)
+        cost_basis, payout, pnl = _payout(qty, avg, result, scalar_value)
         # Entry fees track the surviving position quantity and decline
         # proportionally on partial closes; previously closed quantity's fees
         # must not be charged a second time at settlement.
@@ -430,6 +466,8 @@ async def settle_open_positions(
         if pnl - fees < -0.005:
             if pnl >= -0.005 and fees > 0:
                 loss_reason = "fees_eroded_gross_profit"
+            elif result == SCALAR_RESULT:
+                loss_reason = "scalar_settlement_loss; directional_probability_not_binary"
             elif winning_side in ("yes", "no") and entry_side != winning_side:
                 loss_reason = "position_direction_lost_at_settlement"
             else:
@@ -441,6 +479,7 @@ async def settle_open_positions(
             "entry_side": entry_side,
             "settlement_result": result,
             "exit_binary_value": 1.0 if result == "yes" else 0.0 if result == "no" else None,
+            "official_settlement_value_dollars": scalar_value,
             "predicted_yes_probability": float(signal_row["fair_value"]) if signal_row and signal_row["fair_value"] is not None else None,
             "entry_market_price": float(signal_row["market_price"]) if signal_row and signal_row["market_price"] is not None else None,
             "decision_reason": str(signal_row["reason"] or "") if signal_row else "unavailable: no linked signal snapshot",

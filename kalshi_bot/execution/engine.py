@@ -2000,6 +2000,8 @@ class ExecutionEngine:
                 "trailing_exits_completed": score.get("trailing_exits_completed"),
                 "returns_by_exit_type": score.get("returns_by_exit_type"),
                 "settled_predictions": score.get("settled_predictions"),
+                "resolved_learning_coverage": score.get("resolved_learning_coverage"),
+                "prediction_confidence_calibration": score.get("prediction_confidence_calibration"),
                 "yes_evaluated": score.get("yes_opportunities_evaluated"),
                 "no_evaluated": score.get("no_opportunities_evaluated"),
                 "unique_markets": score.get("unique_markets_evaluated"),
@@ -2051,9 +2053,16 @@ class ExecutionEngine:
             card = {field: summary.get(field) for field in fields}
             card.update(
                 paper_only=bool(competition_report.get("paper_only")),
-                learning_strategy_samples=sum(
+                shadow_calibration_strategy_samples=sum(
                     int(item.get("samples", 0) or 0) for item in learning.values()
                 ),
+                eligible_closed_binary_learning_events=(score.get(
+                    "resolved_learning_coverage", {}).get("unique_strategy_event_labels")),
+                closed_binary_trade_rows=(score.get(
+                    "resolved_learning_coverage", {}).get("eligible_binary_trade_rows")),
+                scalar_settlements_excluded_from_binary_learning=(score.get(
+                    "resolved_learning_coverage", {}).get(
+                        "scalar_outcomes_excluded_from_binary_probability_learning")),
                 active_learning_strategies=sum(
                     bool(item.get("active")) for item in learning.values()
                 ),
