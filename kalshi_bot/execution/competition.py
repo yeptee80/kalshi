@@ -2099,13 +2099,21 @@ class CompetitionArena:
                     )
                     review = review_candidate(
                         side=sig.side, strategy_yes_probability=fair,
-                        model_yes_probability=model_probability if engine == "adaptive_intelligence" else None,
+                        model_yes_probability=(
+                            model_probability if engine in EXPERIMENTAL_FUNDED_ENGINES else None
+                        ),
                         book=book, requested_contracts=float(max(1, planned_contracts)),
                         # Original Champion is the experimental aggressive
                         # personality: accept a smaller positive conservative
                         # edge, but never a negative fee/slippage-adjusted edge.
                         # All other engines retain the existing one-cent floor.
                         minimum_net_edge=0.005 if engine == "original_champion" else 0.01,
+                        require_validated_model_for_expensive_contract=(
+                            engine in EXPERIMENTAL_FUNDED_ENGINES
+                        ),
+                        require_validated_model_for_high_confidence=(
+                            engine in EXPERIMENTAL_FUNDED_ENGINES
+                        ),
                     )
                     if engine in EXPERIMENTAL_FUNDED_ENGINES:
                         planned_contracts = _risk_adjusted_contract_count(

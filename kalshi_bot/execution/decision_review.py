@@ -9,7 +9,9 @@ from kalshi_bot.execution.util import Book
 def review_candidate(*, side: str, strategy_yes_probability: float,
                      model_yes_probability: float | None, book: Book,
                      requested_contracts: float, slippage_buffer: float = 0.01,
-                     minimum_net_edge: float = 0.01) -> dict:
+                     minimum_net_edge: float = 0.01,
+                     require_validated_model_for_expensive_contract: bool = False,
+                     require_validated_model_for_high_confidence: bool = False) -> dict:
     """Estimate conservative net value using the actual executable book side.
 
     The strategy and validated model are scored separately. When both exist,
@@ -73,6 +75,19 @@ def review_candidate(*, side: str, strategy_yes_probability: float,
         failure_modes.append("uncertainty margin leaves too little expected net edge")
     if remaining_upside is not None and remaining_upside < minimum_net_edge:
         failure_modes.append("limited payout cannot cover entry and exit fees")
+    expensive_without_model = bool(
+        require_validated_model_for_expensive_contract
+        and executable_price is not None and executable_price >= 0.85
+        and model_side_probability is None
+    )
+    if expensive_without_model:
+        failure_modes.append("expensive contract requires an independent validated probability")
+    extreme_without_model = bool(
+        require_validated_model_for_high_confidence
+        and side_probability >= 0.95 and model_side_probability is None
+    )
+    if extreme_without_model:
+        failure_modes.append("extreme strategy probability requires an independent validated probability")
 
     allowed = bool(
         filled + 1e-9 >= float(requested_contracts)
@@ -80,6 +95,8 @@ def review_candidate(*, side: str, strategy_yes_probability: float,
         and conservative_net is not None and conservative_net >= minimum_net_edge
         and (spread is not None and 0.0 <= spread <= 0.20)
         and remaining_upside is not None and remaining_upside >= minimum_net_edge
+        and not expensive_without_model
+        and not extreme_without_model
     )
     return {
         "allowed": allowed,
@@ -97,5 +114,7 @@ def review_candidate(*, side: str, strategy_yes_probability: float,
         "expected_net_per_contract": raw_net,
         "conservative_net_per_contract": conservative_net,
         "remaining_upside_after_fees": remaining_upside,
+        "expensive_contract_requires_validated_model": expensive_without_model,
+        "extreme_probability_requires_validated_model": extreme_without_model,
         "failure_modes": failure_modes,
     }
