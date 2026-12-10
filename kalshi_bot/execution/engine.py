@@ -72,6 +72,8 @@ ORDERBOOK_REQUEST_TIMEOUT_SECONDS = 8.0
 CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS = 30.0
 CHAMPION_COPY_B_SCAN_MARKET_LIMIT = 12
 CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS = 15.0
+AGGRESSIVE_CHAMPION_SCAN_INTERVAL_SECONDS = 15.0
+AGGRESSIVE_CHAMPION_SCAN_MARKET_LIMIT = 6
 
 DEFAULT_SERIES = ["AUTO"]
 DEFAULT_STRATEGIES = ["cross_market_candles"]
@@ -345,6 +347,14 @@ class ExecutionEngine:
             "last_scan_at": None, "last_error": None,
             "malformed_market_rows": 0, "empty_catalog_scans": 0,
         }
+        self._aggressive_scan_rotation_offset = 0
+        self._aggressive_scan_last_started: float | None = None
+        self._aggressive_scan_metrics = {
+            "runs": 0, "errors": 0, "rate_limit_errors": 0,
+            "fresh_quotes": 0, "shared_quotes_reused": 0,
+            "last_scan_at": None, "last_error": None,
+            "malformed_market_rows": 0, "empty_catalog_scans": 0,
+        }
 
         self.risk = RiskManager(
             settings,
@@ -399,6 +409,9 @@ class ExecutionEngine:
         copy_b_scan_task = asyncio.create_task(
             self._champion_copy_b_scan_loop(), name="champion-copy-b-fast-scan",
         )
+        aggressive_scan_task = asyncio.create_task(
+            self._aggressive_champion_scan_loop(), name="aggressive-champion-fast-scan",
+        )
         learning_task = asyncio.create_task(self._background_model_training(), name="paper-model-training")
         settlement_task = asyncio.create_task(self._settlement_monitor(), name="paper-settlement-monitor")
         storage_task = asyncio.create_task(self._storage_monitor(), name="paper-storage-monitor")
@@ -426,10 +439,10 @@ class ExecutionEngine:
                         timeout=max(self.interval, 30.0) if disk_full else self.interval,
                     )
         finally:
-            for task in (discovery_task, monitor_task, copy_b_scan_task,
+            for task in (discovery_task, monitor_task, copy_b_scan_task, aggressive_scan_task,
                          learning_task, settlement_task, storage_task):
                 task.cancel()
-            for task in (discovery_task, monitor_task, copy_b_scan_task,
+            for task in (discovery_task, monitor_task, copy_b_scan_task, aggressive_scan_task,
                          learning_task, settlement_task, storage_task):
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
@@ -1045,31 +1058,93 @@ class ExecutionEngine:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=remaining)
 
+    async def _aggressive_champion_scan_loop(self) -> None:
+        """Run Aggressive Champion's isolated scan on a guarded 15-second cadence."""
+        failure_streak = 0
+        delay = AGGRESSIVE_CHAMPION_SCAN_INTERVAL_SECONDS
+        while not self._stop.is_set():
+            iteration_started = asyncio.get_running_loop().time()
+            try:
+                quote_errors = await self._scan_aggressive_champion_once()
+                if quote_errors:
+                    self._aggressive_scan_metrics["errors"] += quote_errors
+                    self._aggressive_scan_metrics["last_error"] = "quote_refresh_failure"
+                    state.set_status(self.conn, "aggressive_champion_fast_scan", json.dumps(
+                        self._aggressive_scan_metrics, sort_keys=True,
+                    ))
+                    self.conn.commit()
+                failure_streak = 0
+                delay = AGGRESSIVE_CHAMPION_SCAN_INTERVAL_SECONDS
+                self._aggressive_scan_metrics.pop("backoff_seconds", None)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failure_streak += 1
+                delay = min(300.0, AGGRESSIVE_CHAMPION_SCAN_INTERVAL_SECONDS
+                            * (2 ** min(failure_streak, 4)))
+                if isinstance(exc, KalshiAPIError) and exc.status == 429:
+                    self._aggressive_scan_metrics["rate_limit_errors"] += 1
+                self._aggressive_scan_metrics["errors"] += 1
+                self._aggressive_scan_metrics["last_error"] = type(exc).__name__
+                state.set_status(self.conn, "aggressive_champion_fast_scan", json.dumps(
+                    {**self._aggressive_scan_metrics, "backoff_seconds": delay,
+                     "target_interval_seconds": AGGRESSIVE_CHAMPION_SCAN_INTERVAL_SECONDS,
+                     "paper_only": True}, sort_keys=True,
+                ))
+                self.conn.commit()
+                log.warning("Aggressive Champion scan failed; backing off %.0fs (error=%s)",
+                            delay, type(exc).__name__)
+            remaining = max(0.0, delay - (asyncio.get_running_loop().time() - iteration_started))
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=remaining)
+
     async def _scan_champion_copy_b_once(self) -> int:
-        """Refresh a rotating set of financial quotes and evaluate Copy B only."""
+        return await self._scan_competition_engine_once("champion_copy_b")
+
+    async def _scan_aggressive_champion_once(self) -> int:
+        return await self._scan_competition_engine_once("aggressive_champion")
+
+    async def _scan_competition_engine_once(self, engine_name: str) -> int:
+        """Refresh a small rotating quote set and evaluate one isolated bot."""
+        aggressive = engine_name == "aggressive_champion"
+        metrics = self._aggressive_scan_metrics if aggressive else self._copy_b_scan_metrics
+        target_interval = (AGGRESSIVE_CHAMPION_SCAN_INTERVAL_SECONDS if aggressive
+                           else CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS)
+        market_limit = (AGGRESSIVE_CHAMPION_SCAN_MARKET_LIMIT if aggressive
+                        else CHAMPION_COPY_B_SCAN_MARKET_LIMIT)
+        rotation_offset = (self._aggressive_scan_rotation_offset if aggressive
+                           else self._copy_b_rotation_offset)
+        status_key = "aggressive_champion_fast_scan" if aggressive else "champion_copy_b_fast_scan"
+        label = "Aggressive Champion" if aggressive else "Champion Copy B"
+        # Both fast scanners share this quote cache, so an HTTP snapshot newer
+        # than the 15-second age bound is reused instead of refetched.
         cache = self.discovery.market_cache
         if not isinstance(cache, Mapping) or not cache:
-            self._copy_b_scan_metrics.update({
-                "runs": self._copy_b_scan_metrics["runs"] + 1,
-                "empty_catalog_scans": self._copy_b_scan_metrics["empty_catalog_scans"] + 1,
+            metrics.update({
+                "runs": metrics["runs"] + 1,
+                "empty_catalog_scans": metrics["empty_catalog_scans"] + 1,
                 "financial_markets_available": 0, "markets_evaluated": 0,
                 "last_scan_at": now_iso(), "last_error": None,
-                "target_interval_seconds": CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS,
+                "target_interval_seconds": target_interval,
                 "paper_only": True,
             })
-            state.set_status(self.conn, "champion_copy_b_fast_scan", json.dumps(
-                self._copy_b_scan_metrics, sort_keys=True,
+            state.set_status(self.conn, status_key, json.dumps(
+                metrics, sort_keys=True,
             ))
             self.conn.commit()
-            log.info("Champion Copy B fast scan %s", json.dumps(
-                self._copy_b_scan_metrics, sort_keys=True, separators=(",", ":"),
+            log.info("%s fast scan %s", label, json.dumps(
+                metrics, sort_keys=True, separators=(",", ":"),
             ))
             return 0
         started = asyncio.get_running_loop().time()
         cpu_started = time.process_time()
         rss_before = _process_rss_megabytes()
-        prior_scan_started = self._copy_b_last_scan_started
-        self._copy_b_last_scan_started = started
+        prior_scan_started = (self._aggressive_scan_last_started if aggressive
+                              else self._copy_b_last_scan_started)
+        if aggressive:
+            self._aggressive_scan_last_started = started
+        else:
+            self._copy_b_last_scan_started = started
         now = dt.datetime.now(dt.UTC)
         model_raw = state.get_status(self.conn, "adaptive_market_model", "{}") or "{}"
         try:
@@ -1078,7 +1153,7 @@ class ExecutionEngine:
             active_model = {}
         open_tickers = {str(row[0]) for row in self.conn.execute(
             "SELECT DISTINCT ticker FROM bot_competition_trades "
-            "WHERE engine='champion_copy_b' AND status='open'",
+            "WHERE engine=? AND status='open'", (engine_name,),
         )}
         eligible = []
         malformed_rows = 0
@@ -1119,26 +1194,30 @@ class ExecutionEngine:
         required = [by_ticker.pop(ticker) for ticker in sorted(open_tickers) if ticker in by_ticker]
         remaining = list(by_ticker.values())
         if remaining:
-            offset = self._copy_b_rotation_offset % len(remaining)
+            offset = rotation_offset % len(remaining)
             remaining = remaining[offset:] + remaining[:offset]
-            self._copy_b_rotation_offset = (offset + CHAMPION_COPY_B_SCAN_MARKET_LIMIT) % len(remaining)
-        candidate_slots = max(0, CHAMPION_COPY_B_SCAN_MARKET_LIMIT - len(required))
+            rotation_offset = (offset + market_limit) % len(remaining)
+            if aggressive:
+                self._aggressive_scan_rotation_offset = rotation_offset
+            else:
+                self._copy_b_rotation_offset = rotation_offset
+        candidate_slots = max(0, market_limit - len(required))
         markets = required + remaining[:candidate_slots]
         if not markets:
-            self._copy_b_scan_metrics.update({
-                "runs": self._copy_b_scan_metrics["runs"] + 1,
-                "malformed_market_rows": self._copy_b_scan_metrics["malformed_market_rows"] + malformed_rows,
+            metrics.update({
+                "runs": metrics["runs"] + 1,
+                "malformed_market_rows": metrics["malformed_market_rows"] + malformed_rows,
                 "financial_markets_available": len(eligible), "markets_evaluated": 0,
                 "last_scan_at": now_iso(), "last_error": None,
-                "target_interval_seconds": CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS,
+                "target_interval_seconds": target_interval,
                 "paper_only": True,
             })
-            state.set_status(self.conn, "champion_copy_b_fast_scan", json.dumps(
-                self._copy_b_scan_metrics, sort_keys=True,
+            state.set_status(self.conn, status_key, json.dumps(
+                metrics, sort_keys=True,
             ))
             self.conn.commit()
-            log.info("Champion Copy B fast scan %s", json.dumps(
-                self._copy_b_scan_metrics, sort_keys=True, separators=(",", ":"),
+            log.info("%s fast scan %s", label, json.dumps(
+                metrics, sort_keys=True, separators=(",", ":"),
             ))
             return 0
 
@@ -1170,7 +1249,7 @@ class ExecutionEngine:
                     if isinstance(exc, KalshiAPIError) and exc.status == 429:
                         raise
                     quote_errors += 1
-                    log.debug("Copy B quote unavailable for %s (%s)", ticker, type(exc).__name__)
+                    log.debug("fast-scanner quote unavailable for %s (%s)", ticker, type(exc).__name__)
                     continue
             if book.empty:
                 continue
@@ -1211,37 +1290,37 @@ class ExecutionEngine:
             books[ticker] = book
 
         if not states:
-            self._copy_b_scan_metrics["fresh_quotes"] += fresh_quotes
-            self._copy_b_scan_metrics["shared_quotes_reused"] += shared_reused
-            self._copy_b_scan_metrics["runs"] += 1
-            self._copy_b_scan_metrics["malformed_market_rows"] += malformed_rows
-            self._copy_b_scan_metrics.update({
+            metrics["fresh_quotes"] += fresh_quotes
+            metrics["shared_quotes_reused"] += shared_reused
+            metrics["runs"] += 1
+            metrics["malformed_market_rows"] += malformed_rows
+            metrics.update({
                 "financial_markets_available": len(eligible), "markets_evaluated": 0,
                 "last_scan_at": now_iso(), "last_error": None,
-                "target_interval_seconds": CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS,
+                "target_interval_seconds": target_interval,
                 "paper_only": True,
             })
-            state.set_status(self.conn, "champion_copy_b_fast_scan", json.dumps(
-                self._copy_b_scan_metrics, sort_keys=True,
+            state.set_status(self.conn, status_key, json.dumps(
+                metrics, sort_keys=True,
             ))
             self.conn.commit()
-            log.info("Champion Copy B fast scan %s", json.dumps(
-                self._copy_b_scan_metrics, sort_keys=True, separators=(",", ":"),
+            log.info("%s fast scan %s", label, json.dumps(
+                metrics, sort_keys=True, separators=(",", ":"),
             ))
             return quote_errors
         # Use the same fee, liquidity, probability, candlestick, loss-streak and
         # exposure checks as Copy B's regular competition pass.
         report = self.competition.run(
             states, books, load_context(self.conn), self.strategies, active_model,
-            engine_names=("champion_copy_b",),
+            engine_names=(engine_name,),
         )
         elapsed = asyncio.get_running_loop().time() - started
         cpu_seconds = time.process_time() - cpu_started
         rss_after = _process_rss_megabytes()
-        self._copy_b_scan_metrics.update({
-            "runs": self._copy_b_scan_metrics["runs"] + 1,
-            "fresh_quotes": self._copy_b_scan_metrics["fresh_quotes"] + fresh_quotes,
-            "shared_quotes_reused": self._copy_b_scan_metrics["shared_quotes_reused"] + shared_reused,
+        metrics.update({
+            "runs": metrics["runs"] + 1,
+            "fresh_quotes": metrics["fresh_quotes"] + fresh_quotes,
+            "shared_quotes_reused": metrics["shared_quotes_reused"] + shared_reused,
             "last_scan_at": now_iso(), "last_error": None,
             "scan_duration_seconds": round(elapsed, 3),
             "scan_start_gap_seconds": round(started - prior_scan_started, 3)
@@ -1253,20 +1332,20 @@ class ExecutionEngine:
             "rss_delta_megabytes": round(rss_after - rss_before, 2)
             if rss_after is not None and rss_before is not None else None,
             "financial_markets_available": len(eligible),
-            "malformed_market_rows": self._copy_b_scan_metrics["malformed_market_rows"] + malformed_rows,
+            "malformed_market_rows": metrics["malformed_market_rows"] + malformed_rows,
             "markets_evaluated": len(states),
-            "new_entries": report.get("engines", {}).get("champion_copy_b", {}).get("entries", 0),
-            "signals": report.get("engines", {}).get("champion_copy_b", {}).get("signals", 0),
-            "rejected": report.get("engines", {}).get("champion_copy_b", {}).get("rejected", 0),
-            "target_interval_seconds": CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS,
+            "new_entries": report.get("engines", {}).get(engine_name, {}).get("entries", 0),
+            "signals": report.get("engines", {}).get(engine_name, {}).get("signals", 0),
+            "rejected": report.get("engines", {}).get(engine_name, {}).get("rejected", 0),
+            "target_interval_seconds": target_interval,
             "paper_only": True,
         })
-        state.set_status(self.conn, "champion_copy_b_fast_scan", json.dumps(
-            self._copy_b_scan_metrics, sort_keys=True,
+        state.set_status(self.conn, status_key, json.dumps(
+            metrics, sort_keys=True,
         ))
         self.conn.commit()
-        log.info("Champion Copy B fast scan %s", json.dumps(
-            self._copy_b_scan_metrics, sort_keys=True, separators=(",", ":"),
+        log.info("%s fast scan %s", label, json.dumps(
+            metrics, sort_keys=True, separators=(",", ":"),
         ))
         return quote_errors
 
@@ -1978,7 +2057,7 @@ class ExecutionEngine:
                     ):
                         n_shadow_signals += 1
 
-        # Four isolated competitors share only the already-fetched market
+        # Isolated competitors share only the already-fetched market
         # states and books. Their cash, fills and risk checks live in separate
         # tables; this path cannot submit through the original paper executor.
         competition_report = self.competition.run(
@@ -2000,7 +2079,8 @@ class ExecutionEngine:
         competition_activity = competition_report.get("engines", {})
         compact_competition = {}
         for engine_name in ("original_champion", "champion_copy_a", "champion_copy_b",
-                            "adaptive_intelligence", "technical_quant", "master_brain"):
+                            "adaptive_intelligence", "technical_quant", "master_brain",
+                            "aggressive_champion"):
             score = competition_scores.get(engine_name, {})
             activity = competition_activity.get(engine_name, {})
             compact_competition[engine_name] = {

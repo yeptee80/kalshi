@@ -146,6 +146,148 @@ def test_champion_copies_have_independent_financial_ledgers_and_position_caps(tm
     conn.close()
 
 
+def test_aggressive_champion_inherits_original_strategy_but_not_its_results(tmp_path):
+    conn = state.connect(tmp_path / "aggressive-independent-ledger.db")
+    arena = CompetitionArena(conn)
+    conn.execute(
+        "UPDATE bot_competition_accounts SET cash=900,realized_net=-100 "
+        "WHERE engine='original_champion'"
+    )
+    conn.execute(
+        "INSERT INTO bot_competition_trades"
+        "(engine,ticker,side,contracts,entry_price,entry_fee,realized_net,strategy,"
+        "fair_value_yes,opened_at,closed_at,status) "
+        "VALUES('original_champion','ORIGINAL-HISTORY','yes',1,0.5,0,-1,'inherited',"
+        "0.4,'2026-12-09T00:00:00Z','2026-12-09T00:01:00Z','closed')"
+    )
+    conn.commit()
+    arena.strategy_sets = lambda champion: {
+        "original_champion": [PositiveEdge()],
+        "champion_copy_a": [], "champion_copy_b": [],
+        "aggressive_champion": [PositiveEdge()],
+        "adaptive_intelligence": [], "technical_quant": [], "master_brain": [],
+    }
+    candidate = market()
+    book = Book(bids=[(0.35, 100)], asks=[(0.36, 100)])
+    report = arena.run(
+        [candidate], {candidate.ticker: book}, Context(), [PositiveEdge()], {},
+        engine_names=("aggressive_champion",),
+    )
+
+    accounts = {row[0]: row[1] for row in conn.execute(
+        "SELECT engine,cash FROM bot_competition_accounts"
+    )}
+    assert accounts["original_champion"] == 900
+    assert accounts["aggressive_champion"] < 1000
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades "
+        "WHERE engine='original_champion' AND status='closed'"
+    ).fetchone()[0] == 1
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='aggressive_champion'"
+    ).fetchone()[0] == 1
+    assert report["leaderboard"]["aggressive_champion"]["closed_trades"] == 0
+    assert report["leaderboard"]["aggressive_champion"]["risk_profile"][
+        "daily_loss_limit_dollars"] == 100.0
+    assert report["leaderboard"]["aggressive_champion"]["open_exposure_limit"] <= 100.0
+    conn.close()
+
+
+def test_aggressive_calibration_uses_original_history_without_importing_pnl(tmp_path):
+    conn = state.connect(tmp_path / "aggressive-calibration-prior.db")
+    arena = CompetitionArena(conn)
+    for index in range(50):
+        observed = dt.datetime(2026, 10, 1, tzinfo=dt.UTC) + dt.timedelta(days=index)
+        conn.execute(
+            "INSERT INTO bot_competition_trades"
+            "(engine,ticker,side,contracts,entry_price,entry_fee,exit_price,exit_fee,realized_net,"
+            "strategy,event_ticker,fair_value_yes,market_result,opened_at,closed_at,status) "
+            "VALUES('original_champion',?,'yes',1,0.5,0,1,0,0,'inherited_strategy',?,'0.3',"
+            "'yes',?,?, 'closed')",
+            (f"ORIGINAL-CAL-{index}", f"ORIGINAL-EVENT-{index}",
+             observed.isoformat(), (observed + dt.timedelta(minutes=1)).isoformat()),
+        )
+    conn.commit()
+
+    calibrated, audit = arena._calibrate_probability(
+        "aggressive_champion", "inherited_strategy", "NEW-EVENT", 0.50,
+    )
+    assert audit["samples"] == 50
+    assert audit["inherited_original_samples"] == 50
+    assert audit["own_engine_samples"] == 0
+    assert audit["active"] is True
+    assert calibrated > 0.50
+    assert arena.leaderboard({})["aggressive_champion"]["closed_trades"] == 0
+    assert arena.leaderboard({})["original_champion"]["closed_trades"] == 50
+    conn.close()
+
+
+def test_aggressive_champion_respects_position_and_daily_loss_caps(tmp_path):
+    conn = state.connect(tmp_path / "aggressive-risk-caps.db")
+    arena = CompetitionArena(conn)
+    arena.strategy_sets = lambda champion: {
+        engine: [LargePaperEntry()] if engine == "aggressive_champion" else []
+        for engine in ENGINES
+    }
+    markets = []
+    for index in range(20):
+        candidate = market()
+        candidate.ticker = f"KXFIN-AGGRESSIVE-{index}"
+        candidate.meta["event_ticker"] = candidate.ticker
+        markets.append(candidate)
+    book = Book(bids=[(0.35, 1000)], asks=[(0.36, 1000)])
+    arena.run(markets, {item.ticker: book for item in markets}, Context(),
+              [LargePaperEntry()], {}, engine_names=("aggressive_champion",))
+    positions = conn.execute(
+        "SELECT COUNT(*),COALESCE(SUM(contracts*(entry_price)+entry_fee),0),"
+        "MAX(contracts*entry_price+entry_fee) FROM bot_competition_trades "
+        "WHERE engine='aggressive_champion' AND status='open'"
+    ).fetchone()
+    assert positions[0] <= 10
+    assert positions[1] <= 100.0
+    assert positions[2] <= 25.0
+
+    # A $100 same-day loss blocks new entries without liquidating or rewriting
+    # the already-recorded outcome history.
+    daily_conn = state.connect(tmp_path / "aggressive-daily-stop.db")
+    daily_arena = CompetitionArena(daily_conn)
+    daily_arena.strategy_sets = lambda champion: {
+        engine: [LargePaperEntry()] if engine == "aggressive_champion" else []
+        for engine in ENGINES
+    }
+    daily_conn.execute(
+        "UPDATE bot_competition_accounts SET cash=900,realized_net=-100,day_key=?,"
+        "day_start_equity=1000 WHERE engine='aggressive_champion'",
+        (dt.datetime.now(dt.UTC).date().isoformat(),),
+    )
+    daily_conn.execute(
+        "INSERT INTO bot_competition_trades"
+        "(engine,ticker,side,contracts,entry_price,entry_fee,exit_price,exit_fee,realized_net,"
+        "strategy,fair_value_yes,market_result,opened_at,closed_at,status) "
+        "VALUES('aggressive_champion','AGGRESSIVE-PRIOR-LOSS','yes',1,0.5,0,0,0,-100,"
+        "'prior_loss',0.1,'no','2026-12-10T00:00:00Z','2026-12-10T00:01:00Z','closed')"
+    )
+    daily_conn.commit()
+    before = daily_conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='aggressive_champion'"
+    ).fetchone()[0]
+    blocked = market()
+    blocked.ticker = "KXFIN-AGGRESSIVE-DAILY-STOP"
+    blocked.meta["event_ticker"] = blocked.ticker
+    daily_arena.run([blocked], {blocked.ticker: book}, Context(), [LargePaperEntry()], {},
+                    engine_names=("aggressive_champion",))
+    after = daily_conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='aggressive_champion'"
+    ).fetchone()[0]
+    assert after == before
+    assert daily_conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_decisions WHERE engine='aggressive_champion' "
+        "AND reason='competition_daily_loss_stop'"
+    ).fetchone()[0] >= 1
+    daily_conn.close()
+    conn.close()
+
+
 def test_experimental_sizing_only_scales_down_for_net_reward_risk_and_liquidity():
     assert _risk_adjusted_contract_count(100, 0.40, 0.08, 80) == 80
     assert _risk_adjusted_contract_count(100, 0.80, 0.08, 100) < 100
@@ -431,6 +573,12 @@ def test_adaptive_is_financial_shadow_only_while_other_strategy_sets_stay_intact
     assert {item.name for item in sets["technical_quant"]} >= {
         "cross_market_candles", "expiry_convergence", "long_horizon_carry", "theta_harvest",
     }
+    assert {item.name for item in sets["aggressive_champion"]} == {
+        item.name for item in sets["original_champion"]
+    }
+    assert all(a is not b for a, b in zip(
+        sets["original_champion"], sets["aggressive_champion"], strict=True,
+    ))
     assert sets["adaptive_intelligence"] == []
     experimental = CompetitionArena.experimental_strategy_sets(sets)
     assert {item.name for item in experimental["adaptive_intelligence"]} >= {
@@ -1139,10 +1287,10 @@ def test_competition_trailing_activation_and_reversal_are_reported(tmp_path):
         "SELECT status,trail_activated FROM bot_competition_trades WHERE engine='original_champion'"
     ).fetchone()
     assert tuple(row) == ("open", 1)
-    # The same independently funded opportunity is held by Original and both
-    # copies, so the shared quote closes all three paper positions.
+    # The shared quote closes the independent Original, both copies, and the
+    # new Aggressive Champion position without mixing their result ledgers.
     assert arena.monitor_quote(candidate.ticker,
-                               Book(bids=[(0.53, 100)], asks=[(0.54, 100)])) == 3
+                               Book(bids=[(0.53, 100)], asks=[(0.54, 100)])) == 4
     report = arena.leaderboard({})["original_champion"]
     assert report["trailing_positions_activated"] == 1
     assert report["trailing_exits_completed"] == 1
@@ -1335,7 +1483,7 @@ def test_competition_settlement_worker_uses_verified_market_result(tmp_path):
             return {"ticker": ticker, "status": "finalized", "result": "yes"}
 
     result = asyncio.run(arena.settle_expired(Client()))
-    assert result["settled"] == 3
+    assert result["settled"] == 4
     assert tuple(conn.execute(
         "SELECT status,market_result,close_reason FROM bot_competition_trades"
     ).fetchone()) == ("closed", "yes", "official_settlement")
@@ -1353,7 +1501,7 @@ def test_competition_scalar_settlement_uses_official_value_and_preserves_ledgers
 
     settled = arena._settle_ticker("KXTEST-EVENT", "scalar", 0.70)
 
-    assert settled == 3
+    assert settled == 4
     row = conn.execute(
         "SELECT status,market_result,exit_price,realized_net FROM bot_competition_trades "
         "WHERE engine='original_champion'"

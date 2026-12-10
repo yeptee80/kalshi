@@ -49,6 +49,32 @@ async def test_copy_b_scanner_records_empty_catalog_without_failing(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_aggressive_champion_scanner_has_isolated_15_second_status(tmp_path):
+    conn = state.connect(tmp_path / "aggressive-empty-catalog.db")
+
+    class Client:
+        base_url = "paper"
+        request_stats = {"requests": 0, "rate_limited": 0, "retries": 0}
+
+    client = Client()
+    engine = ExecutionEngine(
+        Settings(_env_file=None, trading_mode="paper"), "paper", [], ["AUTO"],
+        client, PaperExecutor(client, conn, starting_cash=1000), conn=conn,
+    )
+    engine.discovery.market_cache.clear()
+
+    assert await engine._scan_aggressive_champion_once() == 0
+    metrics = json.loads(state.get_status(conn, "aggressive_champion_fast_scan"))
+    assert metrics["runs"] == 1
+    assert metrics["empty_catalog_scans"] == 1
+    assert metrics["target_interval_seconds"] == 15.0
+    assert metrics["paper_only"] is True
+    # Copy B keeps its independent cadence and metrics key.
+    assert state.get_status(conn, "champion_copy_b_fast_scan", "") == ""
+    conn.close()
+
+
+@pytest.mark.asyncio
 async def test_copy_b_scanner_ignores_malformed_market_numeric_metadata(monkeypatch, tmp_path):
     conn = state.connect(tmp_path / "copy-b-malformed-metadata.db")
 
@@ -80,7 +106,9 @@ async def test_copy_b_scanner_ignores_malformed_market_numeric_metadata(monkeypa
         def run(self, markets, books, context, strategies, model, *, engine_names):
             observed["market"] = markets[0]
             observed["engine_names"] = engine_names
-            return {"engines": {"champion_copy_b": {"entries": 0, "signals": 0, "rejected": 0}}}
+            return {"engines": {
+                engine_names[0]: {"entries": 0, "signals": 0, "rejected": 0}
+            }}
 
     engine.competition = Competition()
     monkeypatch.setattr("kalshi_bot.execution.engine._fresh_crypto_spot", lambda *args: (None, None))
@@ -96,6 +124,14 @@ async def test_copy_b_scanner_ignores_malformed_market_numeric_metadata(monkeypa
     assert metrics["markets_evaluated"] == 1
     assert metrics["target_interval_seconds"] == 30.0
     assert metrics["paper_only"] is True
+
+    assert await engine._scan_aggressive_champion_once() == 0
+    assert observed["engine_names"] == ("aggressive_champion",)
+    aggressive_metrics = json.loads(state.get_status(conn, "aggressive_champion_fast_scan"))
+    assert aggressive_metrics["runs"] == 1
+    assert aggressive_metrics["target_interval_seconds"] == 15.0
+    assert aggressive_metrics["paper_only"] is True
+    assert aggressive_metrics["shared_quotes_reused"] == 1
     conn.close()
 
 
