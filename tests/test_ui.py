@@ -119,17 +119,12 @@ def test_data_sources_distinguishes_unchecked_from_connected(client: TestClient)
     assert body["sports_availability"]["status"] == "not_connected"
 
 
-def test_combo_simulation_requires_fresh_sourced_legs_and_persists_paper_only(db_path: Path, client: TestClient) -> None:
+def test_new_combo_simulations_are_disabled_without_mutating_existing_history(db_path: Path, client: TestClient) -> None:
     conn = execution_state.connect(db_path)
-    observed = dt.datetime.now(dt.UTC).isoformat()
-    for ticker, team in (("KXNFLGAME-EVENT-YES", "Home"), ("KXNFLGAME-EVENT-ALT", "Away")):
-        reference = {"selection": team, "home_team": "Home", "away_team": "Away", "market_kind": "moneyline"}
-        conn.execute(
-            "INSERT INTO bot_sports_reference_snapshots(observed_at,ticker,event_ticker,sport_key,market_key,line,yes_probability,yes_decimal_odds,no_decimal_odds,bookmaker_count,bookmakers,source,raw_json) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (observed, ticker, "KXNFLGAME-EVENT", "americanfootball_nfl", "h2h", None, .6, 1.7, None, 2,
-             '["book-a","book-b"]', "The Odds API", json.dumps(reference)),
-        )
+    conn.execute(
+        "INSERT INTO bot_sports_combo_runs(created_at,strategy,n_legs,stake,calc_json,status) "
+        "VALUES(?,?,?,?,?,?)", (dt.datetime.now(dt.UTC).isoformat(), "legacy", 2, 5, "{}", "simulated_pending"),
+    )
     conn.commit()
     conn.close()
 
@@ -138,17 +133,18 @@ def test_combo_simulation_requires_fresh_sourced_legs_and_persists_paper_only(db
                  {"ticker": "KXNFLGAME-EVENT-ALT", "side": "no"}],
         "stake": 10, "entry_price": .20,
     })
-    assert response.status_code == 200
-    body = response.json()
-    assert body["mode"] == "paper_analysis_only"
-    assert body["potential_payout"] == 50
-    assert body["fees"] is not None
-    assert body["expected_value"] is not None
-    assert body["quote_basis"] == "user-entered scenario price"
+    assert response.status_code == 410
+    assert "disabled" in response.json()["detail"].lower()
+    compare = client.post("/api/sports/combos/compare", json={
+        "legs": [{"ticker": "KXNFLGAME-EVENT-YES", "side": "yes"},
+                 {"ticker": "KXNFLGAME-EVENT-ALT", "side": "no"}],
+        "stake": 10,
+    })
+    assert compare.status_code == 410
     history = client.get("/api/sports/combos/performance").json()["performance_by_legs_and_strategy"]
-    assert history == []  # pending scenario is tracked, not falsely counted as a result
+    assert history == []
     recent = client.get("/api/performance").json()["sports_combo_history"]
-    assert recent[0]["status"] == "simulated_pending"
+    assert len(recent) == 1 and recent[0]["status"] == "simulated_pending"
 
 
 def test_combo_simulation_fails_closed_without_exact_reference(client: TestClient) -> None:
@@ -157,7 +153,7 @@ def test_combo_simulation_fails_closed_without_exact_reference(client: TestClien
                  {"ticker": "MISSING-B", "side": "no"}],
         "stake": 5,
     })
-    assert response.status_code == 409
+    assert response.status_code == 410
 
 
 @pytest.mark.parametrize(

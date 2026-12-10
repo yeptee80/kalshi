@@ -24,13 +24,6 @@ from kalshi_bot.execution import state as execution_state
 from kalshi_bot.execution.external_validation import validation_summary
 from kalshi_bot.execution.shadow import shadow_performance, shadow_research_report
 from kalshi_bot.execution.audit import trade_outcome_audit
-from kalshi_bot.strategies.sports_combo import (
-    combo_learning,
-    compare_combo_sizes,
-    evaluate_combo,
-    historical_pair_correlations,
-)
-
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 BACKTEST_DIR = PROJECT_ROOT / "data" / "backtests"
 
@@ -323,138 +316,13 @@ def create_app(db_path: Path | None = None) -> FastAPI:
 
     @app.post("/api/sports/combos/simulate")
     def api_sports_combo_simulate(body: SportsComboRequest) -> dict:
-        conn = execution_state.connect(db)
-        try:
-            if any(leg.side not in ("yes", "no") for leg in body.legs):
-                raise HTTPException(status_code=422, detail="Each leg side must be yes or no")
-            tickers = [leg.ticker for leg in body.legs]
-            if len(set(tickers)) != len(tickers):
-                raise HTTPException(status_code=422, detail="A ticker can appear only once in a combo")
-            prepared = []
-            now = dt.datetime.now(dt.UTC)
-            for leg in body.legs:
-                row = conn.execute(
-                    "SELECT * FROM bot_sports_reference_snapshots WHERE ticker=? ORDER BY id DESC LIMIT 1",
-                    (leg.ticker,),
-                ).fetchone()
-                if row is None:
-                    raise HTTPException(status_code=409, detail=f"No exact sportsbook reference is stored for {leg.ticker}")
-                observed = dt.datetime.fromisoformat(row["observed_at"].replace("Z", "+00:00"))
-                if (now - observed).total_seconds() > 900:
-                    raise HTTPException(status_code=409, detail=f"Sportsbook reference for {leg.ticker} is stale")
-                ref = json.loads(row["raw_json"])
-                p_yes = float(row["yes_probability"])
-                selection = str(ref.get("selection") or "")
-                home = str(ref.get("home_team") or "")
-                away = str(ref.get("away_team") or "")
-                if leg.side == "no":
-                    selection = away if selection == home else (home if selection == away else ("Under" if selection == "Over" else "Over"))
-                role = "home" if selection == home else ("away" if selection == away else selection.lower())
-                prepared.append({
-                    "ticker": leg.ticker,
-                    "side": leg.side,
-                    "event_ticker": row["event_ticker"],
-                    "sport_key": row["sport_key"],
-                    "market_kind": ref.get("market_kind") or row["market_key"],
-                    "selection": selection,
-                    "selection_role": role,
-                    "probability": p_yes if leg.side == "yes" else 1.0 - p_yes,
-                    "decimal_odds": row["yes_decimal_odds"] if leg.side == "yes" else row["no_decimal_odds"],
-                    "bookmaker": "consensus",
-                    "bookmaker_count": row["bookmaker_count"],
-                })
-
-            equity_rows = conn.execute(
-                "SELECT equity,exposure FROM bot_equity WHERE mode='paper' ORDER BY ts DESC,rowid DESC LIMIT 1"
-            ).fetchone()
-            equity = float(equity_rows["equity"]) if equity_rows else 1000.0
-            exposure = float(equity_rows["exposure"]) if equity_rows else 0.0
-            pending = conn.execute(
-                "SELECT COALESCE(SUM(stake),0) AS x FROM bot_sports_combo_runs WHERE status='simulated_pending'"
-            ).fetchone()["x"]
-            exposure += float(pending or 0)
-
-            normalized = sorted(({"market_ticker": leg.ticker, "side": leg.side} for leg in body.legs),
-                                key=lambda x: (x["market_ticker"], x["side"]))
-            listed = conn.execute(
-                "SELECT ticker,yes_ask,updated_at FROM bot_kalshi_combo_markets WHERE selected_legs_json=? ORDER BY updated_at DESC LIMIT 1",
-                (json.dumps(normalized, separators=(",", ":")),),
-            ).fetchone()
-            if listed is not None:
-                listed_at = dt.datetime.fromisoformat(listed["updated_at"].replace("Z", "+00:00"))
-                if (now - listed_at).total_seconds() > 1800:
-                    listed = None
-            if len(body.legs) > 25 and listed is None:
-                raise HTTPException(status_code=409, detail="Kalshi has no observed listing for this combo with more than 25 legs")
-            combo_price = float(listed["yes_ask"]) if listed and listed["yes_ask"] is not None else body.entry_price
-            learning = combo_learning(conn, body.strategy)
-            correlations = historical_pair_correlations(conn, prepared)
-            try:
-                result = evaluate_combo(
-                    prepared, stake=body.stake, entry_price=combo_price,
-                    equity=equity, open_exposure=exposure,
-                    correlations=correlations, kalshi_combo_supported=listed is not None,
-                    learning_multiplier=learning["risk_multiplier"],
-                )
-            except (KeyError, TypeError, ValueError) as exc:
-                raise HTTPException(status_code=422, detail=str(exc))
-            result["kalshi_combo_ticker"] = listed["ticker"] if listed else None
-            result["quote_basis"] = "public Kalshi listed combo ask" if listed and combo_price is not None else ("user-entered scenario price" if combo_price is not None else "no combo quote; payout, fees and EV unavailable")
-            result["learning"] = learning
-            status = "simulated_pending" if combo_price is not None else "analysis"
-            fees = float(result.get("fees") or 0.0)
-            conn.execute(
-                "INSERT INTO bot_sports_combo_runs(created_at,strategy,n_legs,stake,entry_price,calc_json,status,fees) VALUES(?,?,?,?,?,?,?,?)",
-                (now.isoformat(), body.strategy, len(prepared), body.stake, combo_price,
-                 json.dumps(result, separators=(",", ":")), status, fees),
-            )
-            run_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
-            conn.executemany(
-                "INSERT INTO bot_sports_combo_legs(combo_id,leg_index,ticker,event_ticker,sport_key,market_kind,selection,selection_role,probability,decimal_odds,bookmaker) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                [(run_id, i, leg["ticker"], leg["event_ticker"], leg["sport_key"], leg["market_kind"],
-                  leg["selection"], leg["selection_role"], leg["probability"], leg["decimal_odds"], leg["bookmaker"])
-                 for i, leg in enumerate(prepared)],
-            )
-            conn.commit()
-            return {"simulation_id": run_id, **result}
-        finally:
-            conn.close()
+        del body
+        raise HTTPException(status_code=410, detail="New sports combo simulations are disabled")
 
     @app.post("/api/sports/combos/compare")
     def api_sports_combo_compare(body: SportsComboRequest) -> dict:
-        if body.entry_price is not None:
-            raise HTTPException(status_code=422, detail="A different Kalshi combo quote is required per leg count; use /simulate for one exact combo")
-        # Reuse sourced references but do not create simulated positions.
-        conn = execution_state.connect(db)
-        try:
-            if any(leg.side not in ("yes", "no") for leg in body.legs):
-                raise HTTPException(status_code=422, detail="Each leg side must be yes or no")
-            if len({leg.ticker for leg in body.legs}) != len(body.legs):
-                raise HTTPException(status_code=422, detail="A ticker can appear only once in a combo")
-            source_legs = []
-            for leg in body.legs:
-                row = conn.execute("SELECT * FROM bot_sports_reference_snapshots WHERE ticker=? ORDER BY id DESC LIMIT 1", (leg.ticker,)).fetchone()
-                if row is None:
-                    raise HTTPException(status_code=409, detail=f"No sportsbook reference is stored for {leg.ticker}")
-                observed = dt.datetime.fromisoformat(row["observed_at"].replace("Z", "+00:00"))
-                if (dt.datetime.now(dt.UTC) - observed).total_seconds() > 900:
-                    raise HTTPException(status_code=409, detail=f"Sportsbook reference for {leg.ticker} is stale")
-                p = float(row["yes_probability"])
-                source_legs.append({"ticker": leg.ticker, "probability": p if leg.side == "yes" else 1-p,
-                                    "event_ticker": row["event_ticker"]})
-            sizes = [2, 3, 4, 6, 8, 10, 15, 20, 25]
-            rows = compare_combo_sizes(source_legs, sizes=sizes, stake=body.stake)
-            for item in rows:
-                item["historical_performance"] = _query(db,
-                    "SELECT COUNT(*) AS runs,SUM(CASE WHEN outcome='win' THEN 1 ELSE 0 END) AS wins,"
-                    "SUM(CASE WHEN outcome='loss' THEN 1 ELSE 0 END) AS losses,"
-                    "SUM(COALESCE(realized_pnl,0)) AS net_pnl,SUM(fees) AS fees "
-                    "FROM bot_sports_combo_runs WHERE n_legs=? AND strategy=? AND status='completed'",
-                    (item["legs"], body.strategy))[0]
-                item["selection_tickers"] = item.pop("source_tickers")
-            return {"comparison": rows, "probability_basis": "sourced marginal probabilities; simulation assumes independence; historical figures are recorded simulated outcomes"}
-        finally:
-            conn.close()
+        del body
+        raise HTTPException(status_code=410, detail="Sports combo strategy analysis is disabled")
 
     @app.get("/api/markets")
     def api_markets(series: str | None = None, status: str | None = None) -> dict:
