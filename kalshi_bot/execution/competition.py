@@ -1813,6 +1813,49 @@ class CompetitionArena:
                     "mean_entry": round(r[5], 4)} for r in losses],
                 "variants": variants}
 
+    def _adaptive_backfill_learning_labels(self) -> int:
+        """Attach cached official binary results to early exits, never re-settle cash."""
+        cursor = self.conn.execute(
+            "UPDATE bot_competition_trades SET market_result=("
+            "SELECT lower(m.result) FROM markets m WHERE m.ticker=bot_competition_trades.ticker"
+            ") WHERE engine='adaptive_intelligence' AND status='closed' "
+            "AND COALESCE(market_result,'')='' AND EXISTS("
+            "SELECT 1 FROM markets m WHERE m.ticker=bot_competition_trades.ticker "
+            "AND lower(m.result) IN ('yes','no'))"
+        )
+        return cursor.rowcount
+
+    def _adaptive_loss_quarantine(self) -> dict:
+        """Quarantine strategies with sustained realized losses across independent events.
+
+        Early exits count as economic outcomes, not binary prediction labels.
+        Keep researching rejected proposals; recovery requires explicit review
+        rather than recycling an unrelated shared shadow strategy. The gate is
+        recalculated as outstanding positions close.
+        """
+        rows = self.conn.execute(
+            "SELECT strategy,COALESCE(NULLIF(event_ticker,''),ticker),"
+            "SUM(realized_net),MAX(closed_at) FROM bot_competition_trades "
+            "WHERE engine='adaptive_intelligence' AND status='closed' "
+            "AND realized_net IS NOT NULL GROUP BY strategy,2 ORDER BY 4,2"
+        ).fetchall()
+        groups = {}
+        for strategy, event, net, closed_at in rows:
+            groups.setdefault(strategy, []).append(float(net))
+        result = {}
+        for strategy, values in groups.items():
+            if len(values) < 20:
+                continue
+            split = len(values) * 7 // 10
+            train, holdout = sum(values[:split]), sum(values[split:])
+            if train < 0 and holdout < 0:
+                result[strategy] = {
+                    "events": len(values), "training_net": round(train, 4),
+                    "holdout_net": round(holdout, 4),
+                    "activation": "shadow_only_pending_independent_review",
+                }
+        return result
+
     def _adaptive_decision_audit(self, books: dict[str, Book]) -> dict:
         """Audit early versus later results and independent sports forecasts."""
         engine = "adaptive_intelligence"
@@ -1860,6 +1903,7 @@ class CompetitionArena:
                 "current_exposure": round(current_exposure,4), "limit": round(limit,4),
                 "within_limit": current_exposure <= limit + 1e-8,
                 "shadow_validation": self._copy_a_reward_audit(engine)["variants"],
+                "loss_quarantine": self._adaptive_loss_quarantine(),
                 "activation": "shadow_only"}
 
     def _master_source_weights(self) -> dict:
@@ -1942,6 +1986,12 @@ class CompetitionArena:
                                    if "technical_quant" in engine_names else {})
         approved_master = set(self._master_validated())
         master_weights = self._master_source_weights() if "master_brain" in engine_names else {}
+        if "adaptive_intelligence" in engine_names:
+            backfilled = self._adaptive_backfill_learning_labels()
+            if backfilled:
+                log.info("ADAPTIVE LEARNING LABEL BACKFILL count=%d", backfilled)
+        adaptive_quarantine = (self._adaptive_loss_quarantine()
+                               if "adaptive_intelligence" in engine_names else {})
         summary = {engine: {"signals": 0, "entries": 0, "rejected": 0,
                             "reason_counts": Counter(), "paused_after_loss_streak": {},
                             "specialist_scope_markets": 0,
@@ -2145,7 +2195,9 @@ class CompetitionArena:
                 ).fetchone()[0])
                 price = _entry_price(book, sig.side)
                 reason = "eligible"
-                if engine == "master_brain" and sig.strategy not in approved_master:
+                if engine == "adaptive_intelligence" and sig.strategy in adaptive_quarantine:
+                    reason = "adaptive_sustained_loss_quarantine"
+                elif engine == "master_brain" and sig.strategy not in approved_master:
                     reason = "master_requires_20_independent_positive_resolved_events"
                 elif planned_contracts < 1:
                     reason = "risk_size_or_visible_depth_below_one_contract"
