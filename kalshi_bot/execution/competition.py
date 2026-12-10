@@ -1774,7 +1774,8 @@ class CompetitionArena:
                     "mean_entry": round(r[5], 4)} for r in losses],
                 "variants": variants}
 
-    def _copy_a_reward_audit(self, engine: str = "champion_copy_a", *, consensus: bool = False) -> dict:
+    def _copy_a_reward_audit(self, engine: str = "champion_copy_a", *, consensus: bool = False,
+                             require_drawdown_improvement: bool = False) -> dict:
         """Read-only Copy A audit; predeclared variants, event-disjoint holdout."""
         losses = self.conn.execute(
             "SELECT strategy,category,close_reason,COUNT(*),SUM(realized_net),"
@@ -1800,7 +1801,8 @@ class CompetitionArena:
                      "signal_invalidation", "adaptive_trailing", "minimum_edge_3c",
                      "minimum_reward_risk_025", "minimum_reward_risk_050"):
             def measure(group):
-                baseline = candidate = 0.0
+                baseline_values: list[float] = []
+                candidate_values: list[float] = []
                 changed = 0
                 for hold, raw, fair, side, fill, fee, _, _ in group:
                     net = float(hold)
@@ -1821,18 +1823,34 @@ class CompetitionArena:
                         if variant and variant.get("net") is not None:
                             net = float(variant["net"])
                             changed += 1
-                    baseline += float(hold)
-                    candidate += net
+                    baseline_values.append(float(hold))
+                    candidate_values.append(net)
+                def max_drawdown(values):
+                    equity = peak = drawdown = 0.0
+                    for value in values:
+                        equity += value
+                        peak = max(peak, equity)
+                        drawdown = max(drawdown, peak - equity)
+                    return drawdown
+                baseline, candidate = sum(baseline_values), sum(candidate_values)
                 return {"events": len(group), "changed": changed,
                         "baseline_net": round(baseline, 6),
                         "candidate_net": round(candidate, 6),
-                        "improvement": round(candidate - baseline, 6)}
+                        "improvement": round(candidate - baseline, 6),
+                        **({"baseline_max_drawdown": round(max_drawdown(baseline_values), 6),
+                            "candidate_max_drawdown": round(max_drawdown(candidate_values), 6)}
+                           if require_drawdown_improvement else {})}
             train, test = measure(training), measure(holdout)
+            drawdown_ok = (not require_drawdown_improvement or
+                           (train.get("candidate_max_drawdown", float("inf"))
+                            < train.get("baseline_max_drawdown", 0.0)
+                            and test.get("candidate_max_drawdown", float("inf"))
+                            < test.get("baseline_max_drawdown", 0.0)))
             variants[name] = {"training": train, "holdout": test,
                 "passes_research_gate": all(
                     x["events"] >= 20 and x["changed"] >= 5
                     and x["candidate_net"] > 0 and x["improvement"] > 0
-                    for x in (train, test))}
+                    for x in (train, test)) and drawdown_ok}
         return {"paper_only": True, "activation": "shadow_only",
                 "baseline": "hold_to_settlement; not actual trade replay",
                 "loss_groups": [{"strategy": r[0], "category": r[1],
@@ -1841,16 +1859,140 @@ class CompetitionArena:
                 "variants": variants}
 
     def _adaptive_backfill_learning_labels(self) -> int:
-        """Attach cached official binary results to early exits, never re-settle cash."""
+        """Attach cached official outcomes to closed trades, never re-settle cash."""
         cursor = self.conn.execute(
             "UPDATE bot_competition_trades SET market_result=("
-            "SELECT lower(m.result) FROM markets m WHERE m.ticker=bot_competition_trades.ticker"
+            "SELECT CASE WHEN lower(o.result) IN ('yes','no','void','scalar') "
+            "THEN lower(o.result) ELSE lower(m.result) END "
+            "FROM markets m LEFT JOIN bot_adaptive_official_outcomes o ON o.ticker=m.ticker "
+            "WHERE m.ticker=bot_competition_trades.ticker"
             ") WHERE engine='adaptive_intelligence' AND status='closed' "
             "AND COALESCE(market_result,'')='' AND EXISTS("
-            "SELECT 1 FROM markets m WHERE m.ticker=bot_competition_trades.ticker "
-            "AND lower(m.result) IN ('yes','no'))"
+            "SELECT 1 FROM markets m LEFT JOIN bot_adaptive_official_outcomes o ON o.ticker=m.ticker "
+            "WHERE m.ticker=bot_competition_trades.ticker "
+            "AND (lower(m.result) IN ('yes','no','void','scalar') "
+            "OR lower(o.result) IN ('yes','no','void','scalar'))"
+            ")"
         )
-        return cursor.rowcount
+        # The markets cache is capacity-bounded, so outcomes fetched for an old
+        # trade are also applied directly from the dedicated durable outcome cache.
+        cached = self.conn.execute(
+            "UPDATE bot_competition_trades SET market_result=(SELECT lower(o.result) "
+            "FROM bot_adaptive_official_outcomes o WHERE o.ticker=bot_competition_trades.ticker) "
+            "WHERE engine='adaptive_intelligence' AND status='closed' "
+            "AND COALESCE(market_result,'')='' AND EXISTS(SELECT 1 "
+            "FROM bot_adaptive_official_outcomes o WHERE o.ticker=bot_competition_trades.ticker "
+            "AND lower(o.result) IN ('yes','no','void','scalar'))"
+        )
+        self.conn.commit()
+        return max(0, int(cursor.rowcount)) + max(0, int(cached.rowcount))
+
+    async def recover_adaptive_official_outcomes(self, client, *, max_markets: int = 5) -> dict:
+        """Fetch and cache official outcomes for Adaptive early exits only.
+
+        This is enrichment for the learning/audit rows. It cannot change a
+        competition account, position, fill, or cash ledger. The Kalshi client
+        provides shared rate limiting, Retry-After handling, and bounded retry;
+        the per-ticker retry time survives restarts in SQLite.
+        """
+        get_market = getattr(client, "get_market", None)
+        if not callable(get_market):
+            return {"attempted": 0, "cached": 0, "labeled": 0, "deferred": 0,
+                    "errors": 1, "reason": "public market lookup unavailable"}
+        now = dt.datetime.now(dt.UTC)
+        now_text = now.isoformat(timespec="seconds")
+        cached_labels = self._adaptive_backfill_learning_labels()
+        candidates = self.conn.execute(
+            "SELECT t.ticker,COALESCE(o.attempts,0) FROM bot_competition_trades t "
+            "LEFT JOIN bot_adaptive_official_outcomes o ON o.ticker=t.ticker "
+            "WHERE t.engine='adaptive_intelligence' AND t.status='closed' "
+            "AND t.realized_net IS NOT NULL AND (COALESCE(t.market_result,'')='' OR "
+            "(lower(t.market_result)='scalar' AND o.settlement_value IS NULL)) "
+            "AND (o.ticker IS NULL OR lower(o.result) NOT IN ('yes','no','void','scalar')) "
+            "AND (COALESCE(o.next_retry_at,'')='' OR o.next_retry_at<=?) "
+            "GROUP BY t.ticker,COALESCE(o.attempts,0) ORDER BY MIN(t.closed_at),t.ticker LIMIT ?",
+            (now_text, max(1, min(20, int(max_markets)))),
+        ).fetchall()
+        cached = deferred = errors = attempted = 0
+        for ticker_value, old_attempts in candidates:
+            ticker = str(ticker_value)
+            attempted += 1
+            try:
+                market = await asyncio.wait_for(get_market(ticker), timeout=12.0)
+                if not isinstance(market, dict) or str(market.get("ticker") or "") != ticker:
+                    raise ValueError("official response ticker missing or mismatched")
+                status = str(market.get("status") or "").lower()
+                result = str(market.get("result") or "").lower()
+                scalar = _official_scalar_value(market) if result == "scalar" else None
+                terminal = status in {"settled", "finalized", "determined", "resolved", "closed"}
+                valid_result = result in {"yes", "no", "void"} or (result == "scalar" and scalar is not None)
+                if not (terminal and valid_result):
+                    attempts = int(old_attempts or 0) + 1
+                    retry_seconds = min(21_600, 300 * (2 ** min(6, max(0, attempts - 1))))
+                    retry_at = (now + dt.timedelta(seconds=retry_seconds)).isoformat(timespec="seconds")
+                    self.conn.execute(
+                        "INSERT INTO bot_adaptive_official_outcomes"
+                        "(ticker,result,settlement_value,market_status,fetched_at,attempts,next_retry_at,last_error) "
+                        "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(ticker) DO UPDATE SET "
+                        "result=excluded.result,settlement_value=excluded.settlement_value,"
+                        "market_status=excluded.market_status,fetched_at=excluded.fetched_at,"
+                        "attempts=excluded.attempts,next_retry_at=excluded.next_retry_at,"
+                        "last_error=excluded.last_error",
+                        (ticker, "", None, status, now_text, attempts, retry_at,
+                         "official outcome not finalized"),
+                    )
+                    deferred += 1
+                    continue
+                self.conn.execute(
+                    "INSERT INTO bot_adaptive_official_outcomes"
+                    "(ticker,result,settlement_value,market_status,fetched_at,attempts,next_retry_at,last_error) "
+                    "VALUES(?,?,?,?,?,?,?, '') ON CONFLICT(ticker) DO UPDATE SET "
+                    "result=excluded.result,settlement_value=excluded.settlement_value,"
+                    "market_status=excluded.market_status,fetched_at=excluded.fetched_at,"
+                    "attempts=excluded.attempts,next_retry_at='',last_error=''",
+                    (ticker, result, scalar, status, now_text, int(old_attempts or 0) + 1, ""),
+                )
+                # Keep the ordinary market cache useful when the row already
+                # exists. The dedicated cache above remains authoritative even
+                # when bounded catalog storage has evicted this ticker.
+                self.conn.execute(
+                    "UPDATE markets SET status=?,result=?,raw=?,fetched_at=datetime('now') "
+                    "WHERE ticker=?",
+                    (status, result, json.dumps(market, separators=(",", ":")), ticker),
+                )
+                cached += 1
+            except asyncio.CancelledError:
+                self.conn.commit()
+                raise
+            except Exception as exc:
+                attempts = int(old_attempts or 0) + 1
+                retry_seconds = min(21_600, 60 * (2 ** min(8, max(0, attempts - 1))))
+                retry_at = (now + dt.timedelta(seconds=retry_seconds)).isoformat(timespec="seconds")
+                self.conn.execute(
+                    "INSERT INTO bot_adaptive_official_outcomes"
+                    "(ticker,result,settlement_value,market_status,fetched_at,attempts,next_retry_at,last_error) "
+                    "VALUES(?,?,NULL,'',?,?,?,?) ON CONFLICT(ticker) DO UPDATE SET "
+                    "fetched_at=excluded.fetched_at,attempts=excluded.attempts,"
+                    "next_retry_at=excluded.next_retry_at,last_error=excluded.last_error",
+                    (ticker, "", now_text, attempts, retry_at,
+                     f"{type(exc).__name__}: {exc}"[:240]),
+                )
+                errors += 1
+            self.conn.commit()
+        labeled = cached_labels + self._adaptive_backfill_learning_labels()
+        remaining = self.conn.execute(
+                    "SELECT COUNT(*) AS positions,COUNT(DISTINCT t.ticker) AS tickers "
+                    "FROM bot_competition_trades t "
+                    "LEFT JOIN bot_adaptive_official_outcomes o ON o.ticker=t.ticker "
+                    "WHERE t.engine='adaptive_intelligence' AND t.status='closed' "
+                    "AND t.realized_net IS NOT NULL AND (COALESCE(t.market_result,'')='' OR "
+                    "(lower(t.market_result)='scalar' AND o.settlement_value IS NULL)) "
+                    "AND (o.ticker IS NULL OR lower(o.result) NOT IN ('yes','no','void','scalar'))"
+                ).fetchone()
+        return {"attempted": attempted, "cached": cached, "labeled": labeled,
+                "deferred": deferred, "errors": errors,
+                "remaining_positions": int(remaining["positions"] or 0),
+                "remaining_tickers": int(remaining["tickers"] or 0)}
 
     def _adaptive_loss_quarantine(self) -> dict:
         """Quarantine strategies with sustained realized losses across independent events.
@@ -1892,16 +2034,18 @@ class CompetitionArena:
         time. Unlabeled early exits are reported separately rather than guessed.
         """
         rows = self.conn.execute(
-            "SELECT strategy,COALESCE(NULLIF(event_ticker,''),ticker),ticker,side,contracts,"
-            "entry_price,entry_fee,exit_fee,realized_net,close_reason,market_result "
-            "FROM bot_competition_trades WHERE engine='adaptive_intelligence' AND status='closed' "
+            "SELECT t.strategy,COALESCE(NULLIF(t.event_ticker,''),t.ticker),t.ticker,t.side,t.contracts,"
+            "t.entry_price,t.entry_fee,t.exit_fee,t.realized_net,t.close_reason,"
+            "COALESCE(NULLIF(t.market_result,''),NULLIF(o.result,'')),o.settlement_value "
+            "FROM bot_competition_trades t LEFT JOIN bot_adaptive_official_outcomes o ON o.ticker=t.ticker "
+            "WHERE t.engine='adaptive_intelligence' AND t.status='closed' "
             "AND realized_net IS NOT NULL ORDER BY closed_at,id"
         ).fetchall()
         groups: dict[str, dict] = {}
         total_labeled = 0
         total_unlabeled = 0
         for (strategy, event, ticker, side, contracts, entry, entry_fee, exit_fee,
-             actual_net, close_reason, result) in rows:
+             actual_net, close_reason, result, settlement_value) in rows:
             reason = str(close_reason or "unknown")
             side = str(side or "").lower()
             result = str(result or "").lower()
@@ -1912,12 +2056,21 @@ class CompetitionArena:
             })
             group["positions"] += 1
             group["actual_net_after_fees"] += float(actual_net or 0.0)
-            if result not in {"yes", "no"} or side not in {"yes", "no"}:
+            if side not in {"yes", "no"} or result not in {"yes", "no", "void", "scalar"}:
+                total_unlabeled += 1
+                continue
+            if result == "scalar" and settlement_value is None:
                 total_unlabeled += 1
                 continue
             total_labeled += 1
             group["labeled_positions"] += 1
-            payout = 1.0 if result == side else 0.0
+            if result == "scalar":
+                yes_payout = float(settlement_value)
+                payout = yes_payout if side == "yes" else 1.0 - yes_payout
+            elif result == "void":
+                payout = 0.5
+            else:
+                payout = 1.0 if result == side else 0.0
             hold_net = (payout - float(entry or 0.0)) * float(contracts or 0.0) - float(entry_fee or 0.0)
             group["hold_to_settlement_net"] += hold_net
             group["hold_positive_positions"] += int(hold_net > 0.0)
@@ -1953,6 +2106,90 @@ class CompetitionArena:
             "unlabeled_positions_not_guessed": total_unlabeled,
             "by_exit_reason": by_reason,
         }
+
+    def _adaptive_calibration_holdout(self) -> dict:
+        """Compare an event-disjoint calibrated blend with the market baseline."""
+        rows = self.conn.execute(
+            "SELECT COALESCE(NULLIF(t.event_ticker,''),t.ticker),t.closed_at,"
+            "t.fair_value_yes,t.entry_market_yes,"
+            "COALESCE(NULLIF(t.market_result,''),NULLIF(o.result,'')) "
+            "FROM bot_competition_trades t LEFT JOIN bot_adaptive_official_outcomes o "
+            "ON o.ticker=t.ticker WHERE t.engine='adaptive_intelligence' "
+            "AND t.status='closed' AND COALESCE(NULLIF(t.market_result,''),NULLIF(o.result,'')) "
+            "IN ('yes','no') AND t.entry_market_yes IS NOT NULL "
+            "ORDER BY t.closed_at,t.id"
+        ).fetchall()
+        unique = {}
+        for row in rows:
+            unique.setdefault(str(row[0]), row)
+        sample = sorted(unique.values(), key=lambda row: (row[1], row[0]))
+        split = int(math.floor(len(sample) * 0.70))
+        training, holdout = sample[:split], sample[split:]
+        if len(training) < 28 or len(holdout) < 20:
+            return {"events": len(sample), "training_events": len(training),
+                    "holdout_events": len(holdout), "activation": "shadow_only_insufficient_holdout",
+                    "market_baseline_brier": None, "raw_model_brier": None,
+                    "calibrated_brier": None, "calibrated_weight": None,
+                    "beats_market_baseline": False}
+
+        # Pick the blend weight using only earlier events. A zero weight is
+        # the contemporaneous Kalshi market probability; one is Adaptive raw.
+        def truth(row):
+            return 1.0 if str(row[4]).lower() == "yes" else 0.0
+
+        candidates = [i / 20.0 for i in range(21)]
+        def brier(group, weight):
+            return sum((weight * float(r[2]) + (1.0 - weight) * float(r[3]) - truth(r)) ** 2
+                        for r in group) / len(group)
+        weight = min(candidates, key=lambda candidate: (brier(training, candidate), candidate))
+        raw = brier(holdout, 1.0)
+        market = brier(holdout, 0.0)
+        calibrated = brier(holdout, weight)
+        beats = len(holdout) >= 20 and calibrated + 0.005 < market and calibrated + 0.005 < raw
+        return {"events": len(sample), "training_events": len(training),
+                "holdout_events": len(holdout), "calibrated_weight": round(weight, 4),
+                "market_baseline_brier": round(market, 6),
+                "raw_model_brier": round(raw, 6),
+                "calibrated_brier": round(calibrated, 6),
+                "beats_market_baseline": beats,
+                "activation": "shadow_only_pending_profit_and_drawdown_validation"}
+
+    def _adaptive_sports_data_audit(self) -> dict:
+        """Read-only freshness and coverage summary for existing free snapshots."""
+        now = dt.datetime.now(dt.UTC)
+        rows = self.conn.execute(
+            "SELECT ticker,event_ticker,observed_at,market_key,line,yes_probability,"
+            "bookmaker_count,source FROM bot_sports_reference_snapshots "
+            "ORDER BY observed_at DESC,id DESC"
+        ).fetchall()
+        fresh = stale = invalid = 0
+        newest_age = None
+        categories = Counter()
+        for row in rows:
+            try:
+                observed = dt.datetime.fromisoformat(str(row[2]).replace("Z", "+00:00"))
+                age = max(0.0, (now - observed).total_seconds())
+            except (TypeError, ValueError):
+                age = float("inf")
+            newest_age = age if newest_age is None else min(newest_age, age)
+            is_valid = (0.0 <= float(row[5]) <= 1.0 and int(row[6]) >= 2
+                        and str(row[7]) == "The Odds API")
+            invalid += int(not is_valid)
+            fresh += int(is_valid and age <= 900.0)
+            stale += int(is_valid and age > 900.0)
+            categories[str(row[3] or "unknown")] += 1
+        health = self.conn.execute(
+            "SELECT status,detail,checked_at FROM bot_external_source_health "
+            "WHERE source='the_odds_api'"
+        ).fetchone()
+        return {"stored_snapshots": len(rows), "fresh_valid_under_15m": fresh,
+                "stale_valid_over_15m": stale, "invalid_or_insufficient_bookmakers": invalid,
+                "newest_snapshot_age_seconds": (round(newest_age, 1)
+                                                  if newest_age is not None else None),
+                "market_keys": dict(categories),
+                "provider_health": ({"status": health[0], "detail": health[1],
+                                     "checked_at": health[2]} if health else None),
+                "paid_or_extra_requests_made_by_audit": 0}
 
     def _adaptive_decision_audit(self, books: dict[str, Book]) -> dict:
         """Audit early versus later results and independent sports forecasts."""
@@ -2000,9 +2237,12 @@ class CompetitionArena:
                                        for r in exposure[:5]],
                 "current_exposure": round(current_exposure,4), "limit": round(limit,4),
                 "within_limit": current_exposure <= limit + 1e-8,
-                "shadow_validation": self._copy_a_reward_audit(engine)["variants"],
+                "shadow_validation": self._copy_a_reward_audit(
+                    engine, require_drawdown_improvement=True)["variants"],
                 "loss_quarantine": self._adaptive_loss_quarantine(),
                 "same_position_exit_vs_official_hold": self._adaptive_exit_vs_official_hold(),
+                "probability_calibration_holdout": self._adaptive_calibration_holdout(),
+                "sports_data_quality": self._adaptive_sports_data_audit(),
                 "activation": "shadow_only"}
 
     def _master_source_weights(self) -> dict:

@@ -1967,6 +1967,18 @@ class ExecutionEngine:
         competition_report = self.competition.run(
             states, books, ctx, self.strategies, active_model,
         )
+        try:
+            recovery = await self.competition.recover_adaptive_official_outcomes(
+                self.client, max_markets=5,
+            )
+            if recovery.get("attempted") or recovery.get("errors") or recovery.get("labeled"):
+                log.info("ADAPTIVE OFFICIAL OUTCOME RECOVERY %s", json.dumps(
+                    {"paper_only": True, **recovery}, sort_keys=True, separators=(",", ":")))
+        except Exception:
+            # Outcome enrichment is independent from trading, cash settlement,
+            # and the other five engines. A transient lookup problem must not
+            # interrupt the paper cycle or alter another bot's ledger.
+            log.exception("Adaptive official outcome recovery failed; continuing paper cycle")
         competition_scores = competition_report.get("leaderboard", {})
         competition_activity = competition_report.get("engines", {})
         compact_competition = {}

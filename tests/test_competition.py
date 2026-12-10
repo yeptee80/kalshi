@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import pytest
 
 from kalshi_bot.execution import state
 from kalshi_bot.execution.competition import (
@@ -1371,6 +1372,144 @@ def test_adaptive_backfill_official_labels_without_changing_money(tmp_path):
     assert conn.execute("SELECT market_result FROM bot_competition_trades WHERE engine='original_champion'").fetchone()[0] is None
     assert accounts == [tuple(r) for r in conn.execute("SELECT * FROM bot_competition_accounts")]
     assert arena._resolved_learning_coverage("adaptive_intelligence")["unique_strategy_event_labels"] == 1
+    conn.close()
+
+
+def test_adaptive_official_recovery_is_paced_cached_idempotent_and_ledger_neutral(tmp_path):
+    conn = state.connect(tmp_path / "adaptive-official-recovery.db")
+    arena = CompetitionArena(conn)
+    for engine, ticker in (("adaptive_intelligence", "KXRECOVER-YES"),
+                           ("adaptive_intelligence", "KXRECOVER-PENDING"),
+                           ("original_champion", "KXRECOVER-OTHER")):
+        conn.execute(
+            "INSERT INTO bot_competition_trades "
+            "(engine,ticker,side,contracts,entry_price,entry_fee,realized_net,strategy,"
+            "event_ticker,fair_value_yes,opened_at,closed_at,status) "
+            "VALUES(?,?, 'yes',2,.4,.02,-.25,'adaptive_model_edge','EVT',.8,?,?, 'closed')",
+            (engine, ticker, "2026-11-01T00:00:00+00:00", "2026-11-01T00:01:00+00:00"),
+        )
+    conn.commit()
+    before_accounts = [tuple(r) for r in conn.execute(
+        "SELECT * FROM bot_competition_accounts ORDER BY engine")]
+
+    class PublicClient:
+        def __init__(self):
+            self.calls = []
+
+        async def get_market(self, ticker):
+            self.calls.append(ticker)
+            if ticker == "KXRECOVER-YES":
+                return {"ticker": ticker, "status": "settled", "result": "yes"}
+            return {"ticker": ticker, "status": "open", "result": ""}
+
+    client = PublicClient()
+    first = asyncio.run(arena.recover_adaptive_official_outcomes(client, max_markets=5))
+    assert first["attempted"] == 2
+    assert first["cached"] == 1
+    assert first["labeled"] == 1
+    assert first["deferred"] == 1
+    assert first["remaining_positions"] == 1
+    assert first["remaining_tickers"] == 1
+    assert client.calls == ["KXRECOVER-PENDING", "KXRECOVER-YES"]
+    assert conn.execute(
+        "SELECT market_result FROM bot_competition_trades WHERE ticker='KXRECOVER-YES'"
+    ).fetchone()[0] == "yes"
+    assert conn.execute(
+        "SELECT market_result FROM bot_competition_trades WHERE ticker='KXRECOVER-PENDING'"
+    ).fetchone()[0] is None
+    assert conn.execute(
+        "SELECT next_retry_at,last_error FROM bot_adaptive_official_outcomes "
+        "WHERE ticker='KXRECOVER-PENDING'"
+    ).fetchone()[1] == "official outcome not finalized"
+    assert conn.execute(
+        "SELECT market_result FROM bot_competition_trades WHERE ticker='KXRECOVER-OTHER'"
+    ).fetchone()[0] is None
+    assert before_accounts == [tuple(r) for r in conn.execute(
+        "SELECT * FROM bot_competition_accounts ORDER BY engine")]
+
+    second = asyncio.run(arena.recover_adaptive_official_outcomes(client, max_markets=5))
+    assert second["attempted"] == 0
+    assert second["labeled"] == 0
+    assert client.calls == ["KXRECOVER-PENDING", "KXRECOVER-YES"]
+    assert arena._resolved_learning_coverage("adaptive_intelligence")[
+        "unique_strategy_event_labels"] == 1
+    conn.close()
+
+
+def test_adaptive_exit_audit_uses_official_scalar_settlement_value(tmp_path):
+    conn = state.connect(tmp_path / "adaptive-scalar-exit-audit.db")
+    arena = CompetitionArena(conn)
+    conn.execute(
+        "INSERT INTO bot_competition_trades "
+        "(engine,ticker,side,contracts,entry_price,entry_fee,exit_fee,realized_net,strategy,"
+        "event_ticker,fair_value_yes,market_result,opened_at,closed_at,close_reason,status) "
+        "VALUES('adaptive_intelligence','KXSCALAR-AUDIT','yes',4,.4,.03,.02,-.40,"
+        "'adaptive_model_edge','SCALAR-EVENT',.35,'scalar','2026-11-01','2026-11-02',"
+        "'experimental_dynamic_loss_protection','closed')"
+    )
+    conn.execute(
+        "INSERT INTO bot_adaptive_official_outcomes "
+        "(ticker,result,settlement_value,market_status,fetched_at) "
+        "VALUES('KXSCALAR-AUDIT','scalar',.7,'settled','2026-11-03')"
+    )
+    conn.commit()
+    audit = arena._adaptive_exit_vs_official_hold()
+    group = audit["by_exit_reason"]["experimental_dynamic_loss_protection"]
+    assert audit["officially_labeled_positions"] == 1
+    assert group["hold_to_settlement_net_labeled_positions"] == pytest.approx(1.17)
+    assert group["hold_minus_actual_labeled_positions"] == pytest.approx(1.57)
+    conn.close()
+
+
+def test_adaptive_calibration_uses_chronological_event_holdout_and_market_baseline(tmp_path):
+    conn = state.connect(tmp_path / "adaptive-calibration-holdout.db")
+    arena = CompetitionArena(conn)
+    for i in range(60):
+        # The model is deliberately overconfident and the market baseline is
+        # less wrong. Repeated contracts in an event must count once.
+        ticker = f"CAL-{i:03d}"
+        result = "yes" if i % 2 == 0 else "no"
+        conn.execute(
+            "INSERT INTO bot_competition_trades "
+            "(engine,ticker,side,contracts,entry_price,entry_fee,realized_net,strategy,"
+            "event_ticker,fair_value_yes,entry_market_yes,market_result,opened_at,closed_at,status) "
+            "VALUES('adaptive_intelligence',?,'yes',1,.5,.01,0,'adaptive_model_edge',?,'0.99','.5',?,?,?,'closed')",
+            (ticker, f"EVENT-{i:03d}", result,
+             f"2026-11-{(i % 28) + 1:02d}T00:00:00+00:00",
+             f"2026-12-{(i % 28) + 1:02d}T00:00:00+00:00"),
+        )
+    conn.commit()
+    audit = arena._adaptive_calibration_holdout()
+    assert audit["events"] == 60
+    assert audit["training_events"] == 42
+    assert audit["holdout_events"] == 18
+    assert audit["activation"] == "shadow_only_insufficient_holdout"
+    assert audit["beats_market_baseline"] is False
+    conn.close()
+
+
+def test_adaptive_sports_data_audit_is_read_only_and_reports_freshness(tmp_path):
+    conn = state.connect(tmp_path / "adaptive-sports-freshness.db")
+    arena = CompetitionArena(conn)
+    now = dt.datetime.now(dt.UTC)
+    conn.execute(
+        "INSERT INTO bot_sports_reference_snapshots "
+        "(observed_at,ticker,event_ticker,sport_key,market_key,line,yes_probability,"
+        "yes_decimal_odds,no_decimal_odds,bookmaker_count,bookmakers,source,raw_json) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ((now - dt.timedelta(minutes=5)).isoformat(), "KXSPORT-1", "EVT", "basketball_nba",
+         "totals", 210.5, .55, 1.9, 2.1, 3, '["book-a","book-b","book-c"]',
+         "The Odds API", "{}"),
+    )
+    conn.commit()
+    before = conn.total_changes
+    audit = arena._adaptive_sports_data_audit()
+    assert audit["stored_snapshots"] == 1
+    assert audit["fresh_valid_under_15m"] == 1
+    assert audit["stale_valid_over_15m"] == 0
+    assert audit["market_keys"] == {"totals": 1}
+    assert audit["paid_or_extra_requests_made_by_audit"] == 0
+    assert conn.total_changes == before
     conn.close()
 
 

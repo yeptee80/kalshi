@@ -376,6 +376,18 @@ CREATE INDEX IF NOT EXISTS idx_competition_trades_engine_status
     ON bot_competition_trades(engine,status,opened_at);
 CREATE INDEX IF NOT EXISTS idx_competition_trades_event
     ON bot_competition_trades(engine,category,duration_bucket,status);
+CREATE TABLE IF NOT EXISTS bot_adaptive_official_outcomes (
+    ticker TEXT PRIMARY KEY,
+    result TEXT NOT NULL DEFAULT '',
+    settlement_value REAL,
+    market_status TEXT NOT NULL DEFAULT '',
+    fetched_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_adaptive_official_retry
+    ON bot_adaptive_official_outcomes(next_retry_at,ticker);
 CREATE TABLE IF NOT EXISTS bot_competition_decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     engine TEXT NOT NULL,
