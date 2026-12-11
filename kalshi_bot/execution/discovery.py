@@ -763,6 +763,7 @@ class IncrementalMarketDiscovery:
                 return (
                     0 if ticker in protected else 1,
                     0 if kind == "15_minute" else 1,
+                    1 if str(market.get("_paper_category") or market.get("category") or "").strip().lower() == "exotics" else 0,
                     0 if market.get("_paper_newly_opened") else 1,
                     -self._seen_at.get(ticker, 0.0),
                     -_safe_volume(market),
@@ -923,7 +924,7 @@ class IncrementalMarketDiscovery:
 
         rest = [dict(m) for ticker, m in self.market_cache.items() if ticker not in required_tickers]
         urgent = [m for m in rest if m.get("_paper_market_type") == "15_minute"]
-        slow = [m for m in rest if m not in urgent]
+        slow = [m for m in rest if m.get("_paper_market_type") != "15_minute"]
         urgent.sort(key=lambda m: (
             not bool(m.get("_paper_newly_opened")),
             m.get("_paper_market_type") != "15_minute",
