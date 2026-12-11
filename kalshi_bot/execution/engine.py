@@ -94,6 +94,10 @@ AGGRESSIVE_CHAMPION_SCAN_INTERVAL_SECONDS = 15.0
 AGGRESSIVE_CHAMPION_SCAN_MARKET_LIMIT = 6
 ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS = 120.0
 ORIGINAL_SUPPLEMENTAL_MARKET_LIMIT = 12
+ORIGINAL_COVERAGE_SCAN_INTERVAL_SECONDS = 30.0
+ORIGINAL_COVERAGE_BATCH_SIZE = 5
+ORIGINAL_COVERAGE_BATCHES_PER_SCAN = 4
+ORIGINAL_COVERAGE_REPORT_WINDOW_SECONDS = 300.0
 
 DEFAULT_SERIES = ["AUTO"]
 DEFAULT_STRATEGIES = ["cross_market_candles"]
@@ -369,6 +373,15 @@ class ExecutionEngine:
         self._original_recently_reviewed: dict[str, float] = {}
         self._original_supplemental_metrics = {"runs": 0, "additional_market_reviews": 0,
                                                "entries": 0, "errors": 0}
+        self._original_coverage_metrics = {
+            "runs": 0, "errors": 0, "rate_limit_errors": 0,
+            "fresh_quotes": 0, "shared_quotes_reused": 0,
+            "last_scan_at": None, "last_error": None,
+            "malformed_market_rows": 0, "empty_catalog_scans": 0,
+        }
+        self._original_coverage_last_started: float | None = None
+        self._original_coverage_reviewed: dict[str, float] = {}
+        self._original_coverage_attempted: dict[str, float] = {}
         self._copy_b_rotation_offset = 0
         self._copy_b_last_scan_started: float | None = None
         self._copy_b_shared_quotes: dict[str, tuple[Book, float]] = {}
@@ -443,6 +456,9 @@ class ExecutionEngine:
         aggressive_scan_task = asyncio.create_task(
             self._aggressive_champion_scan_loop(), name="aggressive-champion-fast-scan",
         )
+        original_coverage_task = asyncio.create_task(
+            self._original_coverage_scan_loop(), name="original-coverage-scan",
+        )
         learning_task = asyncio.create_task(self._background_model_training(), name="paper-model-training")
         settlement_task = asyncio.create_task(self._settlement_monitor(), name="paper-settlement-monitor")
         storage_task = asyncio.create_task(self._storage_monitor(), name="paper-storage-monitor")
@@ -471,10 +487,10 @@ class ExecutionEngine:
                     )
         finally:
             for task in (discovery_task, monitor_task, copy_b_scan_task, aggressive_scan_task,
-                         learning_task, settlement_task, storage_task):
+                         original_coverage_task, learning_task, settlement_task, storage_task):
                 task.cancel()
             for task in (discovery_task, monitor_task, copy_b_scan_task, aggressive_scan_task,
-                         learning_task, settlement_task, storage_task):
+                         original_coverage_task, learning_task, settlement_task, storage_task):
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
             state.set_status(
@@ -1129,6 +1145,45 @@ class ExecutionEngine:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=remaining)
 
+    async def _original_coverage_scan_loop(self) -> None:
+        """Expand Original's coverage in small fresh-quote batches, paper only."""
+        delay = ORIGINAL_COVERAGE_SCAN_INTERVAL_SECONDS
+        failures = 0
+        while not self._stop.is_set():
+            started = asyncio.get_running_loop().time()
+            try:
+                for _ in range(ORIGINAL_COVERAGE_BATCHES_PER_SCAN):
+                    if self._stop.is_set() or asyncio.get_running_loop().time() - started >= 24:
+                        break
+                    errors = await self._scan_competition_engine_once("original_champion")
+                    if errors:
+                        self._original_coverage_metrics["errors"] += errors
+                        self._original_coverage_metrics["last_error"] = "quote_refresh_failure"
+                        state.set_status(self.conn, "original_coverage_scan", json.dumps(
+                            self._original_coverage_metrics, sort_keys=True))
+                        self.conn.commit()
+                    if not self._original_coverage_metrics.get("markets_selected"):
+                        break
+                failures = 0
+                delay = ORIGINAL_COVERAGE_SCAN_INTERVAL_SECONDS
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failures += 1
+                delay = min(300.0, ORIGINAL_COVERAGE_SCAN_INTERVAL_SECONDS * 2 ** min(failures, 4))
+                metrics = self._original_coverage_metrics
+                metrics["errors"] += 1
+                if isinstance(exc, KalshiAPIError) and exc.status == 429:
+                    metrics["rate_limit_errors"] += 1
+                metrics["last_error"] = type(exc).__name__
+                state.set_status(self.conn, "original_coverage_scan", json.dumps(
+                    {**metrics, "backoff_seconds": delay, "paper_only": True}, sort_keys=True))
+                self.conn.commit()
+                log.warning("Original coverage scan backed off %.0fs (%s)", delay, type(exc).__name__)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=max(
+                    0.0, delay - (asyncio.get_running_loop().time() - started)))
+
     def _mark_original_reviewed(self, states: list[MarketState]) -> None:
         now = time.monotonic()
         cutoff = now - ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS
@@ -1136,11 +1191,17 @@ class ExecutionEngine:
             ticker: seen for ticker, seen in self._original_recently_reviewed.items()
             if seen >= cutoff
         }
+        self._original_coverage_reviewed = {
+            ticker: seen for ticker, seen in self._original_coverage_reviewed.items()
+            if now - seen < ORIGINAL_COVERAGE_REPORT_WINDOW_SECONDS
+        }
         for market in states:
             if (_market_domain(market) == "financial"
                     and not market.meta.get("_paper_position_only")
                     and market_accepts_entries(market.meta, dt.datetime.now(dt.UTC))):
-                self._original_recently_reviewed[market.ticker] = now
+                if market.yes_bid is not None and market.yes_ask is not None:
+                    self._original_recently_reviewed[market.ticker] = now
+                    self._original_coverage_reviewed[market.ticker] = now
 
     def _review_original_supplemental(self, states: list[MarketState],
                                       books: dict[str, Book], context: Context,
@@ -1211,16 +1272,29 @@ class ExecutionEngine:
 
     async def _scan_competition_engine_once(self, engine_name: str) -> int:
         """Refresh a small rotating quote set and evaluate one isolated bot."""
+        original = engine_name == "original_champion"
         aggressive = engine_name == "aggressive_champion"
-        metrics = self._aggressive_scan_metrics if aggressive else self._copy_b_scan_metrics
-        target_interval = (AGGRESSIVE_CHAMPION_SCAN_INTERVAL_SECONDS if aggressive
-                           else CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS)
-        market_limit = (AGGRESSIVE_CHAMPION_SCAN_MARKET_LIMIT if aggressive
-                        else CHAMPION_COPY_B_SCAN_MARKET_LIMIT)
-        rotation_offset = (self._aggressive_scan_rotation_offset if aggressive
-                           else self._copy_b_rotation_offset)
-        status_key = "aggressive_champion_fast_scan" if aggressive else "champion_copy_b_fast_scan"
-        label = "Aggressive Champion" if aggressive else "Champion Copy B"
+        if original:
+            metrics = self._original_coverage_metrics
+            target_interval = ORIGINAL_COVERAGE_SCAN_INTERVAL_SECONDS
+            market_limit = ORIGINAL_COVERAGE_BATCH_SIZE
+            rotation_offset = 0
+            status_key = "original_coverage_scan"
+            label = "Original coverage"
+            metrics["markets_selected"] = 0
+            self._mark_original_reviewed([])
+            metrics["unique_two_sided_markets_last_5m"] = len(self._original_coverage_reviewed)
+            metrics["coverage_target_last_5m"] = 200
+        else:
+            metrics = self._aggressive_scan_metrics if aggressive else self._copy_b_scan_metrics
+            target_interval = (AGGRESSIVE_CHAMPION_SCAN_INTERVAL_SECONDS if aggressive
+                               else CHAMPION_COPY_B_SCAN_INTERVAL_SECONDS)
+            market_limit = (AGGRESSIVE_CHAMPION_SCAN_MARKET_LIMIT if aggressive
+                            else CHAMPION_COPY_B_SCAN_MARKET_LIMIT)
+            rotation_offset = (self._aggressive_scan_rotation_offset if aggressive
+                               else self._copy_b_rotation_offset)
+            status_key = "aggressive_champion_fast_scan" if aggressive else "champion_copy_b_fast_scan"
+            label = "Aggressive Champion" if aggressive else "Champion Copy B"
         # Both fast scanners share this quote cache, so an HTTP snapshot newer
         # than the 15-second age bound is reused instead of refetched.
         cache = self.discovery.market_cache
@@ -1246,7 +1320,10 @@ class ExecutionEngine:
         rss_before = _process_rss_megabytes()
         prior_scan_started = (self._aggressive_scan_last_started if aggressive
                               else self._copy_b_last_scan_started)
-        if aggressive:
+        if original:
+            prior_scan_started = self._original_coverage_last_started
+            self._original_coverage_last_started = started
+        elif aggressive:
             self._aggressive_scan_last_started = started
         else:
             self._copy_b_last_scan_started = started
@@ -1298,7 +1375,30 @@ class ExecutionEngine:
         # through the financial catalog without moving the benchmark cursor.
         required = [by_ticker.pop(ticker) for ticker in sorted(open_tickers) if ticker in by_ticker]
         remaining = list(by_ticker.values())
-        if remaining:
+        if original:
+            # Rotate by Original's own attempts, not Copy B's or shared scan ages.
+            # Retry empty books later rather than letting them starve other markets.
+            clock = time.monotonic()
+            self._original_coverage_attempted = {
+                t: at for t, at in self._original_coverage_attempted.items()
+                if clock - at < ORIGINAL_COVERAGE_REPORT_WINDOW_SECONDS
+            }
+            remaining = [m for m in remaining
+                         if clock - self._original_recently_reviewed.get(str(m.get("ticker")), -1e9)
+                         >= ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS
+                         and clock - self._original_coverage_attempted.get(str(m.get("ticker")), -1e9) >= 30]
+            remaining.sort(key=lambda m: (
+                clock - self._original_coverage_reviewed.get(str(m.get("ticker")), -1e9)
+                < ORIGINAL_COVERAGE_REPORT_WINDOW_SECONDS,
+                self._original_coverage_attempted.get(str(m.get("ticker")), 0.0) > 0.0,
+                not bool(m.get("_paper_market_type") == "15_minute"),
+                not bool(m.get("_paper_newly_opened")),
+                self._original_coverage_attempted.get(str(m.get("ticker")), 0.0),
+            ))
+            # The independent position monitor already covers holdings; this
+            # additional lane is exclusively for fresh entry-market coverage.
+            required = []
+        elif remaining:
             offset = rotation_offset % len(remaining)
             remaining = remaining[offset:] + remaining[:offset]
             rotation_offset = (offset + market_limit) % len(remaining)
@@ -1308,6 +1408,10 @@ class ExecutionEngine:
                 self._copy_b_rotation_offset = rotation_offset
         candidate_slots = max(0, market_limit - len(required))
         markets = required + remaining[:candidate_slots]
+        if original:
+            metrics["markets_selected"] = len(markets)
+            for market in markets:
+                self._original_coverage_attempted[str(market.get("ticker"))] = time.monotonic()
         if not markets:
             metrics.update({
                 "runs": metrics["runs"] + 1,
@@ -1343,7 +1447,7 @@ class ExecutionEngine:
             if not ticker:
                 continue
             cached_quote = self._copy_b_shared_quotes.get(ticker)
-            if cached_quote and now_mono - cached_quote[1] <= CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS:
+            if cached_quote and (time.monotonic() if original else now_mono) - cached_quote[1] <= CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS:
                 book = cached_quote[0]
                 shared_reused += 1
             else:
@@ -1429,13 +1533,29 @@ class ExecutionEngine:
                 metrics, sort_keys=True, separators=(",", ":"),
             ))
             return quote_errors
+        if original:
+            # An asynchronous fetch can outlive its quote or another scan may
+            # have already reviewed the ticker. Never trade on either case.
+            clock = time.monotonic()
+            states = [m for m in states
+                      if m.yes_bid is not None and m.yes_ask is not None
+                      and clock - self._original_recently_reviewed.get(m.ticker, -1e9)
+                      >= ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS
+                      and self._copy_b_shared_quotes.get(m.ticker, (None, 0))[0] is books[m.ticker]
+                      and clock - self._copy_b_shared_quotes[m.ticker][1] <= CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS
+                      and market_accepts_entries(m.meta, dt.datetime.now(dt.UTC))]
+            books = {m.ticker: books[m.ticker] for m in states}
         # Use the same fee, liquidity, probability, candlestick, loss-streak and
         # exposure checks as Copy B's regular competition pass.
         scan_context = load_context(self.conn)
         report = self.competition.run(
             states, books, scan_context, self.strategies, active_model,
             engine_names=(engine_name,), include_audits=False,
-        )
+        ) if states else {}
+        if original:
+            self._mark_original_reviewed(states)
+            metrics["unique_two_sided_markets_last_5m"] = len(self._original_coverage_reviewed)
+            metrics["coverage_target_last_5m"] = 200
         elapsed = asyncio.get_running_loop().time() - started
         cpu_seconds = time.process_time() - cpu_started
         rss_after = _process_rss_megabytes()

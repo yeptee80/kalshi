@@ -14,6 +14,7 @@ import json
 import logging
 import time
 from collections import Counter
+from itertools import zip_longest
 
 from kalshi_bot.data.collector import (
     REQUIRED_FIFTEEN_MINUTE_SERIES,
@@ -27,6 +28,8 @@ from kalshi_bot.data.collector import (
 )
 from kalshi_bot.data.store import decode_market_payload
 from kalshi_bot.execution import state
+from kalshi_bot.execution.competition import _market_domain
+from kalshi_bot.strategies.base import MarketState
 from kalshi_bot.execution.util import market_accepts_entries, market_close_time
 from kalshi_bot.storage import MARKET_CACHE_LIMIT
 
@@ -102,6 +105,8 @@ class IncrementalMarketDiscovery:
         self._additional_series = {str(ticker).upper() for ticker in (additional_series or []) if ticker and ticker != "AUTO"}
         self._short_series: list[str] = sorted(REQUIRED_FIFTEEN_MINUTE_SERIES)
         self._sports_series: list[str] = []
+        self._financial_series: list[str] = []
+        self._financial_offset = 0
         self._short_offset = 0
         self._sports_offset = 0
         self._global_cursor = state.get_status(conn, "market_discovery_non_mve_cursor", "") or None
@@ -397,6 +402,32 @@ class IncrementalMarketDiscovery:
                 short.add(ticker)
         short.update(self._additional_series)
         self._short_series = sorted(short)
+        # Global pagination can spend many iterations in unrelated categories.
+        # Give the existing financial specialists a bounded, category-balanced
+        # catalog lane, without modifying their entry qualifications.
+        financial_groups: dict[str, list[str]] = {}
+        now = dt.datetime.now(dt.UTC)
+        for ticker, row in self._series.items():
+            if ticker in short or self._is_sports_market(row):
+                continue
+            candidate = MarketState(ticker=ticker, ts=now, yes_bid=None,
+                                    yes_ask=None, last=None,
+                                    meta={**row, "series_ticker": ticker})
+            if _market_domain(candidate) != "financial":
+                continue
+            category = str(row.get("category") or "Financials").casefold()
+            financial_groups.setdefault(category, []).append(ticker)
+        for group in financial_groups.values():
+            group.sort(key=lambda ticker: (
+                not any(word in str(self._series[ticker].get("frequency") or "").lower()
+                        for word in ("hour", "day", "daily", "intraday")),
+                ticker,
+            ))
+        self._financial_series = [
+            ticker for row in zip_longest(*(financial_groups[k] for k in sorted(financial_groups)))
+            for ticker in row if ticker is not None
+        ]
+        self.report["financial_series"] = len(self._financial_series)
         # Existing sports positions remain monitored through the required
         # position lane; sports are not scanned for new opportunities.
         self._sports_series = []
@@ -625,6 +656,28 @@ class IncrementalMarketDiscovery:
         self._save_cursors()
         return counts
 
+    async def _scan_financial_rotation(self) -> Counter:
+        """Bound targeted financial discovery to four public pages per pass."""
+        counts = Counter()
+        rows = self._financial_series
+        if not rows:
+            return counts
+        for _ in range(min(4, len(rows))):
+            ticker = rows[self._financial_offset % len(rows)]
+            self._financial_offset = (self._financial_offset + 1) % len(rows)
+            try:
+                counts.update(await self._get_series_page(ticker, "open"))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                counts[f"request_error:{type(exc).__name__}"] += 1
+                self._page_failed(exc)
+                self._series_cursors.pop((ticker, "open"), None)
+                self._log_error_once_per_minute(f"financial:{ticker}", "warning",
+                                                "financial series discovery failed for %s (%s)",
+                                                ticker, type(exc).__name__)
+        return counts
+
     async def _scan_sports_rotation(self) -> Counter:
         counts = Counter()
         if not self._sports_series:
@@ -815,6 +868,7 @@ class IncrementalMarketDiscovery:
                                                     "market series catalog refresh failed; continuing priority scans",
                                                     exc_info=True)
                 counts.update(await self._scan_priority())
+                counts.update(await self._scan_financial_rotation())
                 counts.update(await self._scan_global_page())
                 counts.update(await self._scan_global_upcoming())
             except asyncio.CancelledError:
