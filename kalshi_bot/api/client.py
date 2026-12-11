@@ -209,6 +209,8 @@ class KalshiClient:
         max_close_ts: int | None = None,
         limit: int = 100,
         cursor: str | None = None,
+        *,
+        mve_filter: str | None = None,
     ) -> dict:
         params: dict[str, Any] = {"limit": limit}
         if series_ticker:
@@ -225,6 +227,8 @@ class KalshiClient:
             params["max_close_ts"] = max_close_ts
         if cursor:
             params["cursor"] = cursor
+        if mve_filter is not None:
+            params["mve_filter"] = mve_filter
         return await self._request("GET", "/markets", params=params)
 
     async def get_market(self, ticker: str) -> dict:

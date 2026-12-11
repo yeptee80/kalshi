@@ -195,7 +195,7 @@ def test_aggressive_champion_inherits_original_strategy_but_not_its_results(tmp_
     conn.close()
 
 
-def test_aggressive_calibration_uses_original_history_without_importing_pnl(tmp_path):
+def test_aggressive_calibration_excludes_original_history_and_pnl(tmp_path):
     conn = state.connect(tmp_path / "aggressive-calibration-prior.db")
     arena = CompetitionArena(conn)
     for index in range(50):
@@ -214,11 +214,11 @@ def test_aggressive_calibration_uses_original_history_without_importing_pnl(tmp_
     calibrated, audit = arena._calibrate_probability(
         "aggressive_champion", "inherited_strategy", "NEW-EVENT", 0.50,
     )
-    assert audit["samples"] == 50
-    assert audit["inherited_original_samples"] == 50
+    assert audit["samples"] == 0
+    assert audit["inherited_original_samples"] == 0
     assert audit["own_engine_samples"] == 0
-    assert audit["active"] is True
-    assert calibrated > 0.50
+    assert audit["active"] is False
+    assert calibrated == 0.50
     assert arena.leaderboard({})["aggressive_champion"]["closed_trades"] == 0
     assert arena.leaderboard({})["original_champion"]["closed_trades"] == 50
     conn.close()
@@ -1932,4 +1932,50 @@ def test_adaptive_exit_audit_compares_same_fill_with_official_hold_and_keeps_unk
     assert dynamic["hold_minus_actual_labeled_positions"] == 0.83
     assert dynamic["hold_would_be_positive_positions"] == 1
     assert dynamic["actual_positive_labeled_positions"] == 0
+    conn.close()
+
+
+def test_competition_entry_books_the_depth_weighted_fill(tmp_path):
+    conn = state.connect(tmp_path / "weighted-entry.db")
+    arena = CompetitionArena(conn)
+    candidate = market()
+    books = {candidate.ticker: Book(bids=[(0.35, 100)], asks=[(0.36, 1), (0.40, 20)])}
+
+    arena.run([candidate], books, Context(), [PositiveEdge()], {},
+              engine_names=("original_champion",), include_audits=False)
+
+    contracts, price, fee = conn.execute(
+        "SELECT contracts,entry_price,entry_fee FROM bot_competition_trades"
+    ).fetchone()
+    assert contracts == 10
+    assert price == pytest.approx((0.36 + 9 * 0.40) / 10)
+    assert conn.execute(
+        "SELECT cash FROM bot_competition_accounts WHERE engine='original_champion'"
+    ).fetchone()[0] == pytest.approx(1000 - contracts * price - fee)
+    conn.close()
+
+
+def test_position_monitor_uses_full_exit_depth_and_touches_only_quoted_position(tmp_path):
+    conn = state.connect(tmp_path / "weighted-exit.db")
+    arena = CompetitionArena(conn)
+    deadline = (dt.datetime.now(dt.UTC) + dt.timedelta(minutes=20)).isoformat()
+    for ticker in ("QUOTED", "OTHER"):
+        conn.execute(
+            "INSERT INTO bot_competition_trades "
+            "(engine,ticker,side,contracts,entry_price,entry_fee,strategy,fair_value_yes,"
+            "close_time,opened_at,status) VALUES"
+            "('original_champion',?,'yes',10,0.8,0.12,'test',0.9,?,?,'open')",
+            (ticker, deadline, dt.datetime.now(dt.UTC).isoformat()),
+        )
+
+    assert arena.monitor_quote("QUOTED", Book(bids=[(0.70, 1), (0.30, 9)])) == 1
+    closed = conn.execute(
+        "SELECT exit_price,close_reason FROM bot_competition_trades WHERE ticker='QUOTED'"
+    ).fetchone()
+    assert closed[0] == pytest.approx(0.33)
+    assert closed[1] == "original_dynamic_loss_protection"
+    untouched = conn.execute(
+        "SELECT status,hold_decision_count FROM bot_competition_trades WHERE ticker='OTHER'"
+    ).fetchone()
+    assert tuple(untouched) == ("open", 0)
     conn.close()

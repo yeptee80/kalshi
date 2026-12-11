@@ -53,6 +53,7 @@ from kalshi_bot.execution.shadow import (
 )
 from kalshi_bot.execution.util import (
     Book,
+    market_accepts_entries,
     now_iso,
     parse_orderbook,
     today_utc,
@@ -1190,7 +1191,7 @@ class ExecutionEngine:
             state_view = MarketState(
                 ticker=str(ticker), ts=now, yes_bid=None, yes_ask=None, last=None, meta=market,
             )
-            if _market_domain(state_view) == "financial":
+            if _market_domain(state_view) == "financial" and market_accepts_entries(market, now):
                 eligible.append(market)
         eligible.sort(key=lambda m: (
             not bool(m.get("_paper_newly_opened")),
@@ -1353,7 +1354,7 @@ class ExecutionEngine:
         # exposure checks as Copy B's regular competition pass.
         report = self.competition.run(
             states, books, load_context(self.conn), self.strategies, active_model,
-            engine_names=(engine_name,),
+            engine_names=(engine_name,), include_audits=False,
         )
         elapsed = asyncio.get_running_loop().time() - started
         cpu_seconds = time.process_time() - cpu_started
@@ -1391,6 +1392,33 @@ class ExecutionEngine:
             metrics, sort_keys=True, separators=(",", ":"),
         ))
         return quote_errors
+
+    async def _cycle_orderbooks(self, markets: list[dict], budget_seconds: float):
+        """Overlap a few paced public reads within the cycle's quote budget."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + budget_seconds
+
+        async def fetch(ticker: str, timeout: float):
+            try:
+                return parse_orderbook(await asyncio.wait_for(
+                    self.client.get_orderbook(ticker), timeout=timeout,
+                ))
+            except Exception as exc:
+                return exc
+
+        for start in range(0, len(markets), 4):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                for market in markets[start:]:
+                    yield market, None
+                return
+            batch = markets[start:start + 4]
+            books = await asyncio.gather(*(
+                fetch(market["ticker"], min(ORDERBOOK_REQUEST_TIMEOUT_SECONDS, remaining))
+                for market in batch
+            ))
+            for market, book in zip(batch, books):
+                yield market, book
 
     async def _cycle_impl(self) -> None:
         cycle_started = asyncio.get_running_loop().time()
@@ -1559,37 +1587,22 @@ class ExecutionEngine:
         quote_attempts = Counter()
         quote_successes = Counter()
         book_failure_samples: list[str] = []
-        books_started = asyncio.get_running_loop().time()
-        for market in markets:
+        async for market, book in self._cycle_orderbooks(markets, book_budget_seconds):
             ticker = market["ticker"]
-
-            # Protect completion time. Discovery interleaves required quotes
-            # and new candidates to prevent a large portfolio starving entries.
-            if asyncio.get_running_loop().time() - books_started >= book_budget_seconds:
+            if book is None:
                 skipped_books_budget += 1
                 continue
-
             quote_lane = "required" if ticker in required_tickers else "new_candidate"
             quote_attempts[quote_lane] += 1
-            try:
-                remaining_budget = max(
-                    0.25,
-                    book_budget_seconds - (asyncio.get_running_loop().time() - books_started),
-                )
-                book = parse_orderbook(await asyncio.wait_for(
-                    self.client.get_orderbook(ticker),
-                    timeout=min(ORDERBOOK_REQUEST_TIMEOUT_SECONDS, remaining_budget),
-                ))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                book_failures[type(exc).__name__] += 1
+            if isinstance(book, Exception):
+                error_name = type(book).__name__
+                book_failures[error_name] += 1
                 market_book_unavailable[
                     f"{market.get('_paper_category') or market.get('category') or 'Other'}|"
-                    f"{market.get('_paper_duration_bucket') or 'unknown'}|{type(exc).__name__}"
+                    f"{market.get('_paper_duration_bucket') or 'unknown'}|{error_name}"
                 ] += 1
                 if len(book_failure_samples) < 5:
-                    book_failure_samples.append(f"{ticker}:{type(exc).__name__}")
+                    book_failure_samples.append(f"{ticker}:{error_name}")
                 continue
 
             if book.empty:
@@ -2212,6 +2225,14 @@ class ExecutionEngine:
                     bool(item.get("active")) for item in learning.values()
                 ),
                 shadow_model_validation=learning,
+                funded_calibration_sources={
+                    strategy: {
+                        "own_engine_samples": audit["own_engine_samples"],
+                        "inherited_original_samples": audit["inherited_original_samples"],
+                        "active": audit["active"],
+                    }
+                    for strategy, audit in score.get("strategy_probability_learning", {}).items()
+                },
                 changed_fee_aware_entry_reviews=sum(
                     int(item.get("fee_aware_entry_review_crossings", 0) or 0)
                     for item in (score.get("learning_decision_effects") or {}).values()

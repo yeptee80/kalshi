@@ -27,7 +27,7 @@ from kalshi_bot.data.collector import (
 )
 from kalshi_bot.data.store import decode_market_payload
 from kalshi_bot.execution import state
-from kalshi_bot.execution.util import market_close_time
+from kalshi_bot.execution.util import market_accepts_entries, market_close_time
 from kalshi_bot.storage import MARKET_CACHE_LIMIT
 
 log = logging.getLogger("kalshi_bot.discovery")
@@ -104,7 +104,7 @@ class IncrementalMarketDiscovery:
         self._sports_series: list[str] = []
         self._short_offset = 0
         self._sports_offset = 0
-        self._global_cursor = state.get_status(conn, "market_discovery_cursor", "") or None
+        self._global_cursor = state.get_status(conn, "market_discovery_non_mve_cursor", "") or None
         self._upcoming_cursor = state.get_status(conn, "market_discovery_upcoming_cursor", "") or None
         self._series_cursors = self._load_cursor_map("market_discovery_series_cursors", tuple_key=True)
         self._sports_cursors = self._load_cursor_map("market_discovery_sports_cursors")
@@ -671,13 +671,13 @@ class IncrementalMarketDiscovery:
         try:
             await self._wait_for_execution_window()
             response = await self.client.get_markets(
-                status="open", limit=1000, cursor=self._global_cursor,
+                status="open", limit=1000, cursor=self._global_cursor, mve_filter="exclude",
             )
             markets, cursor = _market_page(response, "global")
             self._page_succeeded()
             self._global_cursor = cursor or None
             self._global_next_due = 0.0 if cursor else time.monotonic() + 10.0
-            state.set_status(self.conn, "market_discovery_cursor", self._global_cursor or "")
+            state.set_status(self.conn, "market_discovery_non_mve_cursor", self._global_cursor or "")
             counts.update(self._ingest(markets))
         except asyncio.CancelledError:
             raise
@@ -686,7 +686,7 @@ class IncrementalMarketDiscovery:
             self._global_cursor = None
             self._global_next_due = time.monotonic() + 5.0
             self._page_failed(exc)
-            state.set_status(self.conn, "market_discovery_cursor", "")
+            state.set_status(self.conn, "market_discovery_non_mve_cursor", "")
             counts[f"request_error:{type(exc).__name__}"] += 1
             self._log_error_once_per_minute("broad", "warning",
                                             "rotating broad market scan failed (%s); cursor reset",
@@ -922,7 +922,9 @@ class IncrementalMarketDiscovery:
                 self._persist_position_market(ticker, market)
             required.append(dict(market))
 
-        rest = [dict(m) for ticker, m in self.market_cache.items() if ticker not in required_tickers]
+        now = dt.datetime.now(dt.UTC)
+        rest = [m for ticker, m in self.market_cache.items()
+                if ticker not in required_tickers and market_accepts_entries(m, now)]
         urgent = [m for m in rest if m.get("_paper_market_type") == "15_minute"]
         slow = [m for m in rest if m.get("_paper_market_type") != "15_minute"]
         # Exotic listings are not entry candidates for the financial competition.
@@ -935,11 +937,11 @@ class IncrementalMarketDiscovery:
             m.get("_paper_market_type") != "15_minute",
             not str(m.get("series_ticker", "")).upper().startswith(("KXBTC15M", "KXETH15M")),
             self._analysis_times.get(str(m.get("ticker") or "")) or 0.0,
-            -float(m.get("volume_fp") or m.get("volume") or 0),
+            -_safe_volume(m),
         ))
         slow.sort(key=lambda m: (
             self._analysis_times.get(str(m.get("ticker") or "")) or 0.0,
-            -float(m.get("volume_fp") or m.get("volume") or 0),
+            -_safe_volume(m),
         ))
         new_limit = max(1, int(limit))
         urgent_n = min(len(urgent), max(1, int(new_limit * 0.75), new_limit - len(slow)))
@@ -970,7 +972,7 @@ class IncrementalMarketDiscovery:
             if i < len(required):
                 batch.append(required[i])
             batch.extend(chosen[2*i:2*i+2])
-        return batch
+        return [dict(market) for market in batch]
 
     def _is_open_position(self, ticker: str) -> bool:
         try:

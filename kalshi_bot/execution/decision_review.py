@@ -6,6 +6,19 @@ from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.execution.util import Book
 
 
+def _visible_fill(levels: list[tuple[float, float]], contracts: float, *,
+                  complement: bool = False) -> float | None:
+    remaining = contracts
+    notional = 0.0
+    for price, depth in levels:
+        quantity = min(remaining, max(0.0, depth))
+        notional += quantity * (1.0 - price if complement else price)
+        remaining -= quantity
+        if remaining <= 1e-9:
+            return notional / contracts
+    return None
+
+
 def review_candidate(*, side: str, strategy_yes_probability: float,
                      model_yes_probability: float | None, book: Book,
                      requested_contracts: float, slippage_buffer: float = 0.01,

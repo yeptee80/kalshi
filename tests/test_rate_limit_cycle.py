@@ -125,9 +125,10 @@ async def test_copy_b_scanner_ignores_malformed_market_numeric_metadata(monkeypa
     observed = {}
 
     class Competition:
-        def run(self, markets, books, context, strategies, model, *, engine_names):
+        def run(self, markets, books, context, strategies, model, *, engine_names, include_audits):
             observed["market"] = markets[0]
             observed["engine_names"] = engine_names
+            assert include_audits is False
             return {"engines": {
                 engine_names[0]: {"entries": 0, "signals": 0, "rejected": 0}
             }}

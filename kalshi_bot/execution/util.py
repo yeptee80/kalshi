@@ -57,6 +57,16 @@ def parse_market_datetime(value: str | None) -> dt.datetime | None:
         return None
 
 
+def market_accepts_entries(market: dict, now: dt.datetime) -> bool:
+    if str(market.get("status") or "open").lower() not in {"open", "active"}:
+        return False
+    if str(market.get("result") or "").lower() in {"yes", "no", "void", "scalar"}:
+        return False
+    opens = parse_market_datetime(market.get("open_time"))
+    closes = parse_market_datetime(market_close_time(market))
+    return (opens is None or opens <= now) and (closes is None or closes > now)
+
+
 @dataclass
 class Book:
     """Normalized YES-side view of an orderbook.

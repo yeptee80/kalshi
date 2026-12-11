@@ -19,14 +19,14 @@ import sqlite3
 from collections import Counter
 
 from kalshi_bot.backtest.fees import taker_fee
-from kalshi_bot.execution.decision_review import review_candidate
+from kalshi_bot.execution.decision_review import _visible_fill, review_candidate
 from kalshi_bot.execution.intelligence import predict_yes
 from kalshi_bot.execution.technical_memory import (
     MIN_SHADOW_EDGE as TECHNICAL_MEMORY_MIN_EDGE,
     TechnicalQuantMemory,
     river_memory_strategy_signal,
 )
-from kalshi_bot.execution.util import Book, market_close_time, now_iso
+from kalshi_bot.execution.util import Book, market_accepts_entries, market_close_time, now_iso, parse_market_datetime
 from kalshi_bot.strategies import STRATEGIES
 from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
 
@@ -554,16 +554,9 @@ class CompetitionArena:
 
     def monitor_quote(self, ticker: str, book: Book) -> int:
         """Apply the competition exit rule to one shared 2-second quote."""
-        before = int(self.conn.execute(
-            "SELECT COUNT(*) FROM bot_competition_trades WHERE ticker=? AND status='open'",
-            (str(ticker),),
-        ).fetchone()[0])
-        self._mark_and_close([], {str(ticker): book}, ACTIVE_ENGINES)
-        after = int(self.conn.execute(
-            "SELECT COUNT(*) FROM bot_competition_trades WHERE ticker=? AND status='open'",
-            (str(ticker),),
-        ).fetchone()[0])
-        return before - after
+        return self._mark_and_close(
+            [], {ticker: book}, ACTIVE_ENGINES, ticker_filter=ticker,
+        )["closed"]
 
     async def settle_expired(self, client, *, max_positions: int = 5) -> dict:
         """Resolve only expired competition positions from the official market endpoint."""
@@ -924,29 +917,25 @@ class CompetitionArena:
         Rejected opportunities use the official market result and the fair/market
         probabilities recorded when the decision was made. Both sources are
         grouped by event, trained on older data, and must improve a later holdout.
-        Aggressive Champion may use Original's prior events as a calibration
-        source, while all of its account and performance statistics stay isolated.
+        Only observations from the evaluated engine contribute to this calibration.
         """
-        calibration_engines = ((engine, ORIGINAL_PROTECTED_BENCHMARK)
-                               if engine == "aggressive_champion" else (engine,))
-        engine_slots = ",".join("?" for _ in calibration_engines)
         rows = self.conn.execute(
             "WITH outcomes AS ("
             " SELECT engine source_engine,COALESCE(NULLIF(event_ticker,''),ticker) event_key,"
             " closed_at observed_at,fair_value_yes,market_result,'completed_trade' source,id row_id "
-            f" FROM bot_competition_trades WHERE engine IN ({engine_slots}) AND strategy=?"
+            " FROM bot_competition_trades WHERE engine=? AND strategy=?"
             " AND status='closed' AND market_result IN ('yes','no')"
             " UNION ALL"
             " SELECT d.engine,COALESCE(NULLIF(m.event_ticker,''),d.ticker),d.created_at,"
             " d.fair_value_yes,lower(m.result),'rejected_opportunity',d.id"
             " FROM bot_competition_decisions d JOIN markets m ON m.ticker=d.ticker"
-            f" WHERE d.engine IN ({engine_slots}) AND d.strategy=? AND d.allowed=0"
+            " WHERE d.engine=? AND d.strategy=? AND d.allowed=0"
             " AND lower(COALESCE(m.result,'')) IN ('yes','no') AND d.fair_value_yes IS NOT NULL"
             "), deduplicated AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY event_key "
             " ORDER BY observed_at,row_id) event_rank FROM outcomes)"
             " SELECT event_key,observed_at,fair_value_yes,market_result,source,source_engine"
             " FROM deduplicated WHERE event_rank=1 ORDER BY observed_at DESC,event_key DESC LIMIT ?",
-            (*calibration_engines, strategy, *calibration_engines, strategy,
+            (engine, strategy, engine, strategy,
              EXPERIMENT_CALIBRATION_LOOKBACK),
         ).fetchall()
         history = sorted(rows, key=lambda row: (row[1], row[0]))
@@ -958,10 +947,7 @@ class CompetitionArena:
         status = {"samples": n, "completed_trade_samples": int(sources["completed_trade"]),
                   "rejected_opportunity_samples": int(sources["rejected_opportunity"]),
                   "own_engine_samples": sum(row[5] == engine for row in history),
-                  "inherited_original_samples": sum(
-                      engine == "aggressive_champion" and row[5] == ORIGINAL_PROTECTED_BENCHMARK
-                      for row in history
-                  ),
+                  "inherited_original_samples": 0,
                   "validation_samples": len(validation),
                   "active": False, "candidate_status": "insufficient_chronological_samples",
                   "holdout_brier_gain": None, "frozen_holdout_brier": None,
@@ -1176,13 +1162,14 @@ class CompetitionArena:
         return proposals
 
     def _mark_and_close(self, states: list[MarketState], books: dict[str, Book],
-                        engine_names: tuple[str, ...] | None = None) -> dict:
+                        engine_names: tuple[str, ...] | None = None, *,
+                        ticker_filter: str | None = None) -> dict:
         by_ticker = {market.ticker: market for market in states}
         pnl = Counter()
         sql = (
             "SELECT id,engine,ticker,side,contracts,entry_price,entry_fee,"
             "peak_net_per_contract,trail_activated,fair_value_yes,hold_decision_count,"
-            "hold_reason_counts_json,entry_context_json FROM bot_competition_trades WHERE status='open'"
+            "hold_reason_counts_json,entry_context_json,close_time FROM bot_competition_trades WHERE status='open'"
         )
         params: tuple = ()
         if engine_names is not None:
@@ -1190,10 +1177,15 @@ class CompetitionArena:
                 return {"closed": 0, "open_mark_pnl": {}}
             sql += " AND engine IN (" + ",".join("?" for _ in engine_names) + ")"
             params = engine_names
+        if ticker_filter is not None:
+            sql += " AND ticker=?"
+            params += (ticker_filter,)
         rows = self.conn.execute(sql, params).fetchall()
+        closed = 0
+        observed_at = dt.datetime.now(dt.UTC)
         for row in rows:
             (trade_id, engine, ticker, side, contracts, entry, entry_fee, peak, activated,
-             fair_yes, hold_count, hold_reasons_json, entry_context_json) = row
+             fair_yes, hold_count, hold_reasons_json, entry_context_json, close_time) = row
             market = by_ticker.get(ticker)
             book = books.get(ticker)
             if book is None:
@@ -1213,6 +1205,7 @@ class CompetitionArena:
             exit_fee = 0.0
             hold_reason = ""
             next_peak = float(peak)
+            expiry = parse_market_datetime(close_time)
             net_per = None
             scalar_value = _official_scalar_value(market.meta) if result == "scalar" and market else None
             if result in ("yes", "no", "void") or (
@@ -1229,11 +1222,20 @@ class CompetitionArena:
                 # A terminal scalar result without an official payout value is
                 # not an executable quote; leave the position untouched.
                 hold_reason = "official_scalar_value_missing_or_unverified"
+            elif expiry is not None and expiry <= observed_at:
+                exit_price = None
+                hold_reason = "awaiting_official_settlement"
             elif exit_price is not None:
+                exit_levels = book.bids if side == "yes" else book.asks
+                liquidation = _visible_fill(exit_levels[:5], float(contracts), complement=side == "no")
+                enough_exit_depth = liquidation is not None
+                if enough_exit_depth:
+                    exit_price = max(0.0, liquidation - EXPERIMENT_EXIT_SLIPPAGE)
                 net_per = (exit_price - float(entry)
-                           - float(entry_fee) / max(float(contracts), 1e-9)
-                           - taker_fee(exit_price, 1.0))
-                next_peak = max(float(peak), net_per)
+                           - (float(entry_fee) + taker_fee(exit_price, float(contracts)))
+                           / float(contracts))
+                if enough_exit_depth:
+                    next_peak = max(float(peak), net_per)
                 is_experiment = engine in EXPERIMENTAL_FUNDED_ENGINES
                 is_original_repaired = engine == ORIGINAL_PROTECTED_BENCHMARK
                 has_repaired_protection = is_experiment or is_original_repaired
@@ -1258,11 +1260,18 @@ class CompetitionArena:
                 context_now = (_shadow_exit_context(
                     market, book, str(side), float(current_fair), float(entry),
                 ) if market is not None else entry_context)
+                if market is None:
+                    context_now = {
+                        **entry_context,
+                        "remaining_seconds": (expiry - observed_at).total_seconds() if expiry else None,
+                        "spread": (book.best_ask - book.best_bid
+                                   if book.best_ask is not None and book.best_bid is not None else None),
+                        "bid_depth_top5": sum(size for _, size in book.bids[:5]),
+                        "ask_depth_top5": sum(size for _, size in book.asks[:5]),
+                    }
                 dynamic_stop, _ = _dynamic_stop_loss(context_now, float(entry))
-                invalidation = _signal_invalidation(context_now, entry_context, net_per)
-                exit_levels = book.bids if side == "yes" else book.asks
-                exit_depth = sum(max(0.0, float(size)) for _, size in exit_levels[:5])
-                enough_exit_depth = exit_depth + 1e-9 >= float(contracts)
+                invalidation = (_signal_invalidation(context_now, entry_context, net_per)
+                                if market is not None else None)
                 if (has_repaired_protection and invalidation and enough_exit_depth):
                     prefix = "original" if is_original_repaired else "experimental"
                     close_reason = f"{prefix}_signal_invalidation:{invalidation}"
@@ -1319,8 +1328,6 @@ class CompetitionArena:
                 continue
 
             if close_reason != "official_settlement":
-                if engine in EXPERIMENTAL_FUNDED_ENGINES or engine == ORIGINAL_PROTECTED_BENCHMARK:
-                    exit_price = max(0.0, float(exit_price) - EXPERIMENT_EXIT_SLIPPAGE)
                 exit_fee = taker_fee(float(exit_price), float(contracts))
             gross = (float(exit_price) - float(entry)) * float(contracts)
             net = gross - float(entry_fee) - exit_fee
@@ -1340,10 +1347,9 @@ class CompetitionArena:
                 "fees_paid=fees_paid+?,updated_at=? WHERE engine=?",
                 (float(exit_price) * float(contracts) - exit_fee, net, exit_fee, now_iso(), engine),
             )
+            closed += 1
         self.conn.commit()
-        return {"closed": len([r for r in rows if self.conn.execute(
-            "SELECT status FROM bot_competition_trades WHERE id=?", (r[0],),
-        ).fetchone()[0] == "closed"]), "open_mark_pnl": dict(pnl)}
+        return {"closed": closed, "open_mark_pnl": dict(pnl)}
 
     def _equity(self, engine: str, books: dict[str, Book]) -> tuple[float, float, float]:
         row = self.conn.execute(
@@ -2503,7 +2509,8 @@ class CompetitionArena:
 
     def run(self, states: list[MarketState], books: dict[str, Book], context: Context,
             champion_strategies: list[Strategy], active_model: dict | None, *,
-            engine_names: tuple[str, ...] = ACTIVE_ENGINES) -> dict:
+            engine_names: tuple[str, ...] = ACTIVE_ENGINES,
+            include_audits: bool = True) -> dict:
         """Mark existing positions, then simulate bounded, fee-aware new entries."""
         self._learning_decision_effects = {}
         engine_names = tuple(engine for engine in engine_names if engine in ACTIVE_ENGINES)
@@ -2541,6 +2548,7 @@ class CompetitionArena:
                             "unfiltered_shadow_signals": 0,
                             "unfiltered_shadow_executable": 0,
                             "unfiltered_shadow_blocked": 0} for engine in ACTIVE_ENGINES}
+        entry_time = dt.datetime.now(dt.UTC)
         for engine in engine_names:
             if engine != "master_brain":
                 active_strategies = []
@@ -2566,7 +2574,8 @@ class CompetitionArena:
             active_strategy_names = {strategy.name for strategy in sets[engine]}
             for market in states:
                 book = books.get(market.ticker)
-                if book is None or market.meta.get("_paper_position_only"):
+                if (book is None or market.meta.get("_paper_position_only")
+                        or not market_accepts_entries(market.meta, entry_time)):
                     continue
                 domain = _market_domain(market)
                 if (domain == "sports"
@@ -2710,13 +2719,13 @@ class CompetitionArena:
                         max_affordable,
                         max(0, int(visible_contracts)),
                     )
-                    review = review_candidate(
+                    review_options = dict(
                         side=sig.side, strategy_yes_probability=fair,
                         model_yes_probability=(
                             model_probability if (engine in EXPERIMENTAL_FUNDED_ENGINES
                                                  or engine == ORIGINAL_PROTECTED_BENCHMARK) else None
                         ),
-                        book=book, requested_contracts=float(max(1, planned_contracts)),
+                        book=book,
                         # Original keeps its existing smaller positive-edge
                         # floor; independent probability, reward/risk and
                         # liquidity checks scale down or reject the exposure.
@@ -2735,17 +2744,19 @@ class CompetitionArena:
                         scaler = (_original_risk_adjusted_contract_count
                                   if engine == ORIGINAL_PROTECTED_BENCHMARK
                                   else _risk_adjusted_contract_count)
-                        planned_contracts = scaler(
+                        unit_review = review_candidate(**review_options, requested_contracts=1)
+                        planned_contracts = min(planned_contracts, scaler(
                             float(sig.contracts), executable_price,
-                            review.get("conservative_net_per_contract"), visible_contracts,
-                        )
+                            unit_review.get("conservative_net_per_contract"), visible_contracts,
+                        ))
+                    review = review_candidate(**review_options, requested_contracts=max(1, planned_contracts))
                     features = market.meta.get("_paper_intelligence") or {}
                     if features.get("entry_allowed") is False:
                         review["allowed"] = False
                         review["failure_modes"] = list(review.get("failure_modes") or [])
                         review["failure_modes"].append("unreliable market data")
                     proposals.append((float(review.get("conservative_net_per_contract") or -1),
-                                      market, book, sig, fair, review, planned_contracts))
+                                      market, book, sig, fair, review, planned_contracts, review_options))
             if not proposals:
                 log.info("PAPER ENTRY INACTIVITY engine=%s states=%d financial_scope=%d "
                          "out_of_scope=%s active_strategies=%s paused=%s shadow_candidates=%d candle_effects=%s",
@@ -2756,7 +2767,7 @@ class CompetitionArena:
                          len(unfiltered_proposals), dict(summary[engine]["candlestick_effects"]))
             proposals.sort(key=lambda item: item[0], reverse=True)
             selected = set()
-            for edge, market, book, sig, fair, review, planned_contracts in proposals:
+            for _, market, book, sig, fair, review, planned_contracts, review_options in proposals:
                 account = self.conn.execute(
                     "SELECT cash FROM bot_competition_accounts WHERE engine=?", (engine,),
                 ).fetchone()
@@ -2794,8 +2805,6 @@ class CompetitionArena:
                     reason = "adaptive_sustained_loss_quarantine"
                 elif engine == "master_brain" and sig.strategy not in approved_master:
                     reason = "master_requires_20_independent_positive_resolved_events"
-                elif planned_contracts < 1:
-                    reason = "risk_size_or_visible_depth_below_one_contract"
                 elif not review["allowed"]:
                     reason = ";".join(review.get("failure_modes") or ["entry_review_rejected"])
                 elif price is None:
@@ -2825,6 +2834,8 @@ class CompetitionArena:
                         reason = "competition_aggregate_exposure_cap"
                     elif price >= cash:
                         reason = "insufficient_competition_cash"
+                if reason == "eligible" and planned_contracts < 1:
+                    reason = "risk_size_or_visible_depth_below_one_contract"
                 contracts = 0
                 if reason == "eligible" and price is not None:
                     if risk:
@@ -2840,13 +2851,16 @@ class CompetitionArena:
                     contracts = min(int(max(0, planned_contracts)),
                                     int(max_cost / max(price + taker_fee(price, 1.0), 1e-9)),
                                     int(review.get("filled_visible_contracts") or 0))
-                    if engine == "aggressive_champion":
-                        while contracts > 0 and (
-                            price * contracts + taker_fee(price, contracts) > max_cost + 1e-9
-                        ):
-                            contracts -= 1
+                    while contracts > 0:
+                        review = review_candidate(**review_options, requested_contracts=contracts)
+                        price = review["executable_entry_price"]
+                        if price * contracts + taker_fee(price, contracts) <= max_cost + 1e-9:
+                            break
+                        contracts -= 1
                     if contracts < 1:
                         reason = "risk_size_below_one_contract"
+                    elif not review["allowed"]:
+                        reason = ";".join(review["failure_modes"] or ["entry_review_rejected"])
                 allowed = reason == "eligible" and contracts > 0
                 candidate_decisions[(market.ticker, sig.side, sig.strategy)] = {
                     "allowed": bool(allowed), "reason": reason,
@@ -2919,6 +2933,8 @@ class CompetitionArena:
                 "WHERE engine=?", (equity, now_iso(), engine),
             )
         self.conn.commit()
+        if not include_audits:
+            return {"engines": summary}
         if "master_brain" in engine_names and len(engine_names) > 1:
             log.info("MASTER VALIDATION AUDIT %s", json.dumps(
                 master_validation_audit, sort_keys=True, separators=(",", ":")))
@@ -3021,7 +3037,7 @@ class CompetitionArena:
                 risk_profile["scan_interval_seconds"] = 15
                 risk_profile["strategy_inheritance"] = "original_champion"
                 risk_profile["historical_learning_inheritance"] = (
-                    "shared_original_calibrated_model_and_features"
+                    "none; shared market model used as an entry guard"
                 )
             if engine == ORIGINAL_PROTECTED_BENCHMARK:
                 risk_profile.update({

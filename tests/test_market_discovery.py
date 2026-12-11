@@ -22,7 +22,7 @@ class PagedMarketClient:
         ]
 
     async def get_markets(self, *, series_ticker=None, status=None, min_close_ts=None,
-                          max_close_ts=None, limit=1000, cursor=None):
+                          max_close_ts=None, limit=1000, cursor=None, mve_filter=None):
         self.requests.append((series_ticker, cursor))
         if series_ticker == "KXBTC15M":
             return {"markets": [market("KXBTC15M-BTC-YES"), market("KXBTC15M-BTC-NO")], "cursor": None}
@@ -171,7 +171,7 @@ async def test_catalog_attribute_error_does_not_block_all_crypto_priority_scans(
         async def get_series_list(self):
             raise AttributeError("catalog shape changed")
 
-        async def get_markets(self, *, series_ticker=None, status=None, limit=1000, cursor=None):
+        async def get_markets(self, *, series_ticker=None, status=None, limit=1000, cursor=None, mve_filter=None):
             self.market_requests.append((series_ticker, status))
             return {"markets": [], "cursor": None}
 
@@ -344,7 +344,7 @@ async def test_malformed_market_page_does_not_raise_attribute_error_or_stop_eth_
         def __init__(self):
             self.calls = []
 
-        async def get_markets(self, *, series_ticker=None, status=None, limit=1000, cursor=None):
+        async def get_markets(self, *, series_ticker=None, status=None, limit=1000, cursor=None, mve_filter=None):
             self.calls.append((series_ticker, status))
             if series_ticker == "KXBTC15M":
                 return None
@@ -373,7 +373,7 @@ async def test_failed_priority_cursor_resets_and_market_discovery_recovers(tmp_p
             self.calls = []
             self.failed_stale_cursor = False
 
-        async def get_markets(self, *, series_ticker=None, status=None, limit=1000, cursor=None):
+        async def get_markets(self, *, series_ticker=None, status=None, limit=1000, cursor=None, mve_filter=None):
             self.calls.append((series_ticker, status, cursor))
             if series_ticker == "KXBTC15M" and status == "open" and cursor == "stale" and not self.failed_stale_cursor:
                 self.failed_stale_cursor = True
@@ -421,7 +421,7 @@ async def test_preopen_market_is_persisted_then_prioritized_when_it_opens(tmp_pa
             return [{"ticker": "KXBTC15M", "title": "Bitcoin 15 minute", "category": "Crypto"}]
 
         async def get_markets(self, *, series_ticker=None, status=None, min_close_ts=None,
-                              max_close_ts=None, limit=1000, cursor=None):
+                              max_close_ts=None, limit=1000, cursor=None, mve_filter=None):
             if min_close_ts is not None:
                 return {"markets": [], "cursor": None}
             if status == "unopened":
@@ -702,4 +702,42 @@ def test_large_held_portfolio_cannot_starve_new_market_quotes(tmp_path):
         assert sum(t in discovery.market_cache for t in tickers[:9]) == 6
         assert all(row.get("_paper_position_only") for row in batch if row["ticker"] in required)
     assert first[0]["ticker"] != second[0]["ticker"]
+    conn.close()
+
+
+def test_quote_batch_skips_expired_candidates_but_retains_held_markets(tmp_path):
+    import datetime as dt
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "expired-batch.db")
+    discovery = IncrementalMarketDiscovery(object(), conn)
+    now = dt.datetime.now(dt.UTC)
+    discovery.market_cache = {
+        "EXPIRED": {"ticker": "EXPIRED", "close_time": (now - dt.timedelta(seconds=1)).isoformat()},
+        "OPEN": {"ticker": "OPEN", "close_time": (now + dt.timedelta(minutes=1)).isoformat(),
+                 "volume_fp": "unavailable"},
+    }
+    assert [row["ticker"] for row in discovery.cycle_batch(set(), limit=2)] == ["OPEN"]
+    assert [row["ticker"] for row in discovery.cycle_batch({"EXPIRED"}, limit=2)] == ["EXPIRED", "OPEN"]
+    conn.close()
+
+
+async def test_broad_discovery_excludes_multivariate_listings_and_uses_new_cursor(tmp_path):
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "non-mve-cursor.db")
+    state.set_status(conn, "market_discovery_cursor", "old-unfiltered-cursor")
+    calls = []
+
+    class Client:
+        async def get_markets(self, **params):
+            calls.append(params)
+            return {"markets": [], "cursor": "filtered-next-page"}
+
+    discovery = IncrementalMarketDiscovery(Client(), conn)
+    await discovery._scan_global_page()
+    await discovery._scan_global_page()
+
+    assert [call["cursor"] for call in calls] == [None, "filtered-next-page"]
+    assert all(call["mve_filter"] == "exclude" for call in calls)
     conn.close()
