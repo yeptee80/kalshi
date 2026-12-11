@@ -766,6 +766,11 @@ class CompetitionArena:
             seen = set()
             result[engine] = [strategy for strategy in strategies
                               if not (strategy.name in seen or seen.add(strategy.name))]
+            # Shadow variants of the other engines must remain unchanged too.
+            if engine != "original_champion":
+                for strategy in result[engine]:
+                    if isinstance(strategy, CrossMarketCandles):
+                        strategy.exact_lookback = False
         return result
 
     def _master_validation_audit(self) -> dict:

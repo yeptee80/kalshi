@@ -90,6 +90,11 @@ def test_original_candle_repair_does_not_change_copy_strategies():
         if engine != "technical_quant":
             assert candle.contracts == 7
     assert original.exact_lookback is False
+    shadow = CompetitionArena.experimental_strategy_sets(sets)
+    for engine in ("original_champion", "champion_copy_a", "champion_copy_b",
+                   "aggressive_champion", "technical_quant"):
+        candle = next(item for item in shadow[engine] if item.name == "cross_market_candles")
+        assert candle.exact_lookback is (engine == "original_champion")
 
 
 def test_recent_momentum_can_qualify_when_old_history_hides_it():
