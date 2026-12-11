@@ -59,7 +59,7 @@ from kalshi_bot.execution.util import (
     today_utc,
 )
 from kalshi_bot.strategies import STRATEGIES
-from kalshi_bot.strategies.base import MarketState, Strategy
+from kalshi_bot.strategies.base import Context, MarketState, Strategy
 from kalshi_bot.strategies.candle_analysis import analyze_candles
 from kalshi_bot.strategies.sports_combo import settle_simulated_combos
 
@@ -92,6 +92,8 @@ CHAMPION_COPY_B_SCAN_MARKET_LIMIT = 12
 CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS = 15.0
 AGGRESSIVE_CHAMPION_SCAN_INTERVAL_SECONDS = 15.0
 AGGRESSIVE_CHAMPION_SCAN_MARKET_LIMIT = 6
+ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS = 120.0
+ORIGINAL_SUPPLEMENTAL_MARKET_LIMIT = 12
 
 DEFAULT_SERIES = ["AUTO"]
 DEFAULT_STRATEGIES = ["cross_market_candles"]
@@ -364,6 +366,9 @@ class ExecutionEngine:
         self.client.discovery_paused = False
         self._cycle_number = int(state.get_status(self.conn, "paper_cycle_count", "0") or 0)
         self._cycle_in_progress = False
+        self._original_recently_reviewed: dict[str, float] = {}
+        self._original_supplemental_metrics = {"runs": 0, "additional_market_reviews": 0,
+                                               "entries": 0, "errors": 0}
         self._copy_b_rotation_offset = 0
         self._copy_b_last_scan_started: float | None = None
         self._copy_b_shared_quotes: dict[str, tuple[Book, float]] = {}
@@ -1124,6 +1129,80 @@ class ExecutionEngine:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=remaining)
 
+    def _mark_original_reviewed(self, states: list[MarketState]) -> None:
+        now = time.monotonic()
+        cutoff = now - ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS
+        self._original_recently_reviewed = {
+            ticker: seen for ticker, seen in self._original_recently_reviewed.items()
+            if seen >= cutoff
+        }
+        for market in states:
+            if (_market_domain(market) == "financial"
+                    and not market.meta.get("_paper_position_only")
+                    and market_accepts_entries(market.meta, dt.datetime.now(dt.UTC))):
+                self._original_recently_reviewed[market.ticker] = now
+
+    def _review_original_supplemental(self, states: list[MarketState],
+                                      books: dict[str, Book], context: Context,
+                                      active_model: dict | None) -> None:
+        """Reuse fresh rotating financial quotes from Copy B, with no extra GETs.
+
+        Only Original's ledger is evaluated. Skip repeated markets in the
+        recent coverage window; the regular shared cycle remains unchanged.
+        """
+        now = time.monotonic()
+        cutoff = now - ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS
+        self._original_recently_reviewed = {
+            ticker: seen for ticker, seen in self._original_recently_reviewed.items()
+            if seen >= cutoff
+        }
+        chosen = []
+        selected = set()
+        utc_now = dt.datetime.now(dt.UTC)
+        for market in states:
+            ticker = market.ticker
+            if ticker in selected or ticker in self._original_recently_reviewed:
+                continue
+            if (_market_domain(market) != "financial"
+                    or market.meta.get("_paper_position_only")
+                    or not market_accepts_entries(market.meta, utc_now)):
+                continue
+            cached = self._copy_b_shared_quotes.get(ticker)
+            book = books.get(ticker)
+            if (cached is None or book is None or cached[0] is not book
+                    or now - cached[1] > CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS
+                    or book.best_bid is None or book.best_ask is None):
+                continue
+            chosen.append(copy.deepcopy(market))
+            selected.add(ticker)
+            if len(chosen) >= ORIGINAL_SUPPLEMENTAL_MARKET_LIMIT:
+                break
+        metrics = self._original_supplemental_metrics
+        metrics["runs"] += 1
+        metrics["last_markets_evaluated"] = len(chosen)
+        metrics["last_new_entries"] = 0
+        if chosen:
+            try:
+                report = self.competition.run(
+                    chosen, {m.ticker: books[m.ticker] for m in chosen},
+                    context, self.strategies, active_model,
+                    engine_names=("original_champion",), include_audits=False,
+                )
+                activity = report.get("engines", {}).get("original_champion", {})
+                metrics["additional_market_reviews"] += len(chosen)
+                metrics["last_new_entries"] = activity.get("entries", 0)
+                metrics["entries"] += metrics["last_new_entries"]
+                self._mark_original_reviewed(chosen)
+            except Exception:
+                self.conn.rollback()
+                metrics["errors"] += 1
+                log.exception("Original supplemental scan failed")
+        metrics["paper_only"] = True
+        metrics["additional_api_requests"] = 0
+        metrics["last_scan_at"] = now_iso()
+        state.set_status(self.conn, "original_supplemental_scan", json.dumps(metrics, sort_keys=True))
+        log.info("Original supplemental scan %s", json.dumps(metrics, sort_keys=True))
+
     async def _scan_champion_copy_b_once(self) -> int:
         return await self._scan_competition_engine_once("champion_copy_b")
 
@@ -1352,8 +1431,9 @@ class ExecutionEngine:
             return quote_errors
         # Use the same fee, liquidity, probability, candlestick, loss-streak and
         # exposure checks as Copy B's regular competition pass.
+        scan_context = load_context(self.conn)
         report = self.competition.run(
-            states, books, load_context(self.conn), self.strategies, active_model,
+            states, books, scan_context, self.strategies, active_model,
             engine_names=(engine_name,), include_audits=False,
         )
         elapsed = asyncio.get_running_loop().time() - started
@@ -1391,6 +1471,12 @@ class ExecutionEngine:
         log.info("%s fast scan %s", label, json.dumps(
             metrics, sort_keys=True, separators=(",", ":"),
         ))
+        if engine_name == "champion_copy_b":
+            try:
+                self._review_original_supplemental(states, books, scan_context, active_model)
+            except Exception:
+                self.conn.rollback()
+                log.exception("Original supplemental scan bookkeeping failed")
         return quote_errors
 
     async def _cycle_orderbooks(self, markets: list[dict], budget_seconds: float):
@@ -2116,6 +2202,7 @@ class ExecutionEngine:
         competition_report = self.competition.run(
             states, books, ctx, self.strategies, active_model,
         )
+        self._mark_original_reviewed(states)
         if book_failures:
             log.warning(
                 "paper orderbook refresh failures count=%d reasons=%s samples=%s",
