@@ -239,6 +239,34 @@ def _original_risk_adjusted_contract_count(requested: float, price: float | None
     )
 
 
+def _review_sized_lot(engine: str, requested: float, cap: int,
+                      visible_contracts: float, budget: float,
+                      review_options: dict) -> tuple[int, dict]:
+    """Find an executable lot using its own depth-weighted price and rounded fee.
+
+    A one-contract fee can be higher per contract than the fee for a larger
+    order. Never use that hypothetical fee to veto an otherwise eligible lot.
+    Check the existing reward/risk scaler against the actual proposed size,
+    not against a different fill. All cash, exposure and review gates remain.
+    """
+    scaler = (_original_risk_adjusted_contract_count
+              if engine == ORIGINAL_PROTECTED_BENCHMARK
+              else _risk_adjusted_contract_count)
+    fallback = review_candidate(**review_options, requested_contracts=max(1, cap))
+    for contracts in range(cap, 0, -1):
+        review = (fallback if contracts == cap else
+                  review_candidate(**review_options, requested_contracts=contracts))
+        price = review["executable_entry_price"]
+        if not review["allowed"] or price is None:
+            continue
+        if price * contracts + taker_fee(price, contracts) > budget + 1e-9:
+            continue
+        if contracts <= scaler(requested, price,
+                               review["conservative_net_per_contract"], visible_contracts):
+            return contracts, review
+    return 0, fallback
+
+
 class _OrderBookImbalanceExperiment(Strategy):
     """Shadow-only probability estimate from contemporaneous depth pressure."""
     name = "experiment_order_book_imbalance"
@@ -2708,9 +2736,10 @@ class CompetitionArena:
                         aggregate_limit = available * OPEN_CAP_FRACTION
                         sizing_budget = min(available * TRADE_CAP_FRACTION,
                                             max(0.0, aggregate_limit - open_exposure), cash)
-                    max_affordable = (int(sizing_budget / max(
-                        executable_price + taker_fee(executable_price, 1.0), 1e-9,
-                    )) if executable_price is not None else 0)
+                    # Best price alone gives an upper bound; the actual
+                    # rounded order fee and weighted fill are checked below.
+                    max_affordable = (int(sizing_budget / max(executable_price, 1e-9))
+                                      if executable_price is not None else 0)
                     # Review the actual planned fill size. If the requested
                     # strategy lot exceeds risk budget or visible depth, scale
                     # down to the safe executable integer quantity first.
@@ -2741,15 +2770,12 @@ class CompetitionArena:
                     )
                     if (engine in EXPERIMENTAL_FUNDED_ENGINES
                             or engine == ORIGINAL_PROTECTED_BENCHMARK):
-                        scaler = (_original_risk_adjusted_contract_count
-                                  if engine == ORIGINAL_PROTECTED_BENCHMARK
-                                  else _risk_adjusted_contract_count)
-                        unit_review = review_candidate(**review_options, requested_contracts=1)
-                        planned_contracts = min(planned_contracts, scaler(
-                            float(sig.contracts), executable_price,
-                            unit_review.get("conservative_net_per_contract"), visible_contracts,
-                        ))
-                    review = review_candidate(**review_options, requested_contracts=max(1, planned_contracts))
+                        planned_contracts, review = _review_sized_lot(
+                            engine, float(sig.contracts), planned_contracts,
+                            visible_contracts, sizing_budget, review_options,
+                        )
+                    else:
+                        review = review_candidate(**review_options, requested_contracts=max(1, planned_contracts))
                     features = market.meta.get("_paper_intelligence") or {}
                     if features.get("entry_allowed") is False:
                         review["allowed"] = False
@@ -2849,14 +2875,25 @@ class CompetitionArena:
                     # Use integral contract counts to make the competition's
                     # cash ledger exact and avoid assuming fractional fills.
                     contracts = min(int(max(0, planned_contracts)),
-                                    int(max_cost / max(price + taker_fee(price, 1.0), 1e-9)),
+                                    int(max(0.0, max_cost) / max(price, 1e-9)),
                                     int(review.get("filled_visible_contracts") or 0))
-                    while contracts > 0:
-                        review = review_candidate(**review_options, requested_contracts=contracts)
+                    if (engine in EXPERIMENTAL_FUNDED_ENGINES
+                            or engine == ORIGINAL_PROTECTED_BENCHMARK):
+                        # Earlier entries can change the remaining budget.
+                        # Re-review the newly affordable lot with the same gates.
+                        contracts, review = _review_sized_lot(
+                            engine, float(sig.contracts), contracts,
+                            int(review.get("filled_visible_contracts") or 0),
+                            max_cost, review_options,
+                        )
                         price = review["executable_entry_price"]
-                        if price * contracts + taker_fee(price, contracts) <= max_cost + 1e-9:
-                            break
-                        contracts -= 1
+                    else:
+                        while contracts > 0:
+                            review = review_candidate(**review_options, requested_contracts=contracts)
+                            price = review["executable_entry_price"]
+                            if price is not None and price * contracts + taker_fee(price, contracts) <= max_cost + 1e-9:
+                                break
+                            contracts -= 1
                     if contracts < 1:
                         reason = "risk_size_below_one_contract"
                     elif not review["allowed"]:
