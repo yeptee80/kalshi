@@ -211,7 +211,9 @@ def _risk_adjusted_contract_count(requested: float, price: float | None,
     if reward_risk < 0.10:
         return 0
     scale = min(1.0, reward_risk / 0.20)
-    scaled = int(math.floor(requested_count * scale))
+    # A qualifying single contract cannot be subdivided. Keep the existing
+    # reward/risk floor and let the downstream cash/depth gates enforce affordability.
+    scaled = max(1, int(math.floor(requested_count * scale)))
     return min(requested_count, visible, scaled)
 
 
