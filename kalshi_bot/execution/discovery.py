@@ -80,6 +80,11 @@ def _duration_bucket(market: dict, *, short: bool = False) -> str:
     return "over_7d"
 
 
+def _financial_priority_market(market: dict) -> bool:
+    category = str(market.get("_paper_category") or market.get("category") or "").strip().casefold()
+    return category in {"crypto", "cryptocurrency", "commodities", "financials", "finance", "financial", "stocks", "stock", "equities", "currency", "currencies", "foreign exchange", "fx", "economics", "economic indicators"} or market.get("_paper_market_type") == "15_minute"
+
+
 class IncrementalMarketDiscovery:
     # API pages may expose six figures of simultaneously open long-dated
     # contracts. Keeping every decoded object in RAM is unnecessary: pages
@@ -816,6 +821,7 @@ class IncrementalMarketDiscovery:
                 return (
                     0 if ticker in protected else 1,
                     0 if kind == "15_minute" else 1,
+                    0 if _financial_priority_market(market) else 1,
                     1 if str(market.get("_paper_category") or market.get("category") or "").strip().lower() == "exotics" else 0,
                     0 if market.get("_paper_newly_opened") else 1,
                     -self._seen_at.get(ticker, 0.0),
@@ -983,7 +989,7 @@ class IncrementalMarketDiscovery:
         slow = [m for m in rest if m.get("_paper_market_type") != "15_minute"]
         # Exotic listings are not entry candidates for the financial competition.
         # Required position quotes remain untouched above.
-        financial_slow = [m for m in slow if str(m.get("_paper_category") or m.get("category") or "").strip().lower() != "exotics"]
+        financial_slow = [m for m in slow if _financial_priority_market(m)]
         if financial_slow or urgent:
             slow = financial_slow
         urgent.sort(key=lambda m: (
