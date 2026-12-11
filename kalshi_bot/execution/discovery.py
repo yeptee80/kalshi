@@ -925,6 +925,11 @@ class IncrementalMarketDiscovery:
         rest = [dict(m) for ticker, m in self.market_cache.items() if ticker not in required_tickers]
         urgent = [m for m in rest if m.get("_paper_market_type") == "15_minute"]
         slow = [m for m in rest if m.get("_paper_market_type") != "15_minute"]
+        # Exotic listings are not entry candidates for the financial competition.
+        # Required position quotes remain untouched above.
+        financial_slow = [m for m in slow if str(m.get("_paper_category") or m.get("category") or "").strip().lower() != "exotics"]
+        if financial_slow or urgent:
+            slow = financial_slow
         urgent.sort(key=lambda m: (
             not bool(m.get("_paper_newly_opened")),
             m.get("_paper_market_type") != "15_minute",
