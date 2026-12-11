@@ -9,7 +9,7 @@ from kalshi_bot.execution import state
 from kalshi_bot.execution.competition import (
     CompetitionArena, ENGINES, ACTIVE_ENGINES, _adaptive_trail_giveback,
     _dynamic_stop_loss, _signal_invalidation, _risk_adjusted_contract_count,
-    _original_risk_adjusted_contract_count,
+    _original_risk_adjusted_contract_count, _review_sized_lot,
 )
 from kalshi_bot.execution.util import Book
 from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
@@ -302,6 +302,33 @@ def test_original_sizing_never_increases_and_keeps_only_positive_one_contract_si
     assert _original_risk_adjusted_contract_count(1, 0.36, 0.0, 20) == 0
     assert _original_risk_adjusted_contract_count(25, 0.93, 0.05, 100) == 0
     assert _original_risk_adjusted_contract_count(25, 0.40, 0.06, 100) < 25
+
+
+@pytest.mark.parametrize("engine", ["original_champion", "champion_copy_b", "technical_quant"])
+@pytest.mark.parametrize("side", ["yes", "no"])
+def test_actual_lot_fee_rounding_does_not_veto_qualified_order(engine, side):
+    from kalshi_bot.execution.decision_review import review_candidate
+    from kalshi_bot.backtest.fees import taker_fee
+
+    book = (Book(bids=[(0.39, 100)], asks=[(0.40, 100)]) if side == "yes"
+            else Book(bids=[(0.60, 100)], asks=[(0.61, 100)]))
+    options = dict(side=side, strategy_yes_probability=0.481 if side == "yes" else 0.519,
+                   model_yes_probability=None, book=book, minimum_net_edge=0.01)
+    unit = review_candidate(**options, requested_contracts=1)
+    assert unit["conservative_net_per_contract"] / 0.40 < 0.10
+    count, review = _review_sized_lot(engine, 10, 10, 100, 10, options)
+    assert count == 5
+    assert review["allowed"]
+    assert review["conservative_net_per_contract"] / review["executable_entry_price"] >= 0.10
+    assert count * review["executable_entry_price"] + taker_fee(review["executable_entry_price"], count) <= 10
+
+    # No more than the visible depth or available risk budget; a poor edge
+    # must not be rescued by rounding, even if cash is plentiful.
+    count, _ = _review_sized_lot(engine, 10, 2, 2, 0.80, options)
+    assert count == 0
+    options["strategy_yes_probability"] = 0.43 if side == "yes" else 0.57
+    count, _ = _review_sized_lot(engine, 10, 10, 100, 10, options)
+    assert count == 0
 
 
 def test_copy_trailing_activates_on_twenty_cents_net_position_profit(tmp_path):
