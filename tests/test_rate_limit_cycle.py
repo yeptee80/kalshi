@@ -123,11 +123,13 @@ async def test_copy_b_scanner_ignores_malformed_market_numeric_metadata(monkeypa
         "open_interest_fp": ["bad"],
     }
     observed = {}
+    calls = []
 
     class Competition:
         def run(self, markets, books, context, strategies, model, *, engine_names, include_audits):
             observed["market"] = markets[0]
             observed["engine_names"] = engine_names
+            calls.append(engine_names)
             assert include_audits is False
             return {"engines": {
                 engine_names[0]: {"entries": 0, "signals": 0, "rejected": 0}
@@ -141,7 +143,10 @@ async def test_copy_b_scanner_ignores_malformed_market_numeric_metadata(monkeypa
     assert await engine._scan_champion_copy_b_once() == 0
     assert observed["market"].volume == 0.0
     assert observed["market"].open_interest == 0.0
-    assert observed["engine_names"] == ("champion_copy_b",)
+    assert calls == [("champion_copy_b",), ("original_champion",)]
+    original_metrics = json.loads(state.get_status(conn, "original_supplemental_scan"))
+    assert original_metrics["additional_market_reviews"] == 1
+    assert original_metrics["additional_api_requests"] == 0
     metrics = json.loads(state.get_status(conn, "champion_copy_b_fast_scan"))
     assert metrics["runs"] == 1
     assert metrics["markets_evaluated"] == 1
@@ -577,3 +582,47 @@ def test_discovery_prioritizes_btc_eth_then_rotates_other_markets(tmp_path):
     assert [row["ticker"] for row in picked[:2]] == ["KXBTC15M-NEW", "KXETH15M-NEW"]
     assert len(picked) == 3
     db.close()
+
+
+def test_original_supplemental_only_uses_fresh_new_two_sided_financial_quotes(tmp_path):
+    import datetime as dt
+    from kalshi_bot.execution.util import Book
+    from kalshi_bot.strategies.base import Context, MarketState
+
+    conn = state.connect(tmp_path / "original-coverage.db")
+    class Client:
+        base_url = "paper"
+        request_stats = {"requests": 0, "rate_limited": 0, "retries": 0}
+    client = Client()
+    engine = ExecutionEngine(
+        Settings(_env_file=None, trading_mode="paper"), "paper", [], ["AUTO"],
+        client, PaperExecutor(client, conn, starting_cash=1000), conn=conn,
+    )
+    now = dt.datetime.now(dt.UTC)
+    def market(name, category="Crypto"):
+        return MarketState(ticker=name, ts=now, yes_bid=.35, yes_ask=.36, last=.35,
+                           meta={"_paper_category": category,
+                                 "close_time": (now + dt.timedelta(minutes=15)).isoformat()})
+    candidates = [market("KXBTC15M-NEW"), market("KXBTC15M-RECENT"),
+                  market("KXBTC15M-STALE"), market("KXBTC15M-ONE-SIDED"),
+                  market("KXNBA-SPORT", "Sports")]
+    books = {m.ticker: Book(bids=[(.35, 10)], asks=[(.36, 10)]) for m in candidates}
+    books["KXBTC15M-ONE-SIDED"] = Book(bids=[], asks=[(.36, 10)])
+    engine._copy_b_shared_quotes = {ticker: (book, time.monotonic()) for ticker, book in books.items()}
+    engine._copy_b_shared_quotes["KXBTC15M-STALE"] = (books["KXBTC15M-STALE"], time.monotonic() - 60)
+    engine._mark_original_reviewed([candidates[1]])
+    calls = []
+    class Competition:
+        def run(self, states, books, context, strategies, model, *, engine_names, include_audits):
+            calls.append((engine_names, [m.ticker for m in states], include_audits))
+            return {"engines": {"original_champion": {"entries": 0}}}
+    engine.competition = Competition()
+    engine._review_original_supplemental(candidates, books, Context(), None)
+    engine._review_original_supplemental(candidates, books, Context(), None)
+    assert calls == [(("original_champion",), ["KXBTC15M-NEW"], False)]
+    metrics = json.loads(state.get_status(conn, "original_supplemental_scan"))
+    assert metrics["additional_market_reviews"] == 1
+    assert metrics["last_markets_evaluated"] == 0
+    assert metrics["additional_api_requests"] == 0
+    assert metrics["paper_only"]
+    conn.close()
