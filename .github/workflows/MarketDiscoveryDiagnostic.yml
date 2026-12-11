@@ -1,0 +1,43 @@
+name: Manual Market Discovery Diagnostic
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_pages:
+        description: Maximum pagination depth per discovery lane
+        required: true
+        type: choice
+        options:
+          - "1"
+          - "10"
+          - "50"
+        default: "10"
+
+permissions:
+  contents: read
+
+jobs:
+  live-market-discovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TRADING_MODE: paper
+      LIVE_TRADING_ACK: "no"
+      MARKET_DISCOVERY_MAX_PAGES: ${{ inputs.max_pages }}
+
+    steps:
+      - name: Get repository code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+
+      - name: Report live paper market discovery coverage
+        run: python scripts/verify_market_discovery.py

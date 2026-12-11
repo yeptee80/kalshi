@@ -1,0 +1,78 @@
+from kalshi_bot.execution.decision_review import review_candidate
+from kalshi_bot.execution.util import Book
+
+
+def test_quantitative_review_uses_executable_vwap_fee_and_uncertainty():
+    book = Book(bids=[(0.48, 4), (0.47, 6)], asks=[(0.52, 5), (0.54, 5)])
+    review = review_candidate(
+        side="yes", strategy_yes_probability=0.61, model_yes_probability=0.59,
+        book=book, requested_contracts=10,
+    )
+
+    assert review["executable_entry_price"] == 0.53
+    assert review["filled_visible_contracts"] == 10
+    assert review["market_implied_yes_mid"] == 0.50
+    assert review["fee_per_contract"] > 0
+    assert review["expected_net_per_contract"] > review["conservative_net_per_contract"]
+    assert review["allowed"] is False
+    assert "uncertainty margin leaves too little expected net edge" in review["failure_modes"]
+
+
+def test_quantitative_review_refuses_thin_book_and_reports_why():
+    book = Book(bids=[(0.49, 1)], asks=[(0.50, 1)])
+    review = review_candidate(
+        side="no", strategy_yes_probability=0.20, model_yes_probability=0.22,
+        book=book, requested_contracts=10,
+    )
+    assert review["allowed"] is False
+    assert review["filled_visible_contracts"] == 1
+    assert "visible depth cannot fill requested size" in review["failure_modes"]
+
+
+def test_experimental_expensive_contract_requires_independent_validated_probability():
+    book = Book(bids=[(0.92, 10)], asks=[(0.93, 10)])
+    blocked = review_candidate(
+        side="yes", strategy_yes_probability=0.99, model_yes_probability=None,
+        book=book, requested_contracts=1,
+        require_validated_model_for_expensive_contract=True,
+    )
+    benchmark = review_candidate(
+        side="yes", strategy_yes_probability=0.99, model_yes_probability=None,
+        book=book, requested_contracts=1,
+    )
+    validated = review_candidate(
+        side="yes", strategy_yes_probability=0.99, model_yes_probability=0.99,
+        book=book, requested_contracts=1,
+        require_validated_model_for_expensive_contract=True,
+    )
+
+    assert blocked["allowed"] is False
+    assert blocked["expensive_contract_requires_validated_model"] is True
+    assert "expensive contract requires an independent validated probability" in blocked["failure_modes"]
+    assert benchmark["expensive_contract_requires_validated_model"] is False
+    assert validated["expensive_contract_requires_validated_model"] is False
+
+
+def test_original_extreme_probability_requires_independent_validation():
+    book = Book(bids=[(0.92, 50)], asks=[(0.93, 50)])
+    review = review_candidate(
+        side="yes", strategy_yes_probability=0.988, model_yes_probability=None,
+        book=book, requested_contracts=25,
+        require_validated_model_for_expensive_contract=True,
+        require_validated_model_for_high_confidence=True,
+    )
+    assert review["allowed"] is False
+    assert review["expensive_contract_requires_validated_model"] is True
+    assert review["extreme_probability_requires_validated_model"] is True
+
+
+def test_extreme_probability_cannot_size_experimental_trade_without_model_validation():
+    book = Book(bids=[(0.39, 100)], asks=[(0.40, 100)])
+    review = review_candidate(
+        side="yes", strategy_yes_probability=0.988, model_yes_probability=None,
+        book=book, requested_contracts=1,
+        require_validated_model_for_high_confidence=True,
+    )
+    assert review["allowed"] is False
+    assert review["extreme_probability_requires_validated_model"] is True
+    assert "extreme strategy probability requires an independent validated probability" in review["failure_modes"]

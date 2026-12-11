@@ -7,6 +7,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
 
+from kalshi_bot.execution.util import market_close_time, parse_market_datetime
+
 
 @dataclass
 class MarketState:
@@ -34,10 +36,9 @@ class MarketState:
         return None
 
     def hours_to_close(self) -> float | None:
-        ct = self.meta.get("close_time")
-        if not ct:
+        close = parse_market_datetime(market_close_time(self.meta))
+        if close is None:
             return None
-        close = dt.datetime.fromisoformat(str(ct).replace("Z", "+00:00"))
         return (close - self.ts).total_seconds() / 3600.0
 
 
@@ -61,9 +62,14 @@ class Signal:
 class Context:
     """External data access for strategies (forecasts, nowcasts, positions)."""
 
-    def __init__(self, signals: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        signals: dict[str, Any] | None = None,
+        market_candles: dict[str, list[dict]] | None = None,
+    ):
         self.external = signals or {}
         self.positions: dict[str, float] = {}  # ticker -> signed yes-contracts
+        self.market_candles = market_candles or {}
 
     def get_external(self, source: str, key: str, target_date: str) -> Any:
         return self.external.get((source, key, target_date))

@@ -130,6 +130,8 @@ class SportsDevig(Strategy):
             return []
         probs = ctx.get_external(SOURCE, event, game_date)
         if not isinstance(probs, dict):
+            probs = ctx.get_external("sportsbook_reference", event, game_date)
+        if not isinstance(probs, dict):
             return []
         fair = probs.get(state.ticker)
         if fair is None:
