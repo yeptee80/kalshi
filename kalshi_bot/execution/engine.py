@@ -2108,23 +2108,11 @@ class ExecutionEngine:
                 "paper orderbook refresh failures count=%d reasons=%s samples=%s",
                 sum(book_failures.values()), dict(book_failures), book_failure_samples,
             )
-        try:
-            recovery = await self.competition.recover_adaptive_official_outcomes(
-                self.client, max_markets=5,
-            )
-            if recovery.get("attempted") or recovery.get("errors") or recovery.get("labeled"):
-                log.info("ADAPTIVE OFFICIAL OUTCOME RECOVERY %s", json.dumps(
-                    {"paper_only": True, **recovery}, sort_keys=True, separators=(",", ":")))
-        except Exception:
-            # Outcome enrichment is independent from trading, cash settlement,
-            # and the other five engines. A transient lookup problem must not
-            # interrupt the paper cycle or alter another bot's ledger.
-            log.exception("Adaptive official outcome recovery failed; continuing paper cycle")
         competition_scores = competition_report.get("leaderboard", {})
         competition_activity = competition_report.get("engines", {})
         compact_competition = {}
         for engine_name in ("original_champion", "champion_copy_a", "champion_copy_b",
-                            "adaptive_intelligence", "technical_quant", "master_brain",
+                            "technical_quant", "master_brain",
                             "aggressive_champion"):
             score = competition_scores.get(engine_name, {})
             activity = competition_activity.get(engine_name, {})

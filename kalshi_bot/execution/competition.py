@@ -36,6 +36,11 @@ ENGINES = (
     "adaptive_intelligence", "technical_quant", "master_brain",
     "aggressive_champion",
 )
+# Adaptive Intelligence is retired. Keep it in ENGINES so its existing
+# database account and open trades remain addressable for official settlement,
+# but exclude it from scans, entry decisions, learning work, and rankings.
+ACTIVE_ENGINES = tuple(engine for engine in ENGINES
+                       if engine != "adaptive_intelligence")
 CHAMPION_COPY_LIMITS = {
     "champion_copy_a": {"per_trade_dollars": 25.0, "aggregate_dollars": 100.0,
                         "max_open_positions": 4},
@@ -536,9 +541,13 @@ class CompetitionArena:
             )
         self.conn.commit()
 
-    def open_tickers(self) -> set[str]:
+    def open_tickers(self, engine_names: tuple[str, ...] = ACTIVE_ENGINES) -> set[str]:
+        if not engine_names:
+            return set()
         return {str(row[0]) for row in self.conn.execute(
-            "SELECT DISTINCT ticker FROM bot_competition_trades WHERE status='open'"
+            "SELECT DISTINCT ticker FROM bot_competition_trades WHERE status='open' "
+            "AND engine IN (" + ",".join("?" for _ in engine_names) + ")",
+            engine_names,
         )}
 
     def monitor_quote(self, ticker: str, book: Book) -> int:
@@ -547,7 +556,7 @@ class CompetitionArena:
             "SELECT COUNT(*) FROM bot_competition_trades WHERE ticker=? AND status='open'",
             (str(ticker),),
         ).fetchone()[0])
-        self._mark_and_close([], {str(ticker): book})
+        self._mark_and_close([], {str(ticker): book}, ACTIVE_ENGINES)
         after = int(self.conn.execute(
             "SELECT COUNT(*) FROM bot_competition_trades WHERE ticker=? AND status='open'",
             (str(ticker),),
@@ -712,17 +721,11 @@ class CompetitionArena:
             "options_rv", "politics_favorite",
             "long_horizon_carry", "theta_harvest", "tail_seller",
         ) if name in STRATEGIES)
-        adaptive = copy.deepcopy(filtered["adaptive_intelligence"])
-        adaptive.extend(STRATEGIES[name]() for name in (
-            "cross_market_candles", "cumulative_momentum", "expiry_convergence",
-            "perception_gap", "long_horizon_carry", "theta_harvest", "tail_seller",
-        ) if name in STRATEGIES)
         result = {
             "original_champion": original + copy.deepcopy(common),
             "champion_copy_a": copy.deepcopy(original) + copy.deepcopy(common),
             "champion_copy_b": copy.deepcopy(original) + copy.deepcopy(common),
             "aggressive_champion": copy.deepcopy(original) + copy.deepcopy(common),
-            "adaptive_intelligence": adaptive + copy.deepcopy(common),
             "technical_quant": technical + copy.deepcopy(common)
             + [_TechnicalQuantMemoryExperiment()],
             # Shadow observations let Master evaluate every candidate family
@@ -744,7 +747,7 @@ class CompetitionArena:
         """
         source_engines = (
             "original_champion", "champion_copy_a", "champion_copy_b",
-            "adaptive_intelligence", "technical_quant", "aggressive_champion",
+            "technical_quant", "aggressive_champion",
         )
         slots = ",".join("?" for _ in source_engines)
         rows = self.conn.execute(
@@ -830,7 +833,7 @@ class CompetitionArena:
         """Explain the stricter source-family gate used for Master shadow votes."""
         source_engines = (
             "original_champion", "champion_copy_a", "champion_copy_b",
-            "adaptive_intelligence", "technical_quant", "aggressive_champion",
+            "technical_quant", "aggressive_champion",
         )
         slots = ",".join("?" for _ in source_engines)
         rows = self.conn.execute(
@@ -2498,16 +2501,16 @@ class CompetitionArena:
 
     def run(self, states: list[MarketState], books: dict[str, Book], context: Context,
             champion_strategies: list[Strategy], active_model: dict | None, *,
-            engine_names: tuple[str, ...] = ENGINES) -> dict:
+            engine_names: tuple[str, ...] = ACTIVE_ENGINES) -> dict:
         """Mark existing positions, then simulate bounded, fee-aware new entries."""
         self._learning_decision_effects = {}
-        engine_names = tuple(engine for engine in engine_names if engine in ENGINES)
+        engine_names = tuple(engine for engine in engine_names if engine in ACTIVE_ENGINES)
         closed = self._mark_and_close(states, books, engine_names)
         self._update_experiments(states, books, engine_names)
         self._refresh_daily_baselines(books, engine_names)
         shared_feed = self._shared_market_feed(states, books)
         sets = self.strategy_sets(champion_strategies)
-        for engine in ENGINES:
+        for engine in ACTIVE_ENGINES:
             sets.setdefault(engine, [])
         # Master evaluates an independent union, but only validated strategies
         # can receive capital. At startup the correct action is to wait.
@@ -2527,12 +2530,7 @@ class CompetitionArena:
             self._master_source_validation_audit() if "master_brain" in engine_names else {})
         approved_master = set(master_validation_audit.get("validated_strategies", []))
         master_weights = master_source_validation_audit.get("validated_source_families", {})
-        if "adaptive_intelligence" in engine_names:
-            backfilled = self._adaptive_backfill_learning_labels()
-            if backfilled:
-                log.info("ADAPTIVE LEARNING LABEL BACKFILL count=%d", backfilled)
-        adaptive_quarantine = (self._adaptive_loss_quarantine()
-                               if "adaptive_intelligence" in engine_names else {})
+        adaptive_quarantine = {}
         summary = {engine: {"signals": 0, "entries": 0, "rejected": 0,
                             "reason_counts": Counter(), "paused_after_loss_streak": {},
                             "specialist_scope_markets": 0,
@@ -2540,7 +2538,7 @@ class CompetitionArena:
                             "candlestick_effects": Counter(),
                             "unfiltered_shadow_signals": 0,
                             "unfiltered_shadow_executable": 0,
-                            "unfiltered_shadow_blocked": 0} for engine in ENGINES}
+                            "unfiltered_shadow_blocked": 0} for engine in ACTIVE_ENGINES}
         for engine in engine_names:
             if engine != "master_brain":
                 active_strategies = []
@@ -2924,16 +2922,34 @@ class CompetitionArena:
                     if not master_weights else "source_family_consensus_observed_in_shadow"),
                 "shadow_validation":self._copy_a_reward_audit("master_brain", consensus=True)["variants"],
             },sort_keys=True,separators=(",",":")))
-        if "adaptive_intelligence" in engine_names and len(engine_names) > 1:
-            log.info("ADAPTIVE DECISION AUDIT %s", json.dumps(
-                self._adaptive_decision_audit(books), sort_keys=True, separators=(",", ":")))
         if "champion_copy_a" in engine_names and len(engine_names) > 1:
             log.info("COPY A REWARD AUDIT %s", json.dumps(
                 self._copy_a_reward_audit(), sort_keys=True, separators=(",", ":")))
         if "champion_copy_b" in engine_names and len(engine_names) > 1:
             log.info("COPY B LOSS AUDIT %s", json.dumps(
                 self._copy_b_loss_audit(), sort_keys=True, separators=(",", ":")))
+        retired_account = self.conn.execute(
+            "SELECT cash,realized_net,fees_paid FROM bot_competition_accounts "
+            "WHERE engine='adaptive_intelligence'"
+        ).fetchone()
+        retired_trades = self.conn.execute(
+            "SELECT COUNT(*),SUM(status='closed'),SUM(status='open') "
+            "FROM bot_competition_trades WHERE engine='adaptive_intelligence'"
+        ).fetchone()
+        retired_strategies = [str(row[0]) for row in self.conn.execute(
+            "SELECT DISTINCT strategy FROM bot_competition_trades "
+            "WHERE engine='adaptive_intelligence' ORDER BY strategy"
+        )]
         return {"status": "running", "paper_only": True, "closed": closed["closed"],
+                "retired_engines": {"adaptive_intelligence": {
+                    "status": "settlement_only",
+                    "cash": float(retired_account[0]) if retired_account else None,
+                    "realized_net": float(retired_account[1]) if retired_account else None,
+                    "fees_paid": float(retired_account[2]) if retired_account else None,
+                    "trade_rows": int(retired_trades[0] or 0),
+                    "closed_positions": int(retired_trades[1] or 0),
+                    "open_positions": int(retired_trades[2] or 0),
+                    "archived_strategies": retired_strategies}},
                 "master_validated_strategies": sorted(approved_master),
                 "master_status": "active" if approved_master else "research_hold_insufficient_validation",
                 "master_validation_audit": master_validation_audit,
@@ -2949,7 +2965,7 @@ class CompetitionArena:
 
     def leaderboard(self, books: dict[str, Book], shared_feed: dict | None = None) -> dict:
         report = {}
-        for engine in ENGINES:
+        for engine in ACTIVE_ENGINES:
             equity, exposure, mark = self._equity(engine, books)
             account = self.conn.execute(
                 "SELECT starting_cash,realized_net,fees_paid,high_water_equity "

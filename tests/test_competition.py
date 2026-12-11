@@ -7,7 +7,7 @@ import pytest
 
 from kalshi_bot.execution import state
 from kalshi_bot.execution.competition import (
-    CompetitionArena, ENGINES, _adaptive_trail_giveback,
+    CompetitionArena, ENGINES, ACTIVE_ENGINES, _adaptive_trail_giveback,
     _dynamic_stop_loss, _signal_invalidation, _risk_adjusted_contract_count,
     _original_risk_adjusted_contract_count,
 )
@@ -77,7 +77,9 @@ def test_four_accounts_are_isolated_and_master_holds_unvalidated_strategies(tmp_
     candidate.meta["result"] = "yes"
     report = arena.run([candidate], {candidate.ticker: book}, Context(), [PositiveEdge()], {})
 
-    assert set(report["leaderboard"]) == set(ENGINES)
+    assert set(report["leaderboard"]) == set(ACTIVE_ENGINES)
+    assert "adaptive_intelligence" not in report["leaderboard"]
+    assert report["retired_engines"]["adaptive_intelligence"]["status"] == "settlement_only"
     assert report["paper_only"] is True
     assert report["master_status"] == "research_hold_insufficient_validation"
     accounts = {row[0]: row[1] for row in conn.execute(
@@ -388,7 +390,7 @@ def test_each_competitor_reviews_yes_and_no_for_every_strategy_signal(tmp_path):
     arena.run([financial, sports], {financial.ticker: book, sports.ticker: book},
               Context(), [PositiveEdge()], {})
 
-    for engine in ENGINES:
+    for engine in ACTIVE_ENGINES:
         sides = {row[0] for row in conn.execute(
             "SELECT DISTINCT side FROM bot_competition_decisions WHERE engine=?",
             (engine,),
@@ -501,7 +503,7 @@ def test_same_shared_market_feed_and_both_entry_quotes_reach_every_engine(tmp_pa
     assert feed["yes_entry_quotes"] == feed["no_entry_quotes"] == 2
     assert feed["both_sides_quoted"] == 2
     assert feed["categories"] == {"Crypto": 1, "Sports": 1}
-    for engine in ENGINES:
+    for engine in ACTIVE_ENGINES:
         assert report["leaderboard"][engine]["shared_market_feed"] == feed
     # The shared quote summary is aggregate-only and does not inflate durable rows.
     assert conn.execute("SELECT COUNT(*) FROM bot_competition_decisions").fetchone()[0] == 0
@@ -581,12 +583,8 @@ def test_adaptive_is_financial_shadow_only_while_other_strategy_sets_stay_intact
     ))
     assert sets["adaptive_intelligence"] == []
     experimental = CompetitionArena.experimental_strategy_sets(sets)
-    assert {item.name for item in experimental["adaptive_intelligence"]} >= {
-        "cross_market_candles", "cumulative_momentum", "perception_gap",
-        "experiment_candlestick_reversal", "experiment_probability_model",
-    }
-    assert not any("sports" in item.name or "inplay" in item.name
-                   for item in experimental["adaptive_intelligence"])
+    assert "adaptive_intelligence" not in experimental
+    assert set(experimental) == set(ACTIVE_ENGINES)
 
 
 def test_all_engines_reject_new_sports_entries_but_keep_shared_feed(tmp_path):
@@ -615,11 +613,11 @@ def test_all_engines_reject_new_sports_entries_but_keep_shared_feed(tmp_path):
     assert not any(ticker == sports.ticker for _, ticker in traded)
     assert ("original_champion", sports.ticker) not in traded
     assert ("technical_quant", sports.ticker) not in traded
-    assert ("adaptive_intelligence", financial.ticker) in traded
+    assert ("adaptive_intelligence", financial.ticker) not in traded
     assert report["shared_market_feed"]["unique_markets"] == 2
     assert report["engines"]["original_champion"]["out_of_scope_market_domains"]["sports"] == 1
     assert report["engines"]["technical_quant"]["out_of_scope_market_domains"]["sports"] == 1
-    assert report["engines"]["adaptive_intelligence"]["out_of_scope_market_domains"]["sports"] == 1
+    assert "adaptive_intelligence" not in report["engines"]
     assert report["engines"]["master_brain"]["out_of_scope_market_domains"]["sports"] == 1
     assert report["engines"]["master_brain"]["specialist_scope_markets"] == 1
     conn.close()
@@ -644,7 +642,11 @@ def test_sports_shutdown_still_officially_settles_existing_positions(tmp_path):
         )
     conn.commit()
 
-    arena.run([sport], {sport.ticker: book}, Context(), [], {})
+    class SettledClient:
+        async def get_market(self, ticker):
+            return {"ticker": ticker, "status": "settled", "result": "yes"}
+
+    asyncio.run(arena.settle_expired(SettledClient(), max_positions=len(ENGINES)))
 
     rows = conn.execute(
         "SELECT engine,status,market_result,close_reason,realized_net "
@@ -656,6 +658,71 @@ def test_sports_shutdown_still_officially_settles_existing_positions(tmp_path):
     assert conn.execute(
         "SELECT COUNT(*) FROM bot_competition_trades WHERE status='open'"
     ).fetchone()[0] == 0
+    conn.close()
+
+
+def test_retired_adaptive_keeps_positions_until_official_settlement(tmp_path):
+    conn = state.connect(tmp_path / "adaptive-retired-settlement-only.db")
+    arena = CompetitionArena(conn)
+    ticker = "KXADAPTIVE-RETIRED"
+    conn.execute(
+        "INSERT INTO bot_competition_trades"
+        "(engine,ticker,side,contracts,entry_price,entry_fee,strategy,fair_value_yes,event_ticker,"
+        "opened_at,close_time,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("adaptive_intelligence", ticker, "yes", 2, 0.40, 0.02,
+         "legacy_adaptive_strategy", 0.65, ticker, "2026-12-10T00:00:00+00:00",
+         "2027-01-01T00:00:00+00:00", "open"),
+    )
+    conn.execute(
+        "UPDATE bot_competition_accounts SET cash=999.18,realized_net=-0.80,fees_paid=0.02 "
+        "WHERE engine='adaptive_intelligence'"
+    )
+    conn.commit()
+    before = tuple(conn.execute(
+        "SELECT cash,realized_net,fees_paid FROM bot_competition_accounts "
+        "WHERE engine='adaptive_intelligence'"
+    ).fetchone())
+
+    report = arena.run([market()], {"KXTEST-EVENT": Book(
+        bids=[(0.35, 100)], asks=[(0.36, 100)],
+    )}, Context(), [PositiveEdge()], {})
+
+    assert ticker not in arena.open_tickers()
+    assert conn.execute(
+        "SELECT status FROM bot_competition_trades WHERE engine='adaptive_intelligence'"
+    ).fetchone()[0] == "open"
+    assert tuple(conn.execute(
+        "SELECT cash,realized_net,fees_paid FROM bot_competition_accounts "
+        "WHERE engine='adaptive_intelligence'"
+    ).fetchone()) == before
+    assert report["retired_engines"]["adaptive_intelligence"]["open_positions"] == 1
+    assert report["retired_engines"]["adaptive_intelligence"]["archived_strategies"] == [
+        "legacy_adaptive_strategy",
+    ]
+    assert "adaptive_intelligence" not in report["leaderboard"]
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_decisions WHERE engine='adaptive_intelligence'"
+    ).fetchone()[0] == 0
+
+    class OfficialClient:
+        async def get_market(self, requested_ticker):
+            assert requested_ticker == ticker
+            return {"ticker": ticker, "status": "settled", "result": "yes"}
+
+    conn.execute(
+        "UPDATE bot_competition_trades SET close_time='2020-01-01T00:00:00+00:00' "
+        "WHERE engine='adaptive_intelligence' AND ticker=?", (ticker,),
+    )
+    conn.commit()
+    settled = asyncio.run(arena.settle_expired(OfficialClient()))
+    assert settled["settled"] == 1
+    assert tuple(conn.execute(
+        "SELECT status,market_result,close_reason FROM bot_competition_trades "
+        "WHERE engine='adaptive_intelligence'"
+    ).fetchone()) == ("closed", "yes", "official_settlement")
+    assert conn.execute(
+        "SELECT cash FROM bot_competition_accounts WHERE engine='adaptive_intelligence'"
+    ).fetchone()[0] == pytest.approx(before[0] + 2.0)
     conn.close()
 
 
@@ -748,19 +815,8 @@ def test_shadow_exits_apply_fees_slippage_and_resolve_rejected_opportunities(tmp
     assert rejected["resolved_rejected_signals"] == 2
     assert rejected["positive_net_after_costs"] == 1
 
-    paired_by_category = report["unfiltered_shadow"]["adaptive_matched_exit_comparison"][
-        "test_weak_edge"]
-    paired = next(iter(paired_by_category.values()))
-    sampled = conn.execute(
-        "SELECT quick_exit_net,trailing_exit_net,loss_exit_net,hold_net "
-        "FROM bot_competition_experiments WHERE engine='adaptive_intelligence' "
-        "AND status='settled' ORDER BY created_at,id LIMIT 1"
-    ).fetchone()
-    for method, column in (("quick_exit", 0), ("trailing_exit", 1), ("early_loss_exit", 2)):
-        if sampled[column] is not None:
-            assert paired[method]["same_opportunity_samples"] == 1
-            assert paired[method]["hold_mean_net_on_same_opportunities"] == round(sampled[3], 4)
-            assert paired[method]["exit_minus_hold_mean_net"] == round(sampled[column] - sampled[3], 4)
+    assert "test_weak_edge" not in report["unfiltered_shadow"][
+        "adaptive_matched_exit_comparison"]
     assert report["unfiltered_shadow"]["adaptive_exit_activation"] == (
         "disabled; comparison is shadow-only")
     conn.close()
@@ -838,7 +894,7 @@ def test_all_bot_exit_variants_share_shadow_path_and_record_reasons(tmp_path):
         ticker: Book(bids=[(0.55, 20)], asks=[(0.56, 20)]),
     }, Context(), [], {})
 
-    for engine in ENGINES:
+    for engine in ACTIVE_ENGINES:
         engine_ticker = ticker
         expected_category = "Other"
         rows = conn.execute(
@@ -956,10 +1012,11 @@ def test_technical_river_memory_is_technical_only_and_walk_forward(tmp_path, mon
     assert "experiment_technical_quant_river_memory" in {
         strategy.name for strategy in experimental["technical_quant"]
     }
-    for engine in ("original_champion", "adaptive_intelligence", "master_brain"):
+    for engine in ("original_champion", "master_brain"):
         assert "experiment_technical_quant_river_memory" not in {
             strategy.name for strategy in experimental[engine]
         }
+    assert "adaptive_intelligence" not in experimental
     conn.close()
 
 
@@ -1061,7 +1118,7 @@ def test_adaptive_stops_emitting_nba_sports_experiments(tmp_path):
     assert conn.execute(
         "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine='original_champion'"
     ).fetchone()[0] == 0
-    assert report["engines"]["adaptive_intelligence"]["unfiltered_shadow_executable"] == 0
+    assert "adaptive_intelligence" not in report["engines"]
     assert report["engines"]["original_champion"]["out_of_scope_market_domains"]["sports"] == 3
     conn.close()
 
@@ -1143,15 +1200,10 @@ def test_leaderboard_exposes_adaptive_loss_and_event_exposure_diagnostics(tmp_pa
     )
     conn.commit()
 
-    row = arena.leaderboard({})["adaptive_intelligence"]
-
-    loss = row["losing_trade_diagnostics"][0]
-    assert loss["category"] == "Crypto"
-    assert loss["strategy"] == "adaptive_model_edge"
-    assert loss["net_loss_after_fees"] == -1.17
-    assert loss["average_fees_per_trade"] == 0.07
-    assert loss["average_holding_hours"] == 1.5
-    assert row["open_exposure_by_event_and_category"]["Crypto|BTC-EVENT-2"] == 1.5
+    assert "adaptive_intelligence" not in arena.leaderboard({})
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='adaptive_intelligence'"
+    ).fetchone()[0] == 2
     conn.close()
 
 
@@ -1313,13 +1365,14 @@ def test_adaptive_financial_model_stays_shadow_only_until_validated(tmp_path, mo
 
     report = arena.run([candidate], {candidate.ticker: book}, Context(), [], {"validated": True})
 
-    assert report["engines"]["adaptive_intelligence"]["signals"] == 0
-    assert report["engines"]["adaptive_intelligence"]["entries"] == 0
-    assert report["engines"]["adaptive_intelligence"]["unfiltered_shadow_signals"] >= 2
+    assert "adaptive_intelligence" not in report["engines"]
+    assert "adaptive_intelligence" not in report["leaderboard"]
     assert conn.execute(
-        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine='adaptive_intelligence' "
-        "AND strategy='adaptive_model_edge'"
-    ).fetchone()[0] >= 1
+        "SELECT COUNT(*) FROM bot_competition_decisions WHERE engine='adaptive_intelligence'"
+    ).fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine='adaptive_intelligence'"
+    ).fetchone()[0] == 0
     assert conn.execute(
         "SELECT COUNT(*) FROM bot_competition_trades WHERE engine='adaptive_intelligence'"
     ).fetchone()[0] == 0
@@ -1378,7 +1431,7 @@ def test_master_audits_six_competitors_but_deduplicates_shared_events(tmp_path):
     arena = CompetitionArena(conn)
     engines = (
         "original_champion", "champion_copy_a", "champion_copy_b",
-        "adaptive_intelligence", "technical_quant", "aggressive_champion",
+        "technical_quant", "aggressive_champion",
     )
     for index in range(20):
         common = (
@@ -1401,8 +1454,8 @@ def test_master_audits_six_competitors_but_deduplicates_shared_events(tmp_path):
     assert audit["source_engines"] == list(engines)
     candidate = audit["strategies"]["all_six_candidate"]
     assert candidate["distinct_events"] == 20
-    assert candidate["resolved_trade_rows_before_event_dedup"] == 120
-    assert candidate["correlated_rows_excluded"] == 100
+    assert candidate["resolved_trade_rows_before_event_dedup"] == 100
+    assert candidate["correlated_rows_excluded"] == 80
     assert candidate["training_events"] == 14
     assert candidate["holdout_events"] == 6
     # The source-family report still evaluates each competitor separately;
@@ -1410,7 +1463,7 @@ def test_master_audits_six_competitors_but_deduplicates_shared_events(tmp_path):
     source = arena._master_source_validation_audit()
     assert source["source_engines"] == list(engines)
     assert set(source["engine_resolved_event_rows"]) == set(engines)
-    assert source["cross_engine_correlated_event_duplicates"] == 100
+    assert source["cross_engine_correlated_event_duplicates"] == 80
     conn.close()
 
 
@@ -1670,13 +1723,11 @@ def test_adaptive_sustained_loss_quarantine_is_isolated(tmp_path, monkeypatch):
     candidate.meta["_paper_intelligence"] = {"entry_allowed": True}
     report = arena.run([candidate], {candidate.ticker: Book(bids=[(0.35, 100)], asks=[(0.36, 100)])},
                        Context(), [], {"validated": True})
-    adaptive = report["engines"]["adaptive_intelligence"]
-    assert adaptive["entries"] == 0
-    assert adaptive["unfiltered_shadow_signals"] >= 2
+    assert "adaptive_intelligence" not in report["engines"]
+    assert "adaptive_intelligence" not in report["leaderboard"]
     assert conn.execute(
-        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine='adaptive_intelligence' "
-        "AND strategy='adaptive_model_edge'"
-    ).fetchone()[0] >= 1
+        "SELECT COUNT(*) FROM bot_competition_decisions WHERE engine='adaptive_intelligence'"
+    ).fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM bot_competition_trades").fetchone()[0] == 20
     conn.close()
 
