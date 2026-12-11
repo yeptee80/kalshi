@@ -64,6 +64,23 @@ from kalshi_bot.strategies.sports_combo import settle_simulated_combos
 
 log = logging.getLogger("kalshi_bot.engine")
 
+
+async def _refresh_public_sources_best_effort(conn) -> dict:
+    """Keep optional public feeds from turning a slow response into a scan error loop."""
+    try:
+        return await asyncio.wait_for(refresh_public_market_sources(conn), timeout=8.0)
+    except asyncio.TimeoutError:
+        # The refresh routine only writes its cooldown after completing. A
+        # cancelled refresh would therefore be retried on every bot cycle.
+        # Persist the normal one-minute refresh gate so a slow public provider
+        # cannot generate repeated cancellation tracebacks or starve scans.
+        state.set_status(conn, "external_last_refresh", now_iso())
+        log.warning("external public data refresh timed out; paper scan continuing; retry_after_seconds=60")
+        return {"updated": False, "reason": "refresh timeout"}
+    except Exception:
+        log.exception("external public data refresh failed; continuing paper scan")
+        return {"updated": False, "reason": "refresh error"}
+
 # The previous 1.5-second wrapper routinely cancelled public GETs before the
 # shared 3-rps limiter or a transient Railway/network delay could complete.
 # Keep this bounded, but let the HTTP client's own connect/read deadlines do
@@ -1481,13 +1498,10 @@ class ExecutionEngine:
             )
 
         # Read-only public exchange/cross-market data; no credentials or orders.
-        try:
-            external_status = await asyncio.wait_for(refresh_public_market_sources(self.conn), timeout=8.0)
-            if external_status.get("updated"):
-                log.info("external public data refresh: sources=%s history_bootstrap=%s",
-                         external_status.get("sources"), external_status.get("history_bootstrap", {}))
-        except Exception:
-            log.exception("external public data refresh failed; continuing paper scan")
+        external_status = await _refresh_public_sources_best_effort(self.conn)
+        if external_status.get("updated"):
+            log.info("external public data refresh: sources=%s history_bootstrap=%s",
+                     external_status.get("sources"), external_status.get("history_bootstrap", {}))
 
         # Keep resolving already-open listed combo positions, but stop refreshing
         # combo listings now that new sports combinations are disabled.

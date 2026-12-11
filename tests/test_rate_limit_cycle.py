@@ -11,7 +11,11 @@ from kalshi_bot.api.client import KalshiAPIError, KalshiClient
 from kalshi_bot.config import Settings
 from kalshi_bot.execution import state
 from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
-from kalshi_bot.execution.engine import ExecutionEngine, _copy_b_market_number
+from kalshi_bot.execution.engine import (
+    ExecutionEngine,
+    _copy_b_market_number,
+    _refresh_public_sources_best_effort,
+)
 from kalshi_bot.execution.paper import PaperExecutor
 
 
@@ -22,6 +26,24 @@ def test_copy_b_market_numeric_fields_reject_malformed_values_safely():
     assert _copy_b_market_number([1, 2]) == 0.0
     assert _copy_b_market_number(float("nan")) == 0.0
     assert _copy_b_market_number(-3) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_slow_optional_public_feed_is_cooled_down_without_error_traceback(tmp_path, monkeypatch, caplog):
+    conn = state.connect(tmp_path / "public-feed-timeout.db")
+
+    async def timeout(_conn):
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr("kalshi_bot.execution.engine.refresh_public_market_sources", timeout)
+    caplog.set_level("WARNING", logger="kalshi_bot.engine")
+    result = await _refresh_public_sources_best_effort(conn)
+
+    assert result == {"updated": False, "reason": "refresh timeout"}
+    assert state.get_status(conn, "external_last_refresh")
+    assert any("retry_after_seconds=60" in record.message for record in caplog.records)
+    assert not any(record.exc_info for record in caplog.records)
+    conn.close()
 
 
 @pytest.mark.asyncio
