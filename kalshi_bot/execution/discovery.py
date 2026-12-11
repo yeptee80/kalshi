@@ -922,7 +922,7 @@ class IncrementalMarketDiscovery:
             required.append(dict(market))
 
         rest = [dict(m) for ticker, m in self.market_cache.items() if ticker not in required_tickers]
-        urgent = [m for m in rest if m.get("_paper_newly_opened") or m.get("_paper_market_type") == "15_minute"]
+        urgent = [m for m in rest if m.get("_paper_market_type") == "15_minute"]
         slow = [m for m in rest if m not in urgent]
         urgent.sort(key=lambda m: (
             not bool(m.get("_paper_newly_opened")),
@@ -937,7 +937,13 @@ class IncrementalMarketDiscovery:
         ))
         new_limit = max(1, int(limit))
         urgent_n = min(len(urgent), max(1, int(new_limit * 0.75), new_limit - len(slow)))
+        # Reserve the front of the bounded quote window for actual short-duration
+        # contracts. Newly discovered long-dated listings must not crowd them out.
         urgent_chosen = self._rotating_slice(urgent, urgent_n, "_urgent_offset")
+        urgent_chosen.sort(key=lambda m: (
+            not str(m.get("series_ticker") or m.get("ticker") or "").upper().startswith(("KXBTC15M", "KXETH15M", "KXSOL15M", "KXZEC15M")),
+            self._analysis_times.get(str(m.get("ticker") or "")) or 0.0,
+        ))
         slow_chosen = self._rotating_slice(slow, new_limit - len(urgent_chosen), "_slow_offset")
         # Keep slower categories represented within a truncated quote window,
         # without sacrificing the short-duration priority at the front.
