@@ -288,6 +288,55 @@ async def test_malformed_catalog_rows_are_ignored_not_raised(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_series_catalog_purges_warm_sports_candidates_but_keeps_held_sports(tmp_path):
+    import json
+
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    conn = state.connect(tmp_path / "warm-sports-cache.db")
+    stale = market("KXBUNDESLIGASCORE-EVENT", "Bundesliga match")
+    held = market("KXNFLGAME-EVENT", "Football game winner")
+    conn.execute(
+        "INSERT INTO markets(ticker,status,raw) VALUES(?,?,?)",
+        (stale["ticker"], "open", json.dumps(stale)),
+    )
+    conn.execute(
+        "INSERT INTO markets(ticker,status,raw) VALUES(?,?,?)",
+        (held["ticker"], "open", json.dumps(held)),
+    )
+    conn.execute(
+        "INSERT INTO bot_positions(ticker,mode,contracts,avg_price,strategy,updated_at) "
+        "VALUES(?,?,?,?,?,?)",
+        (held["ticker"], "paper", 2, 0.5, "legacy_sports_position", dt.datetime.now(dt.UTC).isoformat()),
+    )
+    conn.commit()
+
+    class Client:
+        async def get_series_list(self):
+            return [
+                {"ticker": "KXBUNDESLIGASCORE", "category": "Sports"},
+                {"ticker": "KXNFLGAME", "category": "Sports"},
+            ]
+
+    discovery = IncrementalMarketDiscovery(Client(), conn)
+    assert stale["ticker"] in discovery.market_cache  # warmed before category metadata
+    await discovery._refresh_series_catalog()
+
+    assert stale["ticker"] not in discovery.market_cache
+    assert held["ticker"] in discovery.market_cache
+    state_row = conn.execute(
+        "SELECT active,rejection_reason FROM bot_market_scan_state WHERE ticker=?",
+        (stale["ticker"],),
+    ).fetchone()
+    assert tuple(state_row) == (0, "sports_entries_disabled")
+    assert conn.execute(
+        "SELECT contracts FROM bot_positions WHERE ticker=? AND mode='paper'",
+        (held["ticker"],),
+    ).fetchone()[0] == 2
+    conn.close()
+
+
+@pytest.mark.asyncio
 async def test_malformed_market_page_does_not_raise_attribute_error_or_stop_eth_scan(tmp_path):
     conn = state.connect(tmp_path / "malformed-page.db")
 

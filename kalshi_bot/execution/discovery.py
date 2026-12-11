@@ -247,6 +247,33 @@ class IncrementalMarketDiscovery:
         except Exception:
             pass
 
+    def _purge_cached_sports_entries(self) -> int:
+        """Drop cached sports opportunities while retaining held positions."""
+        removed = 0
+        for ticker, market in tuple(self.market_cache.items()):
+            if not self._is_sports_market(market) or self._is_open_position(ticker):
+                continue
+            self.market_cache.pop(ticker, None)
+            self._seen_at.pop(ticker, None)
+            self._analysis_times.pop(ticker, None)
+            self._deactivate_sports_scan_row(ticker)
+            removed += 1
+        # Scan-state rows may outlive the bounded in-memory catalog. They are
+        # observational metadata only, so deactivate stale sports candidates
+        # without deleting history or changing any position/settlement row.
+        try:
+            rows = self.conn.execute(
+                "SELECT ticker FROM bot_market_scan_state WHERE active=1 "
+                "AND lower(category) IN ('sport','sports')"
+            ).fetchall()
+            for row in rows:
+                ticker = str(row[0])
+                if not self._is_open_position(ticker):
+                    self._deactivate_sports_scan_row(ticker)
+        except Exception:
+            pass
+        return removed
+
     def _load_analysis_times(self) -> None:
         try:
             self._analysis_times = {
@@ -360,6 +387,10 @@ class IncrementalMarketDiscovery:
             str(row.get("ticker")): row for row in series
             if isinstance(row, dict) and row.get("ticker")
         }
+        # The durable-market cache is seeded before this public series catalog
+        # is available. Reclassify those warm rows now so legacy sports markets
+        # cannot leak back into new-opportunity scanning after a restart.
+        self._purge_cached_sports_entries()
         short = set(REQUIRED_FIFTEEN_MINUTE_SERIES)
         for ticker, row in self._series.items():
             if is_fifteen_minute_series(row):
@@ -932,8 +963,9 @@ class IncrementalMarketDiscovery:
     def _is_open_position(self, ticker: str) -> bool:
         try:
             return self.conn.execute(
-                "SELECT 1 FROM bot_positions WHERE ticker=? AND mode='paper' AND contracts!=0 LIMIT 1",
-                (ticker,),
+                "SELECT 1 FROM bot_positions WHERE ticker=? AND mode='paper' AND contracts!=0 "
+                "UNION ALL SELECT 1 FROM bot_competition_trades WHERE ticker=? AND status='open' LIMIT 1",
+                (ticker, ticker),
             ).fetchone() is not None
         except Exception:
             return False
