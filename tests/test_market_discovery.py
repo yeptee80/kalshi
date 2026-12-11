@@ -741,3 +741,42 @@ async def test_broad_discovery_excludes_multivariate_listings_and_uses_new_curso
     assert [call["cursor"] for call in calls] == [None, "filtered-next-page"]
     assert all(call["mve_filter"] == "exclude" for call in calls)
     conn.close()
+
+@pytest.mark.asyncio
+async def test_financial_discovery_rotates_targeted_categories_without_sports(tmp_path):
+    from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
+
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        async def get_series_list(self):
+            return [
+                {"ticker": "KXBTC15M", "category": "Crypto"},
+                {"ticker": "KXXRP15M", "category": "Crypto"},
+                {"ticker": "KXGOLDH", "category": "Commodities", "frequency": "hourly"},
+                {"ticker": "KXBTC", "category": "Crypto", "frequency": "daily"},
+                {"ticker": "KXCPI", "category": "Economics", "frequency": "monthly"},
+                {"ticker": "KXSTOCK", "category": "Financials", "frequency": "daily"},
+                {"ticker": "KXNASDAQ", "category": "Financials", "frequency": "daily"},
+                {"ticker": "KXNBA", "category": "Sports"},
+                {"ticker": "KXNEWS", "category": "Politics"},
+            ]
+
+        async def get_markets(self, *, series_ticker, status, limit, cursor):
+            self.calls.append((series_ticker, status))
+            return {"markets": [market(series_ticker + "-ONE", "Test market")], "cursor": None}
+
+    db = state.connect(tmp_path / "financial-rotation.db")
+    client = Client()
+    discovery = IncrementalMarketDiscovery(client, db)
+    await discovery._refresh_series_catalog()
+    assert "KXXRP15M" in discovery._short_series
+    assert len(discovery._financial_series) == 5
+    await discovery._scan_financial_rotation()
+    assert {t for t, _ in client.calls} == {"KXGOLDH", "KXBTC", "KXCPI", "KXNASDAQ"}
+    assert all(status == "open" for _, status in client.calls)
+    await discovery._scan_financial_rotation()
+    assert "KXSTOCK-ONE" in discovery.market_cache
+    assert not any("KXNBA" in t or "KXNEWS" in t for t in discovery.market_cache)
+    db.close()

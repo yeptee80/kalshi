@@ -626,3 +626,52 @@ def test_original_supplemental_only_uses_fresh_new_two_sided_financial_quotes(tm
     assert metrics["additional_api_requests"] == 0
     assert metrics["paper_only"]
     conn.close()
+
+@pytest.mark.asyncio
+async def test_original_coverage_rotates_200_unique_financial_markets_without_touching_others(tmp_path, monkeypatch):
+    import datetime as dt
+    conn = state.connect(tmp_path / "original-wide-coverage.db")
+
+    class Client:
+        base_url = "paper"
+        request_stats = {"requests": 0, "rate_limited": 0, "retries": 0}
+        async def get_orderbook(self, ticker, depth=20):
+            return {"orderbook_fp": {"yes_dollars": [["0.35", "20"]],
+                                      "no_dollars": [["0.64", "20"]]}}
+
+    client = Client()
+    engine = ExecutionEngine(
+        Settings(_env_file=None, trading_mode="paper"), "paper", [], ["AUTO"],
+        client, PaperExecutor(client, conn, starting_cash=1000), conn=conn,
+    )
+    for i in range(200):
+        ticker = f"KXSTOCK-COVERAGE-{i:03}"
+        engine.discovery.market_cache[ticker] = {
+            "ticker": ticker, "_paper_category": "Financials", "_paper_market_type": "general",
+        }
+    engine.discovery.market_cache["KXNBA-EXCLUDED"] = {
+        "ticker": "KXNBA-EXCLUDED", "_paper_category": "Sports"}
+    engine.discovery.market_cache["KXBTC15M-EXPIRED"] = {
+        "ticker": "KXBTC15M-EXPIRED", "_paper_market_type": "15_minute",
+        "close_time": (dt.datetime.now(dt.UTC) - dt.timedelta(minutes=1)).isoformat()}
+    seen = []
+    class Competition:
+        def run(self, markets, books, *args, engine_names, include_audits):
+            assert engine_names == ("original_champion",)
+            assert include_audits is False
+            assert all(m.yes_bid is not None and m.yes_ask is not None for m in markets)
+            seen.extend(m.ticker for m in markets)
+            return {"engines": {"original_champion": {"entries": 0}}}
+
+    engine.competition = Competition()
+    monkeypatch.setattr("kalshi_bot.execution.engine.extract_market_features", lambda *a, **k: {})
+    monkeypatch.setattr("kalshi_bot.execution.engine.predict_yes", lambda *a: None)
+    for _ in range(41):
+        assert await engine._scan_competition_engine_once("original_champion") == 0
+    assert len(seen) == len(set(seen)) == 200
+    metrics = json.loads(state.get_status(conn, "original_coverage_scan"))
+    assert metrics["unique_two_sided_markets_last_5m"] == 200
+    assert metrics["markets_selected"] == 0
+    assert metrics["paper_only"] is True
+    assert engine._copy_b_scan_metrics["runs"] == engine._aggressive_scan_metrics["runs"] == 0
+    conn.close()
