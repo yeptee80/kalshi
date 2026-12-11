@@ -29,6 +29,7 @@ from kalshi_bot.execution.technical_memory import (
 from kalshi_bot.execution.util import Book, market_accepts_entries, market_close_time, now_iso, parse_market_datetime
 from kalshi_bot.strategies import STRATEGIES
 from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
+from kalshi_bot.strategies.cross_market_candles import CrossMarketCandles
 
 log = logging.getLogger("kalshi_bot.competition")
 ENGINES = (
@@ -704,7 +705,7 @@ class CompetitionArena:
                     "politics_favorite", "cumulative_momentum",
                 ))
             )
-        return {
+        result = {
             "original_champion": original,
             # Copies receive independent strategy objects and engine-keyed
             # paper records while inheriting the protected Champion's signals.
@@ -726,6 +727,12 @@ class CompetitionArena:
             # its own event-grouped competition validation below.
             "master_brain": [],
         }
+        # Isolate the corrected candle-window measurement to Original.
+        # Copies already have independent objects with their existing behavior.
+        for strategy in result["original_champion"]:
+            if isinstance(strategy, CrossMarketCandles):
+                strategy.exact_lookback = True
+        return result
 
     @staticmethod
     def experimental_strategy_sets(filtered: dict[str, list[Strategy]]) -> dict[str, list[Strategy]]:

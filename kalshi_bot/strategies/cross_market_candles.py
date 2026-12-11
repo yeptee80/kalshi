@@ -29,6 +29,7 @@ class CrossMarketCandles(Strategy):
         self.min_net_edge = min_net_edge
         self.max_spread = max_spread
         self.contracts = contracts
+        self.exact_lookback = False
 
     @staticmethod
     def _change(rows: list[dict], now_ts: int, lookback: int) -> float | None:
@@ -40,6 +41,35 @@ class CrossMarketCandles(Strategy):
         if prior is None or current["close"] is None:
             return None
         return float(current["close"]) - float(prior["close"])
+
+    @staticmethod
+    def _exact_change(rows: list[dict], now_ts: int, lookback: int) -> float | None:
+        """Measure the requested horizon from the latest completed minute bar.
+
+        Stored candle timestamps are minute starts. Never use an incomplete
+        current bar, a stale endpoint or the oldest arbitrary historical bar.
+        """
+        completed = [row for row in rows
+                     if int(row.get("period_minutes") or 1) == 1
+                     and row.get("close") is not None
+                     and int(row["end_ts"]) + 60 <= now_ts]
+        if len(completed) < 3:
+            return None
+        current = max(completed, key=lambda row: int(row["end_ts"]))
+        current_ts = int(current["end_ts"])
+        if now_ts - current_ts > 120:
+            return None
+        cutoff = current_ts - lookback * 60
+        prior_rows = [row for row in completed if cutoff - 60 <= int(row["end_ts"]) <= cutoff]
+        if not prior_rows:
+            return None
+        prior = max(prior_rows, key=lambda row: int(row["end_ts"]))
+        return float(current["close"]) - float(prior["close"])
+
+    def _measured_change(self, rows: list[dict], now_ts: int, lookback: int) -> float | None:
+        if self.exact_lookback:
+            return self._exact_change(rows, now_ts, lookback)
+        return self._change(rows, now_ts, lookback)
 
     @staticmethod
     def _crypto_window(market: dict, ticker: str) -> str | None:
@@ -107,7 +137,7 @@ class CrossMarketCandles(Strategy):
             return []
         now_ts = int(state.ts.timestamp()) // 60 * 60
         own_rows = ctx.market_candles.get(state.ticker, [])
-        own_move = self._change(own_rows, now_ts, self.lookback_minutes)
+        own_move = self._measured_change(own_rows, now_ts, self.lookback_minutes)
         if own_move is None:
             return []
 
@@ -125,7 +155,7 @@ class CrossMarketCandles(Strategy):
                 continue
             if now_ts - int(rows[-1]["end_ts"]) > 120:
                 continue
-            change = self._change(rows, now_ts, self.lookback_minutes)
+            change = self._measured_change(rows, now_ts, self.lookback_minutes)
             if change is not None:
                 sibling_moves.append(change)
         if not sibling_moves:
