@@ -2744,6 +2744,14 @@ class CompetitionArena:
                         review["failure_modes"].append("unreliable market data")
                     proposals.append((float(review.get("conservative_net_per_contract") or -1),
                                       market, book, sig, fair, review, planned_contracts))
+            if not proposals:
+                log.info("PAPER ENTRY INACTIVITY engine=%s states=%d financial_scope=%d "
+                         "out_of_scope=%s active_strategies=%s paused=%s shadow_candidates=%d candle_effects=%s",
+                         engine, len(states), summary[engine]["specialist_scope_markets"],
+                         dict(summary[engine]["out_of_scope_market_domains"]),
+                         sorted(active_strategy_names),
+                         sorted(summary[engine]["paused_after_loss_streak"]),
+                         len(unfiltered_proposals), dict(summary[engine]["candlestick_effects"]))
             proposals.sort(key=lambda item: item[0], reverse=True)
             selected = set()
             for edge, market, book, sig, fair, review, planned_contracts in proposals:
