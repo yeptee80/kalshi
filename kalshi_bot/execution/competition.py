@@ -46,7 +46,7 @@ ACTIVE_ENGINES = tuple(engine for engine in ENGINES
 # Production retirement is reversible: engine accounts and all historical
 # observations remain in the database; only these four receive new entries.
 PRODUCTION_ACTIVE_ENGINES = (
-    "original_champion", "champion_copy_a", "champion_copy_b", "technical_quant",
+    "original_champion",
 )
 CHAMPION_COPY_LIMITS = {
     "champion_copy_a": {"per_trade_dollars": 25.0, "aggregate_dollars": 100.0,
