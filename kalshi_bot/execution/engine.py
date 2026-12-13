@@ -393,6 +393,7 @@ class ExecutionEngine:
         self._copy_b_rotation_offset = 0
         self._copy_b_last_scan_started: float | None = None
         self._copy_b_shared_quotes: dict[str, tuple[Book, float]] = {}
+        self._entry_quote_inflight: dict[str, asyncio.Task] = {}
         self._copy_b_scan_metrics = {
             "runs": 0, "errors": 0, "rate_limit_errors": 0,
             "fresh_quotes": 0, "shared_quotes_reused": 0,
@@ -1452,7 +1453,6 @@ class ExecutionEngine:
 
         books: dict[str, Book] = {}
         states: list[MarketState] = []
-        now_mono = time.monotonic()
         fresh_quotes = 0
         shared_reused = 0
         quote_errors = 0
@@ -1466,26 +1466,20 @@ class ExecutionEngine:
             ticker = str(market.get("ticker") or "")
             if not ticker:
                 continue
-            cached_quote = self._copy_b_shared_quotes.get(ticker)
-            if cached_quote and (time.monotonic() if original else now_mono) - cached_quote[1] <= CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS:
-                book = cached_quote[0]
-                shared_reused += 1
-            else:
-                try:
-                    raw = await asyncio.wait_for(
-                        self.client.get_orderbook(ticker), timeout=ORDERBOOK_REQUEST_TIMEOUT_SECONDS,
-                    )
-                    book = parse_orderbook(raw)
-                    fresh_quotes += 1
-                    self._copy_b_shared_quotes[ticker] = (book, time.monotonic())
-                except asyncio.CancelledError:
+            try:
+                book, reused = await self._shared_entry_quote(
+                    ticker, ORDERBOOK_REQUEST_TIMEOUT_SECONDS,
+                )
+                shared_reused += int(reused)
+                fresh_quotes += int(not reused)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if isinstance(exc, KalshiAPIError) and exc.status == 429:
                     raise
-                except Exception as exc:
-                    if isinstance(exc, KalshiAPIError) and exc.status == 429:
-                        raise
-                    quote_errors += 1
-                    log.debug("fast-scanner quote unavailable for %s (%s)", ticker, type(exc).__name__)
-                    continue
+                quote_errors += 1
+                log.debug("fast-scanner quote unavailable for %s (%s)", ticker, type(exc).__name__)
+                continue
             if book.empty:
                 continue
 
@@ -1619,16 +1613,54 @@ class ExecutionEngine:
                 log.exception("Original supplemental scan bookkeeping failed")
         return quote_errors
 
-    async def _cycle_orderbooks(self, markets: list[dict], budget_seconds: float):
+    async def _shared_entry_quote(self, ticker: str, timeout: float, *,
+                                  use_cache: bool = True) -> tuple[Book, bool]:
+        """Reuse one current public snapshot per ticker across entry scanners.
+
+        The position monitor retains its independent, fresh exit quote path.
+        A timed-out waiter cannot cancel a request another scanner is awaiting.
+        """
+        cached = self._copy_b_shared_quotes.get(ticker)
+        if (use_cache and cached is not None and not cached[0].empty
+                and time.monotonic() - cached[1] <= CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS):
+            return cached[0], True
+        task = self._entry_quote_inflight.get(ticker)
+        reused = task is not None
+        if task is None:
+            async def read():
+                raw = await asyncio.wait_for(
+                    self.client.get_orderbook(ticker), timeout=ORDERBOOK_REQUEST_TIMEOUT_SECONDS,
+                )
+                book = parse_orderbook(raw)
+                if not book.empty:
+                    self._copy_b_shared_quotes[ticker] = (book, time.monotonic())
+                return book
+
+            task = asyncio.create_task(read())
+            self._entry_quote_inflight[ticker] = task
+
+            def finished(done):
+                if self._entry_quote_inflight.get(ticker) is done:
+                    self._entry_quote_inflight.pop(ticker, None)
+                # A caller may have timed out before the bounded shared read.
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(finished)
+        return await asyncio.wait_for(asyncio.shield(task), timeout=timeout), reused
+
+    async def _cycle_orderbooks(self, markets: list[dict], budget_seconds: float,
+                                required_tickers: set[str] | None = None):
         """Overlap a few paced public reads within the cycle's quote budget."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + budget_seconds
 
         async def fetch(ticker: str, timeout: float):
             try:
-                return parse_orderbook(await asyncio.wait_for(
-                    self.client.get_orderbook(ticker), timeout=timeout,
-                ))
+                book, _ = await self._shared_entry_quote(
+                    ticker, timeout, use_cache=ticker not in (required_tickers or set()),
+                )
+                return book
             except Exception as exc:
                 return exc
 
@@ -1813,7 +1845,7 @@ class ExecutionEngine:
         quote_attempts = Counter()
         quote_successes = Counter()
         book_failure_samples: list[str] = []
-        async for market, book in self._cycle_orderbooks(markets, book_budget_seconds):
+        async for market, book in self._cycle_orderbooks(markets, book_budget_seconds, required_tickers):
             ticker = market["ticker"]
             if book is None:
                 skipped_books_budget += 1
@@ -1839,7 +1871,6 @@ class ExecutionEngine:
                 continue
 
             books[ticker] = book
-            self._copy_b_shared_quotes[ticker] = (book, time.monotonic())
             quote_successes[quote_lane] += 1
 
             position = positions.get(ticker)
