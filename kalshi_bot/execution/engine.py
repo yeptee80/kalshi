@@ -366,6 +366,8 @@ class ExecutionEngine:
             self.conn, experiment_report_interval=300.0,
             active_engines=active_competition_engines,
         )
+        self.active_competition_engines = self.competition.active_engines
+        self.retired_competition_engines = self.competition.retired_engines
         self.interval = interval
         self.storage_monitor = storage.StorageMonitor(DB_PATH)
         self.discovery = IncrementalMarketDiscovery(
@@ -462,14 +464,14 @@ class ExecutionEngine:
         aggressive_scan_task = (
             asyncio.create_task(self._aggressive_champion_scan_loop(),
                                 name="aggressive-champion-fast-scan")
-            if "aggressive_champion" in self.competition.active_engines else None
+            if "aggressive_champion" in self.active_competition_engines else None
         )
         state.set_status(self.conn, "competition_active_engines",
-                         json.dumps(self.competition.active_engines))
+                         json.dumps(self.active_competition_engines))
         state.set_status(self.conn, "competition_retired_engines",
-                         json.dumps(self.competition.retired_engines))
+                         json.dumps(self.retired_competition_engines))
         log.info("PAPER COMPETITION ROSTER active=%s retired_settlement_only=%s",
-                 self.competition.active_engines, self.competition.retired_engines)
+                 self.active_competition_engines, self.retired_competition_engines)
         original_coverage_task = asyncio.create_task(
             self._original_coverage_scan_loop(), name="original-coverage-scan",
         )
@@ -1288,7 +1290,7 @@ class ExecutionEngine:
 
     async def _scan_competition_engine_once(self, engine_name: str) -> int:
         """Refresh a small rotating quote set and evaluate one isolated bot."""
-        if engine_name not in self.competition.active_engines:
+        if engine_name not in self.active_competition_engines:
             return 0
         original = engine_name == "original_champion"
         aggressive = engine_name == "aggressive_champion"
