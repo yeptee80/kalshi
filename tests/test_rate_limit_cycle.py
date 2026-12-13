@@ -675,3 +675,44 @@ async def test_original_coverage_rotates_200_unique_financial_markets_without_to
     assert metrics["paper_only"] is True
     assert engine._copy_b_scan_metrics["runs"] == engine._aggressive_scan_metrics["runs"] == 0
     conn.close()
+
+
+@pytest.mark.asyncio
+async def test_entry_scanners_share_inflight_and_fresh_quotes_without_extending_age(tmp_path):
+    conn = state.connect(tmp_path / "shared-entry-quote.db")
+
+    class Client:
+        base_url = "paper"
+        calls = 0
+
+        async def get_orderbook(self, ticker, depth=20):
+            self.calls += 1
+            await asyncio.sleep(0.01)
+            return {"orderbook_fp": {
+                "yes_dollars": [["0.35", "20"]],
+                "no_dollars": [["0.64", "20"]],
+            }}
+
+    client = Client()
+    engine = ExecutionEngine(Settings(_env_file=None, trading_mode="paper"), "paper", [],
+                             ["AUTO"], client, PaperExecutor(client, conn, starting_cash=1000),
+                             conn=conn)
+    ticker = "KXBTC15M-SHARED"
+    first, second = await asyncio.gather(
+        engine._shared_entry_quote(ticker, 1),
+        engine._shared_entry_quote(ticker, 1),
+    )
+    assert client.calls == 1
+    assert first[0] is second[0]
+    assert sorted([first[1], second[1]]) == [False, True]
+    received = engine._copy_b_shared_quotes[ticker][1]
+    third = await engine._shared_entry_quote(ticker, 1)
+    assert third == (first[0], True)
+    assert engine._copy_b_shared_quotes[ticker][1] == received
+    engine._copy_b_shared_quotes[ticker] = (first[0], time.monotonic() - 60)
+    await engine._shared_entry_quote(ticker, 1)
+    assert client.calls == 2
+    # Required-position cycle path does not reuse the entry cache.
+    await engine._shared_entry_quote(ticker, 1, use_cache=False)
+    assert client.calls == 3
+    conn.close()
