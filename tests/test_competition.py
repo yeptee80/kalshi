@@ -2128,11 +2128,11 @@ def test_retire_nonperforming_bots_without_deleting_history(tmp_path):
             return {"ticker": requested_ticker, "status": "settled", "result": "yes"}
 
     settled = asyncio.run(arena.settle_expired(OfficialClient()))
-    assert settled["settled"] >= 2
+    assert settled["settled"] >= len(retired)
     assert conn.execute(
         "SELECT COUNT(*) FROM bot_competition_trades WHERE engine IN (?,?,?,?,?) "
         "AND status='closed' AND close_reason='official_settlement'", retired
-    ).fetchone()[0] == 2
+    ).fetchone()[0] == len(retired)
     assert conn.execute(
         "SELECT COUNT(*) FROM bot_competition_accounts"
     ).fetchone()[0] == 7
