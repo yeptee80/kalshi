@@ -46,7 +46,7 @@ ACTIVE_ENGINES = tuple(engine for engine in ENGINES
 # Production retirement is reversible: engine accounts and all historical
 # observations remain in the database; only these four receive new entries.
 PRODUCTION_ACTIVE_ENGINES = (
-    "original_champion", "champion_copy_a", "champion_copy_b", "technical_quant",
+    "original_champion",
 )
 CHAMPION_COPY_LIMITS = {
     "champion_copy_a": {"per_trade_dollars": 25.0, "aggregate_dollars": 100.0,
@@ -976,13 +976,13 @@ class CompetitionArena:
         Rejected opportunities use the official market result and the fair/market
         probabilities recorded when the decision was made. Both sources are
         grouped by event, trained on older data, and must improve a later holdout.
-        Only observations from the evaluated engine contribute to this calibration.
+        Original also uses event-deduplicated completed trades from its former competitors.
         """
         rows = self.conn.execute(
             "WITH outcomes AS ("
             " SELECT engine source_engine,COALESCE(NULLIF(event_ticker,''),ticker) event_key,"
             " closed_at observed_at,fair_value_yes,market_result,'completed_trade' source,id row_id "
-            " FROM bot_competition_trades WHERE engine=? AND strategy=?"
+            " FROM bot_competition_trades WHERE (engine=? OR (?='original_champion' AND engine IN ('champion_copy_a','champion_copy_b','technical_quant'))) AND strategy=?"
             " AND status='closed' AND market_result IN ('yes','no')"
             " UNION ALL"
             " SELECT d.engine,COALESCE(NULLIF(m.event_ticker,''),d.ticker),d.created_at,"
@@ -994,7 +994,7 @@ class CompetitionArena:
             " ORDER BY observed_at,row_id) event_rank FROM outcomes)"
             " SELECT event_key,observed_at,fair_value_yes,market_result,source,source_engine"
             " FROM deduplicated WHERE event_rank=1 ORDER BY observed_at DESC,event_key DESC LIMIT ?",
-            (engine, strategy, engine, strategy,
+            (engine, engine, strategy, engine, strategy,
              EXPERIMENT_CALIBRATION_LOOKBACK),
         ).fetchall()
         history = sorted(rows, key=lambda row: (row[1], row[0]))
@@ -1007,6 +1007,7 @@ class CompetitionArena:
                   "rejected_opportunity_samples": int(sources["rejected_opportunity"]),
                   "own_engine_samples": sum(row[5] == engine for row in history),
                   "inherited_original_samples": 0,
+                  "peer_completed_trade_samples": sum(row[5] != engine for row in history),
                   "validation_samples": len(validation),
                   "active": False, "candidate_status": "insufficient_chronological_samples",
                   "holdout_brier_gain": None, "frozen_holdout_brier": None,
