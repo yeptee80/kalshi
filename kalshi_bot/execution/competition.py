@@ -1554,6 +1554,36 @@ class CompetitionArena:
                             effect["probability_updates"] += 1
                         if bool(frozen_review["allowed"]) != bool(updated_review["allowed"]):
                             effect["fee_aware_entry_review_crossings"] += 1
+        # Underlying bars exist before the contract opens. Use the already
+        # validated probability model, not an invented momentum-to-probability
+        # mapping. Both executable sides still pass the normal portfolio gates.
+        if (engine == ORIGINAL_PROTECTED_BENCHMARK and use_learning
+                and self._loss_streak(engine, "early_underlying_momentum") < STRATEGY_LOSS_STREAK_PAUSE):
+            features = market.meta.get("_paper_intelligence") or {}
+            remaining = market.hours_to_close()
+            if (market.meta.get("_paper_market_type") == "15_minute"
+                    and remaining is not None and 0 < remaining <= 0.25
+                    and features.get("entry_allowed") is True
+                    and features.get("underlying_asset")
+                    and features.get("spot_threshold_distance_pct") is not None):
+                moves = [features.get(f"spot_momentum_{minutes}m") for minutes in (1, 2, 4)]
+                probability = predict_yes(active_model, features)
+                if (probability is not None and moves[0] is not None and moves[1] is not None
+                        and moves[0] * moves[1] > 0):
+                    for side in ("yes", "no"):
+                        review = review_candidate(
+                            side=side, strategy_yes_probability=probability,
+                            model_yes_probability=probability, book=book,
+                            requested_contracts=1, minimum_net_edge=0.005,
+                            require_validated_model_for_expensive_contract=True,
+                            require_validated_model_for_high_confidence=True,
+                        )
+                        if review["allowed"]:
+                            proposals.append((Signal(
+                                market.ticker, side, 1, probability,
+                                reason=f"validated model with fresh underlying 1/2/4m momentum {moves}",
+                                strategy="early_underlying_momentum",
+                            ), probability, probability))
         # Keep Adaptive's direct model candidate in independent research only.
         # Its former funded path was sports-specific; financial replacements
         # must accumulate shadow evidence before they can receive capital.
@@ -2895,7 +2925,16 @@ class CompetitionArena:
                          sorted(active_strategy_names),
                          sorted(summary[engine]["paused_after_loss_streak"]),
                          len(unfiltered_proposals), dict(summary[engine]["candlestick_effects"]))
-            proposals.sort(key=lambda item: item[0], reverse=True)
+            if engine == ORIGINAL_PROTECTED_BENCHMARK:
+                # Prefer qualified mid-price entries at comparable net edge.
+                # Never turn a rejected proposal into an eligible one.
+                proposals.sort(key=lambda item: (
+                    bool(item[5]["allowed"] and item[6] > 0),
+                    item[0] + (0.005 if 0.50 <= (item[5].get("executable_entry_price") or 0) <= 0.80 else 0.0),
+                    item[0],
+                ), reverse=True)
+            else:
+                proposals.sort(key=lambda item: item[0], reverse=True)
             selected = set()
             for _, market, book, sig, fair, review, planned_contracts, review_options in proposals:
                 account = self.conn.execute(

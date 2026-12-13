@@ -2197,3 +2197,16 @@ def test_pending_ticker_index_retains_raw_only_official_outcomes(tmp_path):
     assert conn.execute("SELECT status FROM bot_competition_experiments WHERE ticker='RAW-ONLY'").fetchone()[0] == "settled"
     assert conn.execute("SELECT COUNT(*) FROM bot_competition_experiments WHERE ticker='UNOBSERVED' AND status='pending'").fetchone()[0] == 600
     conn.close()
+
+
+def test_early_spot_momentum_uses_completed_contiguous_consensus_bars():
+    from kalshi_bot.execution.intelligence import early_spot_momentum
+    rows = [{"end_ts": 60 * i, "close": 100 + i, "consensus": True}
+            for i in range(1, 7)]
+    result = early_spot_momentum(rows, 360)
+    assert abs(result["spot_momentum_1m"] - (105 / 104 - 1)) < 1e-9
+    assert abs(result["spot_momentum_2m"] - (105 / 103 - 1)) < 1e-9
+    assert abs(result["spot_momentum_4m"] - (105 / 101 - 1)) < 1e-9
+    assert early_spot_momentum(rows, 600) == {}
+    rows[3]["consensus"] = False
+    assert early_spot_momentum(rows, 360) == {}
