@@ -281,15 +281,36 @@ def _candlestick_pattern_backtest(rows) -> dict:
                 hold["samples"] >= 10 and hold["net_after_fees_and_slippage"] > 0
             ),
         })
-    groups.sort(key=lambda item: (
+    sort_key = lambda item: (
         not item["chronological_holdout_positive_after_cost_stress"],
         -item["validation_hold"]["net_after_fees_and_slippage"],
         -item["validation_events"], item["strategy"], item["pattern"],
-    ))
+    )
+    groups.sort(key=sort_key)
+    price_bands = ("under_50c", "50_to_80c", "over_80c")
+    selected = []
+    price_band_summary = {}
+    for band in price_bands:
+        band_groups = [item for item in groups if item["entry_price_band"] == band]
+        selected.extend(band_groups[:10])
+        price_band_summary[band] = {
+            "groups_evaluated": len(band_groups),
+            "profitable_holdout_groups": sum(
+                item["chronological_holdout_positive_after_cost_stress"]
+                for item in band_groups
+            ),
+            "best_holdout_net_after_fees_and_slippage": (
+                band_groups[0]["validation_hold"]["net_after_fees_and_slippage"]
+                if band_groups else None
+            ),
+            "returned_groups": min(10, len(band_groups)),
+        }
+    selected.sort(key=sort_key)
     return {
         "method": "officially settled candle shadow entries; first event per strategy/pattern/band; 70/30 chronological split; entry fee included; 1c adverse slippage stress",
-        "groups": groups[:40],
+        "groups": selected,
         "groups_evaluated": len(groups),
+        "price_band_summary": price_band_summary,
         "profitable_holdout_groups": sum(
             item["chronological_holdout_positive_after_cost_stress"] for item in groups
         ),

@@ -2716,8 +2716,9 @@ class ExecutionEngine:
         model_feature_names = active_model.get("feature_names") or FEATURE_NAMES
         model_weights = active_model.get("weights") or []
         candle_feature_names = {
-            "candle_bullish_score", "candle_bearish_score", "candle_rsi_14",
-            "candle_macd_histogram", "candle_ma_trend_strength",
+            "momentum_3", "momentum_10", "realized_volatility", "reversal",
+            "volume_log", "candle_bullish_score", "candle_bearish_score",
+            "candle_rsi_14", "candle_macd_histogram", "candle_ma_trend_strength",
             "candle_support_distance", "candle_resistance_distance", "candle_volume_ratio",
             "candle_atr_pct", "candle_adx_14", "candle_bollinger_position",
             "spot_candle_bullish_score", "spot_candle_bearish_score", "spot_rsi_14",

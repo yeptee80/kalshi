@@ -212,6 +212,7 @@ def test_candlestick_shadow_backtest_uses_official_settlements_and_early_price_b
         and item["alignment"] == "aligned"
     )
     assert candle_bt["profitable_holdout_groups"] >= 1
+    assert candle_bt["price_band_summary"]["50_to_80c"]["groups_evaluated"] >= 1
     assert group["events"] == 40
     assert group["validation_events"] == 12
     assert group["validation_hold"]["net_after_fees_and_slippage"] > 0
