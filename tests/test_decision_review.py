@@ -76,3 +76,18 @@ def test_extreme_probability_cannot_size_experimental_trade_without_model_valida
     assert review["allowed"] is False
     assert review["extreme_probability_requires_validated_model"] is True
     assert "extreme strategy probability requires an independent validated probability" in review["failure_modes"]
+
+
+def test_review_expected_profit_counts_entry_fee_and_slippage_once():
+    from kalshi_bot.backtest.fees import taker_fee
+
+    book = Book(bids=[(0.59, 20)], asks=[(0.60, 20)])
+    review = review_candidate(
+        side="yes", strategy_yes_probability=0.90, model_yes_probability=0.90,
+        book=book, requested_contracts=1, slippage_buffer=0.01,
+        minimum_net_edge=0.005,
+    )
+    expected = 0.90 - 0.60 - taker_fee(0.60, 1) - 0.01
+    assert review["expected_net_per_contract"] == expected
+    assert review["fee_per_contract"] == taker_fee(0.60, 1)
+    assert review["remaining_upside_after_fees"] == 1 - 0.60 - taker_fee(0.60, 1) - taker_fee(0.99, 1)

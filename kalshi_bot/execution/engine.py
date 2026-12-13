@@ -97,7 +97,7 @@ AGGRESSIVE_CHAMPION_SCAN_MARKET_LIMIT = 6
 ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS = 120.0
 ORIGINAL_SUPPLEMENTAL_MARKET_LIMIT = 12
 ORIGINAL_COVERAGE_SCAN_INTERVAL_SECONDS = 30.0
-ORIGINAL_COVERAGE_BATCH_SIZE = 5
+ORIGINAL_COVERAGE_BATCH_SIZE = 10
 ORIGINAL_COVERAGE_BATCHES_PER_SCAN = 4
 ORIGINAL_COVERAGE_REPORT_WINDOW_SECONDS = 300.0
 
@@ -109,6 +109,15 @@ HIGH_PRICE_MIN_RETURN_ON_RISK = 0.10
 HIGH_PRICE_MAX_MODEL_DISAGREEMENT = 0.10
 MODEL_ENTRY_MIN_NET_EXPECTED = 0.01
 MODEL_ENTRY_SLIPPAGE_BUFFER = 0.01
+
+
+def _original_quote_skip_reason(book: Book) -> str | None:
+    """Explain unusable entry snapshots before spending time on market features."""
+    if book.empty:
+        return "empty_orderbook"
+    if book.best_bid is None or book.best_ask is None:
+        return "incomplete_two_sided_orderbook"
+    return None
 
 
 def _process_rss_megabytes() -> float | None:
@@ -1456,6 +1465,9 @@ class ExecutionEngine:
         fresh_quotes = 0
         shared_reused = 0
         quote_errors = 0
+        empty_books = 0
+        incomplete_books = 0
+        late_entry_gate_skips = 0
         # Multiple contracts on the same underlying share identical external
         # candle/spot snapshots during this scan. Read/analyze each asset once.
         underlying_candle_cache: dict[str, list[dict]] = {}
@@ -1480,7 +1492,12 @@ class ExecutionEngine:
                 quote_errors += 1
                 log.debug("fast-scanner quote unavailable for %s (%s)", ticker, type(exc).__name__)
                 continue
-            if book.empty:
+            quote_skip_reason = _original_quote_skip_reason(book)
+            if quote_skip_reason == "empty_orderbook":
+                empty_books += 1
+                continue
+            if quote_skip_reason == "incomplete_two_sided_orderbook":
+                incomplete_books += 1
                 continue
 
             market = copy.deepcopy(market)
@@ -1533,6 +1550,15 @@ class ExecutionEngine:
             metrics["shared_quotes_reused"] += shared_reused
             metrics["runs"] += 1
             metrics["malformed_market_rows"] += malformed_rows
+            if original:
+                metrics.update({
+                    "last_scan_selected_count": len(markets),
+                    "last_scan_quote_errors": quote_errors,
+                    "last_scan_empty_books": empty_books,
+                    "last_scan_incomplete_books": incomplete_books,
+                    "last_scan_fresh_two_sided_quotes": 0,
+                    "last_scan_late_entry_gate_skips": 0,
+                })
             metrics.update({
                 "financial_markets_available": len(eligible), "markets_evaluated": 0,
                 "last_scan_at": now_iso(), "last_error": None,
@@ -1551,13 +1577,14 @@ class ExecutionEngine:
             # An asynchronous fetch can outlive its quote or another scan may
             # have already reviewed the ticker. Never trade on either case.
             clock = time.monotonic()
+            states_before_entry_gate = len(states)
             states = [m for m in states
-                      if m.yes_bid is not None and m.yes_ask is not None
-                      and clock - self._original_recently_reviewed.get(m.ticker, -1e9)
+                      if clock - self._original_recently_reviewed.get(m.ticker, -1e9)
                       >= ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS
                       and self._copy_b_shared_quotes.get(m.ticker, (None, 0))[0] is books[m.ticker]
                       and clock - self._copy_b_shared_quotes[m.ticker][1] <= CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS
                       and market_accepts_entries(m.meta, dt.datetime.now(dt.UTC))]
+            late_entry_gate_skips = states_before_entry_gate - len(states)
             books = {m.ticker: books[m.ticker] for m in states}
         # Use the same fee, liquidity, probability, candlestick, loss-streak and
         # exposure checks as Copy B's regular competition pass.
@@ -1573,6 +1600,15 @@ class ExecutionEngine:
         elapsed = asyncio.get_running_loop().time() - started
         cpu_seconds = time.process_time() - cpu_started
         rss_after = _process_rss_megabytes()
+        if original:
+            metrics.update({
+                "last_scan_selected_count": len(markets),
+                "last_scan_quote_errors": quote_errors,
+                "last_scan_empty_books": empty_books,
+                "last_scan_incomplete_books": incomplete_books,
+                "last_scan_fresh_two_sided_quotes": len(states) + late_entry_gate_skips,
+                "last_scan_late_entry_gate_skips": late_entry_gate_skips,
+            })
         metrics.update({
             "runs": metrics["runs"] + 1,
             "fresh_quotes": metrics["fresh_quotes"] + fresh_quotes,

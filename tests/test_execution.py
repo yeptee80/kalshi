@@ -10,7 +10,9 @@ from kalshi_bot.backtest.fees import maker_fee, taker_fee
 from kalshi_bot.config import Settings
 from kalshi_bot.data.collector import sports_market_kind
 from kalshi_bot.execution import state
-from kalshi_bot.execution.engine import DEFAULT_STRATEGIES, ExecutionEngine
+from kalshi_bot.execution.engine import (
+    DEFAULT_STRATEGIES, ExecutionEngine, _original_quote_skip_reason,
+)
 from kalshi_bot.execution.live import LiveExecutor
 from kalshi_bot.execution.paper import PaperExecutor
 from kalshi_bot.execution.risk import RiskManager
@@ -863,3 +865,9 @@ def test_reversal_and_limited_upside_do_not_lower_trailing_activation():
     assert reversal["remaining_upside_after_fees"] < 0.20
     assert reversal["activation_net_per_contract"] == pytest.approx(0.20)
     assert reversal["giveback_net_per_contract"] < 0.05
+
+
+def test_original_coverage_quote_quality_skips_unusable_books_before_analysis():
+    assert _original_quote_skip_reason(Book()) == "empty_orderbook"
+    assert _original_quote_skip_reason(Book(bids=[(0.40, 3)], asks=[])) == "incomplete_two_sided_orderbook"
+    assert _original_quote_skip_reason(Book(bids=[(0.40, 3)], asks=[(0.42, 4)])) is None

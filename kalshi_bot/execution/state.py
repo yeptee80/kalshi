@@ -401,6 +401,13 @@ CREATE TABLE IF NOT EXISTS bot_competition_decisions (
     fair_value_yes REAL,
     entry_market_yes REAL,
     created_at TEXT NOT NULL,
+    predicted_side_probability REAL,
+    executable_entry_price REAL,
+    expected_profit_per_contract REAL,
+    fee_per_contract REAL,
+    slippage_buffer_per_contract REAL,
+    decision_contracts INTEGER,
+    quote_width REAL,
     UNIQUE(engine,ticker,time_bucket,side,strategy)
 );
 CREATE INDEX IF NOT EXISTS idx_competition_decisions_engine_time
@@ -507,6 +514,17 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
         conn.execute("ALTER TABLE bot_competition_decisions ADD COLUMN fair_value_yes REAL")
     if "entry_market_yes" not in decision_columns:
         conn.execute("ALTER TABLE bot_competition_decisions ADD COLUMN entry_market_yes REAL")
+    for column, declaration in (
+        ("predicted_side_probability", "REAL"),
+        ("executable_entry_price", "REAL"),
+        ("expected_profit_per_contract", "REAL"),
+        ("fee_per_contract", "REAL"),
+        ("slippage_buffer_per_contract", "REAL"),
+        ("decision_contracts", "INTEGER"),
+        ("quote_width", "REAL"),
+    ):
+        if column not in decision_columns:
+            conn.execute(f"ALTER TABLE bot_competition_decisions ADD COLUMN {column} {declaration}")
     if decision_columns:
         conn.commit()
     experiment_columns = {row[1] for row in conn.execute(

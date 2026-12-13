@@ -1036,12 +1036,18 @@ class CompetitionArena:
         split = len(rows) * 7 // 10
         holdout = rows[split:]
         train = [r for r in rows[:split] if holdout and dt.datetime.fromisoformat(r[2]) < dt.datetime.fromisoformat(holdout[0][1])]
+        source_counts = Counter(str(r[9]) for r in rows)
         status = {"samples": len(rows), "validation_samples": len(holdout),
                   "completed_trade_samples": sum(r[10] == "completed" for r in rows),
                   "rejected_opportunity_samples": sum(r[10] == "rejected" for r in rows),
                   "verified_shadow_samples": sum(r[10] == "shadow" for r in rows),
-                  "own_engine_samples": sum(r[9] == ORIGINAL_PROTECTED_BENCHMARK for r in rows),
-                  "inherited_original_samples": 0, "active": False,
+                  "own_engine_samples": source_counts[ORIGINAL_PROTECTED_BENCHMARK],
+                  "inherited_original_samples": sum(
+                      count for source, count in source_counts.items()
+                      if source != ORIGINAL_PROTECTED_BENCHMARK
+                  ),
+                  "combined_samples_by_engine": dict(source_counts),
+                  "active": False,
                   "candidate_status": "insufficient_chronological_samples",
                   "holdout_brier_gain": None, "frozen_holdout_brier": None,
                   "updated_holdout_brier": None, "correction": 0.0,
@@ -3172,12 +3178,21 @@ class CompetitionArena:
                 self.conn.execute(
                     "INSERT OR IGNORE INTO bot_competition_decisions"
                     "(engine,ticker,time_bucket,side,strategy,allowed,reason,expected_net_per_contract,"
-                    "fair_value_yes,entry_market_yes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    "fair_value_yes,entry_market_yes,created_at,predicted_side_probability,"
+                    "executable_entry_price,expected_profit_per_contract,fee_per_contract,"
+                    "slippage_buffer_per_contract,decision_contracts,quote_width) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (engine, market.ticker, int(market.ts.timestamp()) // 300, sig.side,
                      sig.strategy, int(allowed), reason, review.get("conservative_net_per_contract"),
                      fair, (book.best_bid + book.best_ask) / 2
                      if book.best_bid is not None and book.best_ask is not None else market.mid,
-                     now_iso()),
+                     now_iso(), review.get("conservative_side_probability"),
+                     review.get("executable_entry_price"), review.get("expected_net_per_contract"),
+                     review.get("fee_per_contract"), review.get("slippage_buffer_per_contract"),
+                     int(max(0, planned_contracts)), (
+                         book.best_ask - book.best_bid
+                         if book.best_bid is not None and book.best_ask is not None else None
+                     )),
                 )
                 if allowed:
                     fee = taker_fee(price, contracts)
@@ -3214,6 +3229,24 @@ class CompetitionArena:
                 if not allowed:
                     summary[engine]["rejected"] += 1
                     summary[engine]["reason_counts"][reason] += 1
+                    log.info(
+                        "PAPER ENTRY REJECTION DETAIL engine=%s candidate=%s",
+                        engine, json.dumps({
+                            "ticker": market.ticker,
+                            "strategy": sig.strategy,
+                            "side": sig.side,
+                            "predicted_probability": review.get("conservative_side_probability"),
+                            "strategy_probability": review.get("strategy_side_probability"),
+                            "validated_model_probability": review.get("validated_model_side_probability"),
+                            "executable_price": review.get("executable_entry_price"),
+                            "expected_profit_per_contract": review.get("expected_net_per_contract"),
+                            "conservative_expected_profit_per_contract": review.get("conservative_net_per_contract"),
+                            "entry_fee_per_contract": review.get("fee_per_contract"),
+                            "slippage_buffer_per_contract": review.get("slippage_buffer_per_contract"),
+                            "planned_contracts": int(max(0, planned_contracts)),
+                            "reason": reason,
+                        }, sort_keys=True, separators=(",", ":")),
+                    )
             if summary[engine]["rejected"]:
                 log.info("PAPER ENTRY REJECTION AUDIT engine=%s signals=%d entries=%d reasons=%s",
                          engine, len(proposals), summary[engine]["entries"],

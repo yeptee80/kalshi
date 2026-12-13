@@ -499,3 +499,28 @@ def test_daily_maintenance_verifies_backup_before_pruning_and_keeps_accounting(t
         assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     finally:
         check.close()
+
+
+def test_competition_decision_audit_fields_are_added_without_losing_existing_rows(tmp_path: Path):
+    conn = state.connect(tmp_path / "decision-audit.db")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_competition_decisions)")}
+    assert {
+        "predicted_side_probability", "executable_entry_price",
+        "expected_profit_per_contract", "fee_per_contract",
+        "slippage_buffer_per_contract", "decision_contracts", "quote_width",
+    } <= columns
+    conn.execute(
+        "INSERT INTO bot_competition_decisions"
+        "(engine,ticker,time_bucket,side,strategy,allowed,reason,created_at,"
+        "predicted_side_probability,executable_entry_price,expected_profit_per_contract,"
+        "fee_per_contract,slippage_buffer_per_contract,decision_contracts,quote_width) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("original_champion","TEST-AUDIT",1,"yes","test",0,"fees", "2026-12-13T00:00:00Z",
+         0.65,0.60,0.04,0.01,0.01,1,0.02),
+    )
+    row=conn.execute(
+        "SELECT predicted_side_probability,executable_entry_price,expected_profit_per_contract "
+        "FROM bot_competition_decisions WHERE ticker='TEST-AUDIT'"
+    ).fetchone()
+    assert row == (0.65,0.60,0.04)
+    conn.close()
