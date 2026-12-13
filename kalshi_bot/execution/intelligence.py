@@ -49,6 +49,22 @@ def _clamp(value: float, low: float, high: float) -> float:
     return min(high, max(low, value))
 
 
+def early_spot_momentum(rows: list[dict], observed_at: float) -> dict:
+    """Completed contiguous consensus minute bars, including pre-open history."""
+    bars = {int(row["end_ts"]): float(row["close"]) for row in rows
+            if row.get("consensus") and row.get("close") is not None
+            and int(row["end_ts"]) + 60 <= observed_at
+            and float(row["close"]) > 0}
+    if not bars:
+        return {}
+    latest = max(bars)
+    if observed_at - latest > 120:
+        return {}
+    return {f"spot_momentum_{minutes}m": bars[latest] / bars[latest - minutes * 60] - 1
+            for minutes in (1, 2, 4)
+            if all(latest - offset * 60 in bars for offset in range(minutes + 1))}
+
+
 def extract_market_features(book: Book, candles: list[dict], *, observed_at: float,
                             spot: float | None = None, market_volume: float = 0.0,
                             threshold: float | None = None,
@@ -153,6 +169,7 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
     }
     return {
         **values,
+        **early_spot_momentum(underlying_candles or [], observed_at),
         "observed_at": float(observed_at),
         "quote_age_seconds": 0.0,
         "candle_age_seconds": candle_age,
