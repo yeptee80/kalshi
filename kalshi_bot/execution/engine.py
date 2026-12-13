@@ -132,6 +132,24 @@ def _process_rss_megabytes() -> float | None:
     return None
 
 
+def _original_market_priority(market: Mapping) -> int:
+    """Prioritize fresh crypto 15-minute contracts, then other finance."""
+    market_type = str(market.get("_paper_market_type") or "").lower()
+    category = str(market.get("_paper_category") or market.get("category") or "").lower()
+    ticker = str(market.get("ticker") or "").upper()
+    is_crypto = category == "crypto" or ticker.startswith(
+        ("KXBTC", "KXETH", "KXSOL", "KXZEC", "KXDOGE", "KXXRP", "KXADA")
+    )
+    if market_type == "15_minute" and is_crypto:
+        return 0
+    if market_type == "15_minute":
+        return 1
+    if category in {"financials", "stocks", "indexes", "indices", "commodities",
+                    "currencies", "currency", "crypto"}:
+        return 2
+    return 3
+
+
 def _copy_b_market_number(value, default: float = 0.0) -> float:
     """Parse optional numeric catalog fields without letting bad metadata abort Copy B."""
     if isinstance(value, bool):
@@ -1380,8 +1398,8 @@ class ExecutionEngine:
             if _market_domain(state_view) == "financial" and market_accepts_entries(market, now):
                 eligible.append(market)
         eligible.sort(key=lambda m: (
+            _original_market_priority(m),
             not bool(m.get("_paper_newly_opened")),
-            m.get("_paper_market_type") != "15_minute",
             _copy_b_market_number(
                 self.discovery._analysis_times.get(str(m.get("ticker") or ""), 0.0)
             ),
@@ -1421,7 +1439,7 @@ class ExecutionEngine:
                 clock - self._original_coverage_reviewed.get(str(m.get("ticker")), -1e9)
                 < ORIGINAL_COVERAGE_REPORT_WINDOW_SECONDS,
                 self._original_coverage_attempted.get(str(m.get("ticker")), 0.0) > 0.0,
-                not bool(m.get("_paper_market_type") == "15_minute"),
+                _original_market_priority(m),
                 not bool(m.get("_paper_newly_opened")),
                 self._original_coverage_attempted.get(str(m.get("ticker")), 0.0),
             ))
@@ -1440,6 +1458,10 @@ class ExecutionEngine:
         markets = required + remaining[:candidate_slots]
         if original:
             metrics["markets_selected"] = len(markets)
+            metrics["last_selected_tickers"] = [str(m.get("ticker") or "") for m in markets]
+            metrics["last_selected_priority_groups"] = [
+                _original_market_priority(m) for m in markets
+            ]
             for market in markets:
                 self._original_coverage_attempted[str(market.get("ticker"))] = time.monotonic()
         if not markets:

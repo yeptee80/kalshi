@@ -11,7 +11,7 @@ from kalshi_bot.config import Settings
 from kalshi_bot.data.collector import sports_market_kind
 from kalshi_bot.execution import state
 from kalshi_bot.execution.engine import (
-    DEFAULT_STRATEGIES, ExecutionEngine, _original_quote_skip_reason,
+    DEFAULT_STRATEGIES, ExecutionEngine, _original_market_priority, _original_quote_skip_reason,
 )
 from kalshi_bot.execution.live import LiveExecutor
 from kalshi_bot.execution.paper import PaperExecutor
@@ -871,3 +871,18 @@ def test_original_coverage_quote_quality_skips_unusable_books_before_analysis():
     assert _original_quote_skip_reason(Book()) == "empty_orderbook"
     assert _original_quote_skip_reason(Book(bids=[(0.40, 3)], asks=[])) == "incomplete_two_sided_orderbook"
     assert _original_quote_skip_reason(Book(bids=[(0.40, 3)], asks=[(0.42, 4)])) is None
+
+
+def test_original_coverage_prioritizes_crypto_15_minute_then_other_finance():
+    assert _original_market_priority({
+        "ticker": "KXBTC15M-TEST", "_paper_category": "Crypto",
+        "_paper_market_type": "15_minute",
+    }) == 0
+    assert _original_market_priority({
+        "ticker": "KXSPX-TEST", "_paper_category": "Financials",
+        "_paper_market_type": "15_minute",
+    }) == 1
+    assert _original_market_priority({
+        "ticker": "KXWTI-TEST", "_paper_category": "Commodities",
+        "_paper_market_type": "general",
+    }) == 2
