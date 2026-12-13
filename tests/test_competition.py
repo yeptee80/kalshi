@@ -2006,3 +2006,59 @@ def test_position_monitor_uses_full_exit_depth_and_touches_only_quoted_position(
     ).fetchone()
     assert tuple(untouched) == ("open", 0)
     conn.close()
+
+
+def test_cost_control_shadow_pages_preserve_history_and_official_settlement(tmp_path):
+    conn = state.connect(tmp_path / "resource-test.db")
+    arena = CompetitionArena(conn)
+    insert = (
+        "INSERT INTO bot_competition_experiments "
+        "(engine,ticker,side,strategy,time_bucket,raw_fair_value_yes,"
+        "learned_fair_value_yes,entry_fill_price,market_result,created_at) "
+        "VALUES('original_champion',?,'yes','resource_test',?,0.6,0.6,0.4,?,?)"
+    )
+    now = market().ts.isoformat()
+    # More than one keyset page; all official outcomes must survive.
+    conn.executemany(insert, [("OFFICIAL", i, "yes", now) for i in range(300)])
+    conn.execute(insert, ("NOT-SCANNED", 301, "", now))
+    candidate = market()
+    conn.execute(insert, (candidate.ticker, 302, "", now))
+    conn.commit()
+    assert arena._update_experiments([candidate], {}, ("original_champion",)) == 302
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_experiments "
+        "WHERE status='settled' AND ticker='OFFICIAL'"
+    ).fetchone()[0] == 300
+    assert conn.execute(
+        "SELECT exit_observation_count FROM bot_competition_experiments "
+        "WHERE ticker='NOT-SCANNED'"
+    ).fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT exit_observation_count FROM bot_competition_experiments "
+        "WHERE ticker=?", (candidate.ticker,)
+    ).fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM bot_competition_experiments").fetchone()[0] == 302
+    conn.close()
+
+
+def test_historical_report_cache_does_not_stale_current_technical_memory(tmp_path, monkeypatch):
+    from kalshi_bot.execution import competition
+    conn = state.connect(tmp_path / "report-cache.db")
+    arena = CompetitionArena(conn, experiment_report_interval=300)
+    clock = [100.0]
+    calls = []
+    monkeypatch.setattr(competition.time, "monotonic", lambda: clock[0])
+    def report():
+        calls.append(clock[0])
+        return {"historical": len(calls)}
+    monkeypatch.setattr(arena, "_experiment_report", report)
+    assert arena._scheduled_experiment_report({"current": 1})["historical"] == 1
+    clock[0] += 60
+    reused = arena._scheduled_experiment_report({"current": 2})
+    assert reused["historical"] == 1
+    assert reused["technical_quant_learning"] == {"current": 2}
+    assert reused["historical_report_age_seconds"] == 60
+    clock[0] += 240
+    assert arena._scheduled_experiment_report()["historical"] == 2
+    assert len(calls) == 2
+    conn.close()

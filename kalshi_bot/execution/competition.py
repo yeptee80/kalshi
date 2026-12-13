@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import sqlite3
+import time
 from collections import Counter
 
 from kalshi_bot.backtest.fees import taker_fee
@@ -550,8 +551,11 @@ def _experiment_exit_missing(conn: sqlite3.Connection, row_id: int, name: str) -
 class CompetitionArena:
     """Independent, isolated paper traders; no exchange orders are sent here."""
 
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(self, conn: sqlite3.Connection, *, experiment_report_interval: float = 0.0):
         self.conn = conn
+        # Reporting is read-only; never cache admission, risk, or settlement decisions.
+        self._experiment_report_interval = max(0.0, experiment_report_interval)
+        self._experiment_report_cache: tuple[float, dict] | None = None
         self._settlement_retry_at: dict[str, float] = {}
         # Ephemeral diagnostics for this run only. Model parameters and training
         # rows remain derived from the persistent, event-deduplicated ledger.
@@ -1625,24 +1629,46 @@ class CompetitionArena:
                 return 0
             sql += " AND engine IN (" + ",".join("?" for _ in engine_names) + ")"
             params = engine_names
-        rows = self.conn.execute(sql, params).fetchall()
-        for row in rows:
+        # Materialize one small keyset page at a time. The pending shadow
+        # history can contain hundreds of thousands of rows; fetchall used
+        # to retain all of their JSON payloads for each overlapping scan.
+        def pending_pages():
+            last_id = 0
+            while True:
+                page = self.conn.execute(
+                    sql + " AND id>? ORDER BY id LIMIT 256", (*params, last_id),
+                ).fetchall()
+                if not page:
+                    break
+                last_id = page[-1][0]
+                yield from page
+
+        examined = 0
+        official_cache: dict[str, dict] = {}
+        for row in pending_pages():
+            examined += 1
             (experiment_id, engine, ticker, side, entry, entry_fee, best, old_result,
              entry_context_json, exit_variants_json, observation_count, hold_reasons_json) = row
             market = by_ticker.get(str(ticker))
             result = str((market.meta.get("result") if market else old_result) or "").lower()
             resolved_meta = market.meta if market else {}
             if result not in ("yes", "no", "void", "scalar"):
-                settled = self.conn.execute(
-                    "SELECT raw FROM markets WHERE ticker=?", (str(ticker),),
-                ).fetchone()
-                if settled:
+                ticker_key = str(ticker)
+                if ticker_key not in official_cache:
+                    settled = self.conn.execute(
+                        "SELECT raw FROM markets WHERE ticker=?", (ticker_key,),
+                    ).fetchone()
                     try:
                         from kalshi_bot.data.store import decode_market_payload
-                        resolved_meta = decode_market_payload(settled[0]) or {}
-                        result = str(resolved_meta.get("result") or "").lower()
+                        payload = decode_market_payload(settled[0]) or {} if settled else {}
+                        official_cache[ticker_key] = (
+                            payload if str(payload.get("result") or "").lower()
+                            in ("yes", "no", "void", "scalar") else {}
+                        )
                     except (TypeError, ValueError, json.JSONDecodeError):
-                        result = ""
+                        official_cache[ticker_key] = {}
+                resolved_meta = official_cache[ticker_key]
+                result = str(resolved_meta.get("result") or "").lower()
             scalar_value = _official_scalar_value(resolved_meta) if result == "scalar" else None
             scalar_terminal = (result == "scalar" and scalar_value is not None
                                and str(resolved_meta.get("status") or "").lower()
@@ -1674,6 +1700,12 @@ class CompetitionArena:
                 )
                 continue
             book = books.get(str(ticker))
+            # A scan of a different ticker is not an observation of this
+            # experiment. Don't repeatedly rewrite historical shadow rows
+            # just to increment a missing-quote counter. Official outcomes
+            # above are still checked even when no quote is available.
+            if market is None:
+                continue
             if book is None:
                 reasons = json.loads(hold_reasons_json or "{}")
                 reasons["missing_market_quote"] = int(reasons.get("missing_market_quote", 0)) + 1
@@ -1762,9 +1794,9 @@ class CompetitionArena:
                 f"UPDATE bot_competition_experiments SET {assignments} WHERE id=?",
                 (*updates.values(), experiment_id),
             )
-        if rows:
+        if examined:
             self.conn.commit()
-        return len(rows)
+        return examined
 
     def _record_experiment(self, engine: str, market: MarketState, book: Book,
                            signal, raw_fair: float, filter_reason: str,
@@ -1830,10 +1862,27 @@ class CompetitionArena:
         )
         return status
 
+    def _scheduled_experiment_report(self, technical_memory: dict | None = None) -> dict:
+        """Reuse only the expensive historical report, not trading intelligence."""
+        stamp = time.monotonic()
+        cached = self._experiment_report_cache
+        if cached is None or stamp - cached[0] >= self._experiment_report_interval:
+            report = self._experiment_report()
+            # Stamp after completion so a slow first calculation doesn't cause
+            # an immediate, redundant regeneration in the very next cycle.
+            cached = (time.monotonic(), report)
+            self._experiment_report_cache = cached
+        return {**cached[1], "technical_quant_learning": technical_memory or {},
+                "historical_report_age_seconds": round(max(0.0, time.monotonic() - cached[0]), 3)}
+
     def _experiment_report(self, technical_memory: dict | None = None) -> dict:
         performance = {}
         for row in self.conn.execute(
-            "WITH resolved AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY engine,strategy,category,"
+            "WITH resolved AS (SELECT engine,strategy,category,hold_net,entry_fee,entry_slippage,"
+            "entry_fill_price,quick_exit_net,trailing_exit_net,loss_exit_net,quick_exit_fill,"
+            "trailing_exit_fill,loss_exit_fill,quick_exit_fee,trailing_exit_fee,loss_exit_fee,"
+            "quick_exit_slippage,trailing_exit_slippage,loss_exit_slippage,"
+            "ROW_NUMBER() OVER (PARTITION BY engine,strategy,category,"
             "COALESCE(NULLIF(event_ticker,''),ticker) ORDER BY created_at,id) AS event_rank "
             "FROM bot_competition_experiments WHERE status='settled') "
             "SELECT r.engine,r.strategy,r.category,"
@@ -1889,7 +1938,8 @@ class CompetitionArena:
             filter_rejections.setdefault(engine, {}).setdefault(strategy, {})[str(row[2])] = int(row[3])
         rejected_outcomes = {}
         for row in self.conn.execute(
-            "WITH rejected AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY engine,strategy,"
+            "WITH rejected AS (SELECT engine,strategy,hold_net,"
+            "ROW_NUMBER() OVER (PARTITION BY engine,strategy,"
             "COALESCE(NULLIF(event_ticker,''),ticker),side ORDER BY created_at,id) AS event_rank "
             "FROM bot_competition_experiments WHERE status='settled' AND filtered_reason<>'' "
             "AND filtered_reason<>'eligible') SELECT engine,strategy,COUNT(*),SUM(hold_net>0),"
@@ -3035,7 +3085,7 @@ class CompetitionArena:
                                        item["out_of_scope_market_domains"])}
                             for name, item in summary.items()},
                 "shared_market_feed": shared_feed,
-                "unfiltered_shadow": self._experiment_report(technical_memory_report),
+                "unfiltered_shadow": self._scheduled_experiment_report(technical_memory_report),
                 "leaderboard": self.leaderboard(books, shared_feed)}
 
     def leaderboard(self, books: dict[str, Book], shared_feed: dict | None = None) -> dict:
