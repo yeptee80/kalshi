@@ -990,11 +990,18 @@ class CompetitionArena:
             " FROM bot_competition_decisions d JOIN markets m ON m.ticker=d.ticker"
             " WHERE (d.engine=? OR (?='original_champion' AND d.engine IN ('champion_copy_a','champion_copy_b','technical_quant'))) AND d.strategy=? AND d.allowed=0"
             " AND lower(COALESCE(m.result,'')) IN ('yes','no') AND d.fair_value_yes IS NOT NULL"
+            " UNION ALL"
+            " SELECT engine,COALESCE(NULLIF(event_ticker,''),ticker),created_at,"
+            " raw_fair_value_yes,market_result,'verified_shadow',id"
+            " FROM bot_competition_experiments WHERE ?='original_champion'"
+            " AND engine IN ('original_champion','champion_copy_a','champion_copy_b','technical_quant')"
+            " AND strategy=? AND status='settled' AND market_result IN ('yes','no')"
+            " AND raw_fair_value_yes IS NOT NULL AND resolved_at IS NOT NULL"
             "), deduplicated AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY event_key "
             " ORDER BY observed_at,row_id) event_rank FROM outcomes)"
             " SELECT event_key,observed_at,fair_value_yes,market_result,source,source_engine"
             " FROM deduplicated WHERE event_rank=1 ORDER BY observed_at DESC,event_key DESC LIMIT ?",
-            (engine, engine, strategy, engine, engine, strategy,
+            (engine, engine, strategy, engine, engine, strategy, engine, strategy,
              EXPERIMENT_CALIBRATION_LOOKBACK),
         ).fetchall()
         history = sorted(rows, key=lambda row: (row[1], row[0]))
@@ -1008,6 +1015,7 @@ class CompetitionArena:
                   "own_engine_samples": sum(row[5] == engine for row in history),
                   "inherited_original_samples": 0,
                   "peer_completed_trade_samples": sum(row[5] != engine and row[4] == "completed_trade" for row in history),
+                  "verified_shadow_samples": int(sources["verified_shadow"]),
                   "peer_rejected_samples": sum(row[5] != engine and row[4] == "rejected_opportunity" for row in history),
                   "validation_samples": len(validation),
                   "active": False, "candidate_status": "insufficient_chronological_samples",
@@ -1519,7 +1527,7 @@ class CompetitionArena:
                         # This is a counterfactual gate crossing, not a claim
                         # that the full portfolio/risk selector changed action.
                         model_for_review = (
-                            probability if ((engine != "champion_copy_a" or (_entry_price(book, side) or 0) >= 0.85 or max(fair, 1.0-fair, raw_fair, 1.0-raw_fair) >= 0.95) and (engine in EXPERIMENTAL_FUNDED_ENGINES
+                            probability if ((engine not in ("champion_copy_a", "original_champion") or (_entry_price(book, side) or 0) >= 0.85 or max(fair, 1.0-fair, raw_fair, 1.0-raw_fair) >= 0.95) and (engine in EXPERIMENTAL_FUNDED_ENGINES
                                             or engine == ORIGINAL_PROTECTED_BENCHMARK))
                             else None
                         )
@@ -2857,7 +2865,7 @@ class CompetitionArena:
                     review_options = dict(
                         side=sig.side, strategy_yes_probability=fair,
                         model_yes_probability=(
-                            model_probability if ((engine != "champion_copy_a" or (executable_price or 0) >= 0.85 or max(fair, 1.0-fair) >= 0.95) and (engine in EXPERIMENTAL_FUNDED_ENGINES
+                            model_probability if ((engine not in ("champion_copy_a", "original_champion") or (executable_price or 0) >= 0.85 or max(fair, 1.0-fair) >= 0.95) and (engine in EXPERIMENTAL_FUNDED_ENGINES
                                                  or engine == ORIGINAL_PROTECTED_BENCHMARK)) else None
                         ),
                         book=book,
