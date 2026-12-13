@@ -998,12 +998,12 @@ class CompetitionArena:
             "AND d.strategy=? AND d.allowed=0 AND d.fair_value_yes IS NOT NULL "
             "AND lower(m.result) IN ('yes','no')), ranked AS (SELECT *,ROW_NUMBER() OVER "
             "(PARTITION BY event_key ORDER BY observed_at,source,engine,id) rn FROM verified "
-            "WHERE julianday(observed_at)<julianday(resolved_at)) "
+            "WHERE julianday(observed_at)<julianday(resolved_at) AND julianday(resolved_at)<=julianday(\'now\')) "
             "SELECT event_key,observed_at,resolved_at,fair,result,side,fill,fee,net,engine,source "
             "FROM ranked WHERE rn=1 ORDER BY julianday(observed_at) DESC LIMIT ?",
             (strategy, strategy, strategy, EXPERIMENT_CALIBRATION_LOOKBACK),
         ).fetchall()
-        rows = sorted(rows, key=lambda r: (r[1], r[0]))
+        rows = sorted(rows, key=lambda r: (dt.datetime.fromisoformat(r[1]), r[0]))
         split = len(rows) * 7 // 10
         holdout = rows[split:]
         train = [r for r in rows[:split] if holdout and dt.datetime.fromisoformat(r[2]) < dt.datetime.fromisoformat(holdout[0][1])]
