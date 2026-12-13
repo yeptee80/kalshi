@@ -2895,7 +2895,16 @@ class CompetitionArena:
                          sorted(active_strategy_names),
                          sorted(summary[engine]["paused_after_loss_streak"]),
                          len(unfiltered_proposals), dict(summary[engine]["candlestick_effects"]))
-            proposals.sort(key=lambda item: item[0], reverse=True)
+            if engine == ORIGINAL_PROTECTED_BENCHMARK:
+                # Prefer qualified mid-price entries at comparable net edge.
+                # Never turn a rejected proposal into an eligible one.
+                proposals.sort(key=lambda item: (
+                    bool(item[5]["allowed"] and item[6] > 0),
+                    item[0] + (0.005 if 0.50 <= (item[5].get("executable_entry_price") or 0) <= 0.80 else 0.0),
+                    item[0],
+                ), reverse=True)
+            else:
+                proposals.sort(key=lambda item: item[0], reverse=True)
             selected = set()
             for _, market, book, sig, fair, review, planned_contracts, review_options in proposals:
                 account = self.conn.execute(
