@@ -1517,19 +1517,19 @@ class CompetitionArena:
                         # This is a counterfactual gate crossing, not a claim
                         # that the full portfolio/risk selector changed action.
                         model_for_review = (
-                            probability if ((engine != "champion_copy_a" or (_entry_price(book, side) or 0) >= 0.85 or max(fair, 1.0-fair, raw_fair, 1.0-raw_fair) >= 0.95) and (engine in EXPERIMENTAL_FUNDED_ENGINES
+                            probability if (engine != "champion_copy_a" and (engine in EXPERIMENTAL_FUNDED_ENGINES
                                             or engine == ORIGINAL_PROTECTED_BENCHMARK))
                             else None
                         )
                         min_edge = 0.005 if engine == ORIGINAL_PROTECTED_BENCHMARK else 0.01
                         review_flags = {
                             "require_validated_model_for_expensive_contract": (
-                                engine in EXPERIMENTAL_FUNDED_ENGINES
-                                or engine == ORIGINAL_PROTECTED_BENCHMARK
+                                engine != "champion_copy_a" and (engine in EXPERIMENTAL_FUNDED_ENGINES
+                                or engine == ORIGINAL_PROTECTED_BENCHMARK)
                             ),
                             "require_validated_model_for_high_confidence": (
-                                engine in EXPERIMENTAL_FUNDED_ENGINES
-                                or engine == ORIGINAL_PROTECTED_BENCHMARK
+                                engine != "champion_copy_a" and (engine in EXPERIMENTAL_FUNDED_ENGINES
+                                or engine == ORIGINAL_PROTECTED_BENCHMARK)
                             ),
                         }
                         frozen_review = review_candidate(
@@ -2855,7 +2855,7 @@ class CompetitionArena:
                     review_options = dict(
                         side=sig.side, strategy_yes_probability=fair,
                         model_yes_probability=(
-                            model_probability if ((engine != "champion_copy_a" or (executable_price or 0) >= 0.85 or max(fair, 1.0-fair) >= 0.95) and (engine in EXPERIMENTAL_FUNDED_ENGINES
+                            model_probability if (engine != "champion_copy_a" and (engine in EXPERIMENTAL_FUNDED_ENGINES
                                                  or engine == ORIGINAL_PROTECTED_BENCHMARK)) else None
                         ),
                         book=book,
@@ -2864,12 +2864,12 @@ class CompetitionArena:
                         # liquidity checks scale down or reject the exposure.
                         minimum_net_edge=0.005 if engine == "original_champion" else 0.01,
                         require_validated_model_for_expensive_contract=(
-                            engine in EXPERIMENTAL_FUNDED_ENGINES
-                            or engine == ORIGINAL_PROTECTED_BENCHMARK
+                            engine != "champion_copy_a" and (engine in EXPERIMENTAL_FUNDED_ENGINES
+                                or engine == ORIGINAL_PROTECTED_BENCHMARK)
                         ),
                         require_validated_model_for_high_confidence=(
-                            engine in EXPERIMENTAL_FUNDED_ENGINES
-                            or engine == ORIGINAL_PROTECTED_BENCHMARK
+                            engine != "champion_copy_a" and (engine in EXPERIMENTAL_FUNDED_ENGINES
+                                or engine == ORIGINAL_PROTECTED_BENCHMARK)
                         ),
                     )
                     if (engine in EXPERIMENTAL_FUNDED_ENGINES
