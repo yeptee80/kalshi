@@ -2979,7 +2979,7 @@ class CompetitionArena:
                     # Use integral contract counts to make the competition's
                     # cash ledger exact and avoid assuming fractional fills.
                     contracts = min(int(max(0, planned_contracts)),
-                                    int(max(0.0, max_cost) / max(price, 1e-9)),
+                                    int(max(0.0, max_cost) / max(_entry_price(book, sig.side) or price, 1e-9)),
                                     int(review.get("filled_visible_contracts") or 0))
                     if (engine in EXPERIMENTAL_FUNDED_ENGINES
                             or engine == ORIGINAL_PROTECTED_BENCHMARK):
