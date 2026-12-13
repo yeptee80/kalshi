@@ -2062,3 +2062,77 @@ def test_historical_report_cache_does_not_stale_current_technical_memory(tmp_pat
     assert arena._scheduled_experiment_report()["historical"] == 2
     assert len(calls) == 2
     conn.close()
+
+
+def test_retire_nonperforming_bots_without_deleting_history(tmp_path):
+    from kalshi_bot.execution.competition import PRODUCTION_ACTIVE_ENGINES
+
+    conn = state.connect(tmp_path / "reduced-roster.db")
+    arena = CompetitionArena(conn, active_engines=PRODUCTION_ACTIVE_ENGINES)
+    retired = ("master_brain", "aggressive_champion")
+    for name in retired:
+        ticker = f"KXRETIRED-{name}"
+        conn.execute(
+            "INSERT INTO bot_competition_trades"
+            "(engine,ticker,side,contracts,entry_price,entry_fee,strategy,fair_value_yes,event_ticker,"
+            "opened_at,close_time,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (name, ticker, "yes", 2, 0.40, 0.02, "old_strategy", 0.65, ticker,
+             "2026-12-10T00:00:00+00:00", "2020-01-01T00:00:00+00:00", "open"),
+        )
+        conn.execute(
+            "UPDATE bot_competition_accounts SET cash=999.18,fees_paid=0.02 WHERE engine=?",
+            (name,),
+        )
+        conn.execute(
+            "INSERT INTO bot_competition_experiments"
+            "(engine,ticker,side,strategy,time_bucket,raw_fair_value_yes,learned_fair_value_yes,"
+            "entry_fill_price,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (name, ticker, "yes", "old_strategy", 1, 0.6, 0.6, 0.4, "2026-12-10"),
+        )
+    conn.commit()
+    before = list(conn.execute(
+        "SELECT engine,cash,realized_net,fees_paid FROM bot_competition_accounts "
+        "WHERE engine IN (?,?) ORDER BY engine", retired
+    ))
+    candidate = market()
+    result = arena.run([candidate], {candidate.ticker: Book(
+        bids=[(0.35, 100)], asks=[(0.36, 100)],
+    )}, Context(), [PositiveEdge()], {})
+    assert set(result["leaderboard"]) == set(PRODUCTION_ACTIVE_ENGINES)
+    assert set(result["engines"]) == set(PRODUCTION_ACTIVE_ENGINES)
+    assert set(result["retired_engines"]) == {*retired, "adaptive_intelligence"}
+    assert result["master_status"] == "retired_settlement_only"
+    assert list(conn.execute(
+        "SELECT engine,cash,realized_net,fees_paid FROM bot_competition_accounts "
+        "WHERE engine IN (?,?) ORDER BY engine", retired
+    )) == before
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_decisions WHERE engine IN (?,?)", retired
+    ).fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine IN (?,?)", retired
+    ).fetchone()[0] == 2
+    assert all(not ticker.startswith("KXRETIRED") for ticker in arena.open_tickers())
+
+    # Explicit attempts to scan a retired engine cannot bypass the entry gate.
+    arena.run([candidate], {candidate.ticker: Book(
+        bids=[(0.35, 100)], asks=[(0.36, 100)],
+    )}, Context(), [PositiveEdge()], {}, engine_names=retired, include_audits=False)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine IN (?,?)", retired
+    ).fetchone()[0] == 2
+
+    class OfficialClient:
+        async def get_market(self, requested_ticker):
+            return {"ticker": requested_ticker, "status": "settled", "result": "yes"}
+
+    settled = asyncio.run(arena.settle_expired(OfficialClient()))
+    assert settled["settled"] >= 2
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine IN (?,?) "
+        "AND status='closed' AND close_reason='official_settlement'", retired
+    ).fetchone()[0] == 2
+    assert conn.execute(
+        "SELECT COUNT(*) FROM bot_competition_accounts"
+    ).fetchone()[0] == 7
+    conn.close()
