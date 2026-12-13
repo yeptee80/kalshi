@@ -165,6 +165,138 @@ def shadow_performance(conn: sqlite3.Connection) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def _candlestick_pattern_backtest(rows) -> dict:
+    """Chronologically score settled candle-pattern shadow entries after fees.
+
+    Entries are hypothetical one-contract quotes. Outcomes come only from
+    settled shadow rows; no live/account state is changed by this report.
+    """
+    directions = {
+        "bullish_engulfing": 1, "bullish_harami": 1, "hammer": 1,
+        "inverted_hammer": 1, "morning_star": 1, "three_white_soldiers": 1,
+        "marubozu_bullish": 1, "breakout_up": 1, "false_breakout_down": 1,
+        "uptrend_pullback_recovery": 1, "uptrend_continuation": 1,
+        "bear_trend_exhaustion": 1,
+        "bearish_engulfing": -1, "bearish_harami": -1, "hanging_man": -1,
+        "shooting_star": -1, "evening_star": -1, "three_black_crows": -1,
+        "marubozu_bearish": -1, "breakout_down": -1, "false_breakout_up": -1,
+        "downtrend_pullback_rejection": -1, "downtrend_continuation": -1,
+        "bull_trend_exhaustion": -1,
+    }
+    buckets = {}
+    seen = set()
+    for row in rows:
+        try:
+            entry = float(row["entry_price"])
+            side = str(row["side"]).lower()
+            if not 0.0 < entry < 1.0 or side not in {"yes", "no"}:
+                continue
+            payload = json.loads(row["market_context_json"] or "{}")
+            candle_context = payload.get("candlestick_context") or {}
+            created = str(row["created_at"] or "")
+            close = str(row["market_close_time"] or "")
+            expiry_bucket = "unknown"
+            try:
+                opened_at = dt.datetime.fromisoformat(created.replace("Z", "+00:00"))
+                closed_at = dt.datetime.fromisoformat(close.replace("Z", "+00:00"))
+                if opened_at.tzinfo is None:
+                    opened_at = opened_at.replace(tzinfo=dt.UTC)
+                if closed_at.tzinfo is None:
+                    closed_at = closed_at.replace(tzinfo=dt.UTC)
+                minutes_left = (closed_at - opened_at).total_seconds() / 60.0
+                if minutes_left < 0:
+                    continue
+                expiry_bucket = ("under_15m" if minutes_left <= 15
+                                 else "15m_to_1h" if minutes_left <= 60
+                                 else "over_1h")
+            except (TypeError, ValueError, AttributeError):
+                pass
+            price_bucket = ("50_to_80c" if 0.50 <= entry <= 0.80
+                            else "under_50c" if entry < 0.50 else "over_80c")
+            strategy = str(row["strategy"] or "unknown")
+            event = str(row["event_key"] or row["ticker"])
+            for source in ("market", "underlying"):
+                report = candle_context.get(source) or {}
+                for timeframe, frame in (report.get("by_timeframe") or {}).items():
+                    for pattern in frame.get("patterns") or ():
+                        pattern = str(pattern).lower()
+                        direction = directions.get(pattern, 0)
+                        if not direction:
+                            continue
+                        aligned = ((side == "yes") == (direction > 0))
+                        key = (strategy, source, str(timeframe), pattern,
+                               "aligned" if aligned else "opposing",
+                               price_bucket, expiry_bucket)
+                        dedup_key = (key, event)
+                        if dedup_key in seen:
+                            continue
+                        seen.add(dedup_key)
+                        buckets.setdefault(key, []).append({
+                            "created_at": created,
+                            "hold": float(row["hold_pnl"]),
+                            "quick": (float(row["quick_exit_pnl"])
+                                      if row["quick_exit_pnl"] is not None else None),
+                            "trailing": (float(row["trailing_exit_pnl"])
+                                         if row["trailing_exit_pnl"] is not None else None),
+                        })
+        except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+            continue
+
+    groups = []
+    for key, samples in buckets.items():
+        samples.sort(key=lambda item: item["created_at"])
+        split = int(len(samples) * 0.70)
+        if len(samples) >= 2:
+            split = min(len(samples) - 1, max(1, split))
+        train, validation = samples[:split], samples[split:]
+        if not validation:
+            continue
+
+        def net(values, column, stress):
+            selected = [item[column] for item in values if item[column] is not None]
+            return {
+                "samples": len(selected),
+                "net_after_fees": round(sum(selected), 4),
+                "net_after_fees_and_slippage": round(
+                    sum(selected) - len(selected) * 0.01, 4),
+                "wins": sum(value > 0 for value in selected),
+                "losses": sum(value < 0 for value in selected),
+                "slippage_assumption_per_contract": 0.01 if selected else None,
+                "slippage_stage": stress,
+            }
+        strategy, source, timeframe, pattern, alignment, price_bucket, expiry_bucket = key
+        hold = net(validation, "hold", "entry")
+        groups.append({
+            "strategy": strategy, "source": source, "timeframe_minutes": timeframe,
+            "pattern": pattern, "alignment": alignment, "entry_price_band": price_bucket,
+            "time_to_close_band": expiry_bucket,
+            "events": len(samples), "training_events": len(train),
+            "validation_events": len(validation),
+            "training_hold_net_after_entry_fees": round(
+                sum(item["hold"] for item in train), 4),
+            "validation_hold": hold,
+            "validation_quick_exit": net(validation, "quick", "exit"),
+            "validation_trailing_exit": net(validation, "trailing", "exit"),
+            "chronological_holdout_positive_after_cost_stress": (
+                hold["samples"] >= 10 and hold["net_after_fees_and_slippage"] > 0
+            ),
+        })
+    groups.sort(key=lambda item: (
+        not item["chronological_holdout_positive_after_cost_stress"],
+        -item["validation_hold"]["net_after_fees_and_slippage"],
+        -item["validation_events"], item["strategy"], item["pattern"],
+    ))
+    return {
+        "method": "officially settled candle shadow entries; first event per strategy/pattern/band; 70/30 chronological split; entry fee included; 1c adverse slippage stress",
+        "groups": groups[:40],
+        "groups_evaluated": len(groups),
+        "profitable_holdout_groups": sum(
+            item["chronological_holdout_positive_after_cost_stress"] for item in groups
+        ),
+        "minimum_holdout_events_for_profit_flag": 10,
+    }
+
+
 def shadow_research_report(conn: sqlite3.Connection) -> dict:
     """Report raw and event-deduplicated counterfactual performance.
 
@@ -176,7 +308,7 @@ def shadow_research_report(conn: sqlite3.Connection) -> dict:
     rows = conn.execute(
         "SELECT t.id,t.strategy,t.ticker,t.side,t.entry_price,t.entry_fee,t.hold_pnl,"
         "t.quick_exit_pnl,t.trailing_exit_pnl,t.market_result,t.signal_bucket,t.created_at,"
-        "t.market_close_time,COALESCE(NULLIF(m.event_ticker,''),t.ticker) event_key,"
+        "t.market_close_time,t.market_context_json,COALESCE(NULLIF(m.event_ticker,''),t.ticker) event_key,"
         "COALESCE(NULLIF(s.category,''),NULLIF(sr.category,''),'unknown') category "
         "FROM bot_shadow_trades t LEFT JOIN markets m ON m.ticker=t.ticker "
         "LEFT JOIN bot_market_scan_state s ON s.ticker=t.ticker "
@@ -188,7 +320,8 @@ def shadow_research_report(conn: sqlite3.Connection) -> dict:
     if not rows:
         return {"raw_observations": 0, "deduplicated_events": 0,
                 "raw_hold_net": 0.0, "deduplicated_hold_net": 0.0,
-                "market_implied_brier": None, "strategies": []}
+                "market_implied_brier": None, "strategies": [],
+                "candlestick_pattern_backtest": _candlestick_pattern_backtest([])}
 
     raw_net = sum(float(row["hold_pnl"]) for row in rows)
     event_first: dict[str, object] = {}
@@ -288,6 +421,7 @@ def shadow_research_report(conn: sqlite3.Connection) -> dict:
         "market_implied_brier": summarize(list(event_first.values()))["market_implied_brier"],
         "strategies": strategy_report,
         "market_specific_shadow": market_report,
+        "candlestick_pattern_backtest": _candlestick_pattern_backtest(rows),
         "expiry_convergence_backtest": {
             "source": "settled expiry_convergence shadow rows; first row per event",
             "execution_cost_note": "reported P/L includes recorded entry taker fees; stress adds 1 cent per contract at entry; historical depth beyond top quote is unavailable",

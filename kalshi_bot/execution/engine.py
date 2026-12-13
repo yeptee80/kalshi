@@ -43,8 +43,9 @@ from kalshi_bot.execution import settle
 from kalshi_bot.execution.decision_review import review_candidate
 from kalshi_bot import storage
 from kalshi_bot.execution.intelligence import (
-    extract_market_features, market_feature_report, market_supports_learning_observation,
-    predict_yes, record_feature_sample, resolve_feature_sample,
+    FEATURE_NAMES, extract_market_features, market_feature_report,
+    market_supports_learning_observation, predict_yes, record_feature_sample,
+    resolve_feature_sample,
     training_samples_from_database, MODEL_MIN_SAMPLES,
 )
 from kalshi_bot.execution.shadow import (
@@ -56,7 +57,9 @@ from kalshi_bot.execution.shadow import (
 from kalshi_bot.execution.util import (
     Book,
     market_accepts_entries,
+    market_close_time,
     now_iso,
+    parse_market_datetime,
     parse_orderbook,
     today_utc,
 )
@@ -335,6 +338,14 @@ def _historical_crypto_candles(conn: sqlite3.Connection, asset: str | None,
             "sources": sorted(sources),
         })
     return out
+
+
+def _market_remaining_minutes(market: dict, observed_at: float) -> float | None:
+    close_at = parse_market_datetime(market_close_time(market))
+    if close_at is None:
+        return None
+    now = dt.datetime.fromtimestamp(float(observed_at), dt.UTC)
+    return max(0.0, (close_at - now).total_seconds() / 60.0)
 
 
 def _contract_threshold(market: dict) -> float | None:
@@ -1549,6 +1560,7 @@ class ExecutionEngine:
             features = extract_market_features(
                 book, recent_candles, observed_at=now.timestamp(), spot=spot,
                 market_volume=volume, threshold=_contract_threshold(market),
+                remaining_minutes=_market_remaining_minutes(market, now.timestamp()),
                 underlying_candles=underlying_candles,
                 underlying_candle_report=underlying_report,
                 category=str(market.get("_paper_category") or market.get("category") or "unknown"),
@@ -1967,6 +1979,7 @@ class ExecutionEngine:
             features = extract_market_features(
                 book, recent_candles, observed_at=now.timestamp(), spot=spot,
                 market_volume=volume, threshold=threshold,
+                remaining_minutes=_market_remaining_minutes(market, now.timestamp()),
                 underlying_candles=underlying_candles,
                 underlying_candle_report=underlying_candle_report,
                 category=str(market.get("_paper_category") or market.get("category") or "unknown"),
@@ -2700,6 +2713,26 @@ class ExecutionEngine:
             diagnostics["adaptive_model"]["sample_count"], training_status.get("status", "unknown"),
             diagnostics["adaptive_model"]["validation_brier"],
         )
+        model_feature_names = active_model.get("feature_names") or FEATURE_NAMES
+        model_weights = active_model.get("weights") or []
+        candle_feature_names = {
+            "candle_bullish_score", "candle_bearish_score", "candle_rsi_14",
+            "candle_macd_histogram", "candle_ma_trend_strength",
+            "candle_support_distance", "candle_resistance_distance", "candle_volume_ratio",
+            "candle_atr_pct", "candle_adx_14", "candle_bollinger_position",
+            "spot_candle_bullish_score", "spot_candle_bearish_score", "spot_rsi_14",
+            "spot_macd_histogram", "spot_ma_trend_strength", "spot_candle_atr_pct",
+            "spot_candle_adx_14", "spot_candle_bollinger_position",
+            "spot_threshold_distance_pct", "time_to_close_log_minutes",
+        }
+        candle_model_weights = {
+            name: round(float(model_weights[index]), 6)
+            for index, name in enumerate(model_feature_names)
+            if index < len(model_weights) and name in candle_feature_names
+        }
+        log.info("CANDLE PROBABILITY MODEL validated=%s validation_brier=%s feature_weights=%s",
+                 bool(active_model.get("validated")),
+                 active_model.get("validation_brier"), candle_model_weights)
         log.info(
             "CANDLE ANALYSIS market_series=%d underlying_series=%d coverage=%s patterns=%s "
             "resolved_pattern_learning=%s",
@@ -2709,6 +2742,11 @@ class ExecutionEngine:
              if key not in ("market_series", "underlying_series")},
             dict(candlestick_pattern_counts),
             feature_coverage.get("candlestick_learning", {}),
+        )
+        log.info(
+            "CANDLE SHADOW BACKTEST %s",
+            json.dumps(shadow_research.get("candlestick_pattern_backtest", {}),
+                       sort_keys=True, separators=(",", ":")),
         )
         log.info("UNDERLYING CANDLE ANALYSIS by_asset=%s", underlying_asset_reports)
         state.set_status(self.conn, "shadow_strategy_performance", json.dumps(shadow_performance(self.conn), sort_keys=True))

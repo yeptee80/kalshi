@@ -177,3 +177,43 @@ async def test_shadow_only_market_is_resolved_without_a_real_position(tmp_path):
     assert row["status"] == "settled"
     assert row["hold_pnl"] > 0
     conn.close()
+
+
+
+def test_candlestick_shadow_backtest_uses_official_settlements_and_early_price_band(tmp_path):
+    conn = state.connect(tmp_path / "candle-shadow-backtest.db")
+    base = dt.datetime(2026, 11, 1, tzinfo=dt.UTC)
+    context = {
+        "candlestick_context": {
+            "market": {"by_timeframe": {
+                "1": {"patterns": ["bullish_engulfing"]},
+            }},
+            "underlying": {},
+        },
+        "candle_bullish_score": 0.9,
+    }
+    for i in range(40):
+        ticker = f"KXCANDLE-BT-{i}"
+        opened = base + dt.timedelta(minutes=i)
+        signal = Signal(ticker, "yes", 1, 0.72, strategy="experiment_candlestick_reversal")
+        assert record_shadow_signal(
+            conn, signal, 0.60, observed_at=opened, market_context=context,
+        )
+        assert settle_shadow_trades(
+            conn, ticker, "yes", market_close_time=(opened + dt.timedelta(minutes=5)).isoformat(),
+        ) == 1
+
+    report = shadow_research_report(conn)
+    candle_bt = report["candlestick_pattern_backtest"]
+    group = next(
+        item for item in candle_bt["groups"]
+        if item["pattern"] == "bullish_engulfing"
+        and item["entry_price_band"] == "50_to_80c"
+        and item["alignment"] == "aligned"
+    )
+    assert candle_bt["profitable_holdout_groups"] >= 1
+    assert group["events"] == 40
+    assert group["validation_events"] == 12
+    assert group["validation_hold"]["net_after_fees_and_slippage"] > 0
+    assert group["chronological_holdout_positive_after_cost_stress"] is True
+    conn.close()

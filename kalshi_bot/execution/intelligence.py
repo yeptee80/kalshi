@@ -28,7 +28,7 @@ FEATURE_NAMES = ("mid", "spread", "depth_imbalance", "microprice_delta",
                  "spot_macd_histogram", "spot_ma_trend_strength",
                  "candle_atr_pct", "candle_adx_14", "candle_bollinger_position",
                  "spot_candle_atr_pct", "spot_candle_adx_14",
-                 "spot_candle_bollinger_position")
+                 "spot_candle_bollinger_position", "time_to_close_log_minutes")
 MODEL_MIN_SAMPLES = 100
 MODEL_MIN_VALIDATION = 20
 RIVER_MIN_SAMPLES = 200
@@ -47,6 +47,26 @@ def market_supports_learning_observation(market: dict) -> bool:
 
 def _clamp(value: float, low: float, high: float) -> float:
     return min(high, max(low, value))
+
+
+def _historical_time_to_close_log(observed_at, close_at) -> float | None:
+    """Rebuild scheduled time remaining from metadata known before settlement."""
+    if not observed_at or not close_at:
+        return None
+    try:
+        def parse(value):
+            if isinstance(value, (int, float)):
+                return datetime.fromtimestamp(float(value), UTC)
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+        observed = parse(observed_at)
+        close = parse(close_at)
+        minutes = (close - observed).total_seconds() / 60.0
+        if not math.isfinite(minutes) or minutes < 0:
+            return None
+        return math.log1p(minutes)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 def early_spot_momentum(rows: list[dict], observed_at: float) -> dict:
@@ -72,6 +92,7 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
                             underlying_candle_report: dict | None = None,
                             candle_interval_minutes: int = 1,
                             underlying_interval_minutes: int = 1,
+                            remaining_minutes: float | None = None,
                             category: str = "unknown") -> dict[str, Any]:
     """Derive bounded book/candle features and an explicit data-quality result."""
     bid, ask = book.best_bid, book.best_ask
@@ -101,6 +122,13 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
             reversal = 0.0
     candle_age = (max(0.0, observed_at - float(candles[-1].get("end_ts", 0)))
                   if candles else None)
+    time_to_close_log = None
+    try:
+        remaining = float(remaining_minutes) if remaining_minutes is not None else None
+        if remaining is not None and math.isfinite(remaining):
+            time_to_close_log = math.log1p(max(0.0, remaining))
+    except (TypeError, ValueError, OverflowError):
+        pass
     periods = []
     for row in candles:
         try:
@@ -166,6 +194,7 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
         "spot_candle_atr_pct": underlying_report["atr_pct"],
         "spot_candle_adx_14": underlying_report["adx_14"],
         "spot_candle_bollinger_position": (underlying_report.get("bollinger") or {}).get("position"),
+        "time_to_close_log_minutes": time_to_close_log,
     }
     return {
         **values,
@@ -264,7 +293,8 @@ def _vector(payload: str | dict) -> list[float]:
                 "spot_ma_trend_strength": 0.0, "candle_atr_pct": 0.0,
                 "candle_adx_14": 0.0, "candle_bollinger_position": 0.5,
                 "spot_candle_atr_pct": 0.0, "spot_candle_adx_14": 0.0,
-                "spot_candle_bollinger_position": 0.5}
+                "spot_candle_bollinger_position": 0.5,
+                "time_to_close_log_minutes": 0.0}
     out = []
     for key in FEATURE_NAMES:
         value = row.get(key)
@@ -474,11 +504,16 @@ def train_candidate(samples: list[tuple[str, str, str]], active: dict | None = N
     train = [(row[3], row[4]) for row in train_rows]
     validation = [(row[3], row[4]) for row in validation_rows]
     compact_features = (
-        "mid", "spread", "depth_imbalance", "strategy_probability", "momentum_3",
-        "realized_volatility", "spot_threshold_distance_pct", "candle_rsi_14",
-        "candle_macd_histogram", "candle_atr_pct", "candle_adx_14",
-        "candle_bollinger_position", "spot_candle_atr_pct",
-        "spot_candle_adx_14", "spot_candle_bollinger_position",
+        "mid", "spread", "depth_imbalance", "strategy_probability",
+        "momentum_3", "momentum_10", "realized_volatility", "reversal",
+        "volume_log", "spot_threshold_distance_pct", "time_to_close_log_minutes",
+        "candle_bullish_score", "candle_bearish_score", "candle_rsi_14",
+        "candle_macd_histogram", "candle_ma_trend_strength",
+        "candle_support_distance", "candle_resistance_distance", "candle_volume_ratio",
+        "spot_candle_bullish_score", "spot_candle_bearish_score",
+        "spot_rsi_14", "spot_macd_histogram", "spot_ma_trend_strength",
+        "candle_atr_pct", "candle_adx_14", "candle_bollinger_position",
+        "spot_candle_atr_pct", "spot_candle_adx_14", "spot_candle_bollinger_position",
     )
     candidates = []
     for name, feature_names in (("full_logistic", FEATURE_NAMES),
@@ -566,17 +601,19 @@ def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, 
     samples = []
     seen = set()
     try:
-        event_groups = {
-            str(row["ticker"]): str(row["event_ticker"])
+        market_metadata = {
+            str(row["ticker"]): {
+                "event_ticker": str(row["event_ticker"] or ""),
+                "close_time": row["close_time"] or row["expiration_time"],
+            }
             for row in conn.execute(
-                "SELECT ticker,event_ticker FROM markets "
-                "WHERE event_ticker IS NOT NULL AND event_ticker<>''"
+                "SELECT ticker,event_ticker,close_time,expiration_time FROM markets"
             ).fetchall()
         }
     except sqlite3.OperationalError:
-        event_groups = {}
+        market_metadata = {}
     rows = conn.execute(
-        "SELECT ticker,resolved_at,features_json,result FROM bot_market_feature_samples "
+        "SELECT ticker,observed_at,resolved_at,features_json,result FROM bot_market_feature_samples "
         "ORDER BY observed_at,ticker"
     ).fetchall()
     for row in rows:
@@ -585,6 +622,10 @@ def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, 
             continue
         try:
             features = json.loads(row["features_json"])
+            market = market_metadata.get(ticker, {})
+            features["time_to_close_log_minutes"] = _historical_time_to_close_log(
+                row["observed_at"], market.get("close_time"),
+            )
             features["__result"] = row["result"]
             samples.append((ticker, row["resolved_at"], json.dumps(features)))
             # Only a valid, resolved feature observation owns this ticker.
@@ -613,6 +654,9 @@ def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, 
                 continue
             features = {name: None for name in FEATURE_NAMES}
             features["mid"] = yes_mid
+            features["time_to_close_log_minutes"] = _historical_time_to_close_log(
+                row["ts"], market_metadata.get(ticker, {}).get("close_time"),
+            )
             features["__result"] = str(row["result"])
             samples.append((ticker, str(row["ts"] or ""), json.dumps(features)))
             seen.add(ticker)
@@ -640,6 +684,9 @@ def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, 
         try:
             features = {name: None for name in FEATURE_NAMES}
             features["strategy_probability"] = float(row["fair_value"])
+            features["time_to_close_log_minutes"] = _historical_time_to_close_log(
+                signal_at, close_at,
+            )
             features["__result"] = str(row["result"]).lower()
             samples.append((ticker, str(close_at), json.dumps(features)))
             seen.add(ticker)
@@ -698,6 +745,9 @@ def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, 
                 pass
             features["mid"] = yes_price
             features["strategy_probability"] = fair_value
+            features["time_to_close_log_minutes"] = _historical_time_to_close_log(
+                created_at, close_at,
+            )
             features["__result"] = result
             samples.append((ticker, str(close_at), json.dumps(features)))
             seen.add(ticker)
@@ -707,7 +757,9 @@ def training_samples_from_database(conn: sqlite3.Connection) -> list[tuple[str, 
     for ticker, resolved_at, raw in samples:
         try:
             payload = json.loads(raw)
-            event_ticker = payload.get("__event_ticker") or event_groups.get(ticker)
+            event_ticker = payload.get("__event_ticker") or (
+                market_metadata.get(ticker, {}).get("event_ticker")
+            )
             if event_ticker:
                 payload["__event_ticker"] = str(event_ticker)
             enriched.append((ticker, resolved_at, json.dumps(payload, sort_keys=True)))

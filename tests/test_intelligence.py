@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import asyncio
+import math
 
 from kalshi_bot.execution import state
 from kalshi_bot.execution.intelligence import (
@@ -18,7 +19,10 @@ def test_book_features_detect_quality_pressure_and_trend():
         "no_dollars": [["0.50", "2"], ["0.49", "1"]],
     }})
     candles = [{"end_ts": 900 + i * 60, "close": 0.40 + i * 0.01} for i in range(5)]
-    features = extract_market_features(book, candles, observed_at=1200, spot=65000)
+    features = extract_market_features(
+        book, candles, observed_at=1200, spot=65000, remaining_minutes=60,
+    )
+    assert features["time_to_close_log_minutes"] == math.log1p(60)
     assert features["quality"] == "reliable"
     assert features["entry_allowed"] is True
     assert features["depth_imbalance"] > 0
@@ -250,7 +254,12 @@ def test_model_activates_only_after_chronological_validation_and_predicts():
             "mid": mid, "spread": 0.02, "depth_imbalance": (mid - 0.5),
             "microprice_delta": 0.0, "momentum_3": mid - 0.5,
             "momentum_10": mid - 0.5, "realized_volatility": 0.01,
-            "reversal": 0.0, "__result": "yes" if mid >= 0.5 else "no",
+            "reversal": 0.0, "time_to_close_log_minutes": math.log1p(15),
+            "candle_bullish_score": 1.0 if mid >= 0.5 else 0.0,
+            "candle_bearish_score": 0.0 if mid >= 0.5 else 1.0,
+            "candle_ma_trend_strength": mid - 0.5,
+            "candle_volume_ratio": 1.0 + abs(mid - 0.5),
+            "__result": "yes" if mid >= 0.5 else "no",
         }
         samples.append((f"KX-{i}", f"2026-12-{1 + i // 24:02d}T{i % 24:02d}:00:00+00:00", json.dumps(features)))
     result = train_candidate(samples)
@@ -258,6 +267,10 @@ def test_model_activates_only_after_chronological_validation_and_predicts():
     model = result["candidate"]
     assert model["validation_count"] >= 20
     assert model["validation_brier"] < model["baseline_brier"]
+    assert {
+        "candle_bullish_score", "candle_bearish_score", "candle_ma_trend_strength",
+        "candle_volume_ratio", "time_to_close_log_minutes",
+    }.issubset(set(model["feature_names"]))
     assert predict_yes(model, {key: value for key, value in json.loads(samples[-1][2]).items() if key != "__result"}) > 0.5
     replay = train_candidate(samples, model)
     assert replay["status"] == "insufficient_fresh_validation"
@@ -411,3 +424,25 @@ def test_models_use_event_grouped_holdout_and_keep_river_in_shadow():
     assert result["river_shadow"]["status"] in {"shadow_only", "shadow_pass"}
     assert result["river_shadow"]["validation_count"] == result["fresh_validation_count"]
     assert result["challengers"]
+
+
+
+def test_verified_feature_sample_backfills_time_to_close_without_future_leakage(tmp_path):
+    from kalshi_bot.data.collector import upsert_market
+
+    conn = state.connect(tmp_path / "feature-time-to-close.db")
+    ticker = "KXTIMEFEATURE"
+    upsert_market(conn, {
+        "ticker": ticker, "status": "settled", "result": "yes",
+        "close_time": "2026-12-02T12:00:00+00:00",
+    }, "KXTIME")
+    record_feature_sample(
+        conn, ticker,
+        {"observation_allowed": True, "observed_at": 0.0, "mid": 0.62},
+        "2026-12-02T11:00:00+00:00",
+    )
+    assert resolve_feature_sample(conn, ticker, "yes", "2026-12-02T12:00:00+00:00")
+    samples = training_samples_from_database(conn)
+    features = json.loads(next(raw for sample_ticker, _, raw in samples if sample_ticker == ticker))
+    assert features["time_to_close_log_minutes"] == math.log1p(60)
+    conn.close()
