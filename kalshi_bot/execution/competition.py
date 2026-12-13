@@ -259,16 +259,23 @@ def _review_sized_lot(engine: str, requested: float, cap: int,
     scaler = (_original_risk_adjusted_contract_count
               if engine == ORIGINAL_PROTECTED_BENCHMARK
               else _risk_adjusted_contract_count)
-    fallback = review_candidate(**review_options, requested_contracts=max(1, cap))
-    for contracts in range(cap, 0, -1):
-        review = (fallback if contracts == cap else
+    requested_count = max(0, int(requested))
+    max_contracts = min(max(0, int(cap)), requested_count)
+    fallback = review_candidate(**review_options,
+                                requested_contracts=max(1, max_contracts))
+    for contracts in range(max_contracts, 0, -1):
+        review = (fallback if contracts == max_contracts else
                   review_candidate(**review_options, requested_contracts=contracts))
         price = review["executable_entry_price"]
         if not review["allowed"] or price is None:
             continue
         if price * contracts + taker_fee(price, contracts) > budget + 1e-9:
             continue
-        if contracts <= scaler(requested, price,
+        # Apply the scaler to the lot actually being tested. Passing the
+        # original signal size made the Original one-contract exception
+        # unreachable whenever a large high-price signal failed the 10%
+        # reward/risk floor, so qualified small lots were rounded to zero.
+        if contracts <= scaler(contracts, price,
                                review["conservative_net_per_contract"], visible_contracts):
             return contracts, review
     return 0, fallback

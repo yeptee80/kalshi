@@ -318,6 +318,26 @@ def test_original_sizing_never_increases_and_keeps_only_positive_one_contract_si
     assert _original_risk_adjusted_contract_count(25, 0.93, 0.05, 100) == 0
     assert _original_risk_adjusted_contract_count(25, 0.40, 0.06, 100) < 25
 
+def test_original_sizer_falls_back_to_one_qualified_high_price_contract():
+    from kalshi_bot.execution.decision_review import review_candidate
+
+    book = Book(bids=[(0.08, 25)], asks=[(0.10, 25)])
+    options = dict(
+        side="no", strategy_yes_probability=0.012, model_yes_probability=0.02,
+        book=book, minimum_net_edge=0.005,
+        require_validated_model_for_expensive_contract=True,
+        require_validated_model_for_high_confidence=True,
+    )
+    one_contract = review_candidate(**options, requested_contracts=1)
+    assert one_contract["allowed"]
+    assert 0 < one_contract["conservative_net_per_contract"] / one_contract["executable_entry_price"] < 0.10
+
+    count, review = _review_sized_lot(
+        "original_champion", 25, 25, 25, 25.0, options,
+    )
+    assert count == 1
+    assert review["allowed"]
+
 
 @pytest.mark.parametrize("engine", ["original_champion", "champion_copy_b", "technical_quant"])
 @pytest.mark.parametrize("side", ["yes", "no"])
