@@ -43,6 +43,11 @@ ENGINES = (
 # but exclude it from scans, entry decisions, learning work, and rankings.
 ACTIVE_ENGINES = tuple(engine for engine in ENGINES
                        if engine != "adaptive_intelligence")
+# Production retirement is reversible: engine accounts and all historical
+# observations remain in the database; only these four receive new entries.
+PRODUCTION_ACTIVE_ENGINES = (
+    "original_champion", "champion_copy_a", "champion_copy_b", "technical_quant",
+)
 CHAMPION_COPY_LIMITS = {
     "champion_copy_a": {"per_trade_dollars": 25.0, "aggregate_dollars": 100.0,
                         "max_open_positions": 4},
@@ -551,8 +556,16 @@ def _experiment_exit_missing(conn: sqlite3.Connection, row_id: int, name: str) -
 class CompetitionArena:
     """Independent, isolated paper traders; no exchange orders are sent here."""
 
-    def __init__(self, conn: sqlite3.Connection, *, experiment_report_interval: float = 0.0):
+    def __init__(self, conn: sqlite3.Connection, *, experiment_report_interval: float = 0.0,
+                 active_engines: tuple[str, ...] = ACTIVE_ENGINES):
         self.conn = conn
+        # Only known, non-retired engines may receive new work. All seven
+        # accounts remain available to the official settlement worker.
+        self.active_engines = tuple(dict.fromkeys(
+            engine for engine in active_engines if engine in ACTIVE_ENGINES
+        ))
+        self.retired_engines = tuple(engine for engine in ENGINES
+                                     if engine not in self.active_engines)
         # Reporting is read-only; never cache admission, risk, or settlement decisions.
         self._experiment_report_interval = max(0.0, experiment_report_interval)
         self._experiment_report_cache: tuple[float, dict] | None = None
@@ -576,7 +589,9 @@ class CompetitionArena:
             )
         self.conn.commit()
 
-    def open_tickers(self, engine_names: tuple[str, ...] = ACTIVE_ENGINES) -> set[str]:
+    def open_tickers(self, engine_names: tuple[str, ...] | None = None) -> set[str]:
+        if engine_names is None:
+            engine_names = self.active_engines
         if not engine_names:
             return set()
         return {str(row[0]) for row in self.conn.execute(
@@ -588,7 +603,7 @@ class CompetitionArena:
     def monitor_quote(self, ticker: str, book: Book) -> int:
         """Apply the competition exit rule to one shared 2-second quote."""
         return self._mark_and_close(
-            [], {ticker: book}, ACTIVE_ENGINES, ticker_filter=ticker,
+            [], {ticker: book}, self.active_engines, ticker_filter=ticker,
         )["closed"]
 
     async def settle_expired(self, client, *, max_positions: int = 5) -> dict:
@@ -2603,7 +2618,7 @@ class CompetitionArena:
             include_audits: bool = True) -> dict:
         """Mark existing positions, then simulate bounded, fee-aware new entries."""
         self._learning_decision_effects = {}
-        engine_names = tuple(engine for engine in engine_names if engine in ACTIVE_ENGINES)
+        engine_names = tuple(engine for engine in engine_names if engine in self.active_engines)
         closed = self._mark_and_close(states, books, engine_names)
         self._update_experiments(states, books, engine_names)
         self._refresh_daily_baselines(books, engine_names)
@@ -2613,7 +2628,7 @@ class CompetitionArena:
             sets.setdefault(engine, [])
         # Master evaluates an independent union, but only validated strategies
         # can receive capital. At startup the correct action is to wait.
-        if not sets["master_brain"]:
+        if "master_brain" in engine_names and not sets["master_brain"]:
             names = sorted({name for values in sets.values() for strategy in values
                             for name in (strategy.name,)})
             sets["master_brain"] = [STRATEGIES[name]() for name in names if name in STRATEGIES]
@@ -2637,7 +2652,7 @@ class CompetitionArena:
                             "candlestick_effects": Counter(),
                             "unfiltered_shadow_signals": 0,
                             "unfiltered_shadow_executable": 0,
-                            "unfiltered_shadow_blocked": 0} for engine in ACTIVE_ENGINES}
+                            "unfiltered_shadow_blocked": 0} for engine in self.active_engines}
         entry_time = dt.datetime.now(dt.UTC)
         for engine in engine_names:
             if engine != "master_brain":
@@ -3053,30 +3068,36 @@ class CompetitionArena:
         if "champion_copy_b" in engine_names and len(engine_names) > 1:
             log.info("COPY B LOSS AUDIT %s", json.dumps(
                 self._copy_b_loss_audit(), sort_keys=True, separators=(",", ":")))
-        retired_account = self.conn.execute(
-            "SELECT cash,realized_net,fees_paid FROM bot_competition_accounts "
-            "WHERE engine='adaptive_intelligence'"
-        ).fetchone()
-        retired_trades = self.conn.execute(
-            "SELECT COUNT(*),SUM(status='closed'),SUM(status='open') "
-            "FROM bot_competition_trades WHERE engine='adaptive_intelligence'"
-        ).fetchone()
-        retired_strategies = [str(row[0]) for row in self.conn.execute(
-            "SELECT DISTINCT strategy FROM bot_competition_trades "
-            "WHERE engine='adaptive_intelligence' ORDER BY strategy"
-        )]
+        retired_reports = {}
+        for retired in self.retired_engines:
+            retired_account = self.conn.execute(
+                "SELECT cash,realized_net,fees_paid FROM bot_competition_accounts "
+                "WHERE engine=?", (retired,),
+            ).fetchone()
+            retired_trades = self.conn.execute(
+                "SELECT COUNT(*),SUM(status='closed'),SUM(status='open') "
+                "FROM bot_competition_trades WHERE engine=?", (retired,),
+            ).fetchone()
+            retired_strategies = [str(row[0]) for row in self.conn.execute(
+                "SELECT DISTINCT strategy FROM bot_competition_trades "
+                "WHERE engine=? ORDER BY strategy", (retired,),
+            )]
+            retired_reports[retired] = {
+                "status": "settlement_only",
+                "cash": float(retired_account[0]) if retired_account else None,
+                "realized_net": float(retired_account[1]) if retired_account else None,
+                "fees_paid": float(retired_account[2]) if retired_account else None,
+                "trade_rows": int(retired_trades[0] or 0),
+                "closed_positions": int(retired_trades[1] or 0),
+                "open_positions": int(retired_trades[2] or 0),
+                "archived_strategies": retired_strategies,
+            }
         return {"status": "running", "paper_only": True, "closed": closed["closed"],
-                "retired_engines": {"adaptive_intelligence": {
-                    "status": "settlement_only",
-                    "cash": float(retired_account[0]) if retired_account else None,
-                    "realized_net": float(retired_account[1]) if retired_account else None,
-                    "fees_paid": float(retired_account[2]) if retired_account else None,
-                    "trade_rows": int(retired_trades[0] or 0),
-                    "closed_positions": int(retired_trades[1] or 0),
-                    "open_positions": int(retired_trades[2] or 0),
-                    "archived_strategies": retired_strategies}},
+                "retired_engines": retired_reports,
                 "master_validated_strategies": sorted(approved_master),
-                "master_status": "active" if approved_master else "research_hold_insufficient_validation",
+                "master_status": ("retired_settlement_only" if "master_brain" not in self.active_engines
+                                  else "active" if approved_master
+                                  else "research_hold_insufficient_validation"),
                 "master_validation_audit": master_validation_audit,
                 "master_source_validation_audit": master_source_validation_audit,
                 "engines": {name: {**item,
@@ -3090,7 +3111,7 @@ class CompetitionArena:
 
     def leaderboard(self, books: dict[str, Book], shared_feed: dict | None = None) -> dict:
         report = {}
-        for engine in ACTIVE_ENGINES:
+        for engine in self.active_engines:
             equity, exposure, mark = self._equity(engine, books)
             account = self.conn.execute(
                 "SELECT starting_cash,realized_net,fees_paid,high_water_equity "

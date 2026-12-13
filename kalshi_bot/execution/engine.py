@@ -34,7 +34,9 @@ from kalshi_bot.data.store import decode_market_payload, dollars
 from kalshi_bot.execution import state
 from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
 from kalshi_bot.execution.audit import trade_outcome_audit
-from kalshi_bot.execution.competition import CompetitionArena, _market_domain
+from kalshi_bot.execution.competition import (
+    ACTIVE_ENGINES, PRODUCTION_ACTIVE_ENGINES, CompetitionArena, _market_domain,
+)
 from kalshi_bot.execution.paper import PaperExecutor
 from kalshi_bot.execution.risk import RiskManager
 from kalshi_bot.execution import settle
@@ -332,6 +334,7 @@ class ExecutionEngine:
         conn: sqlite3.Connection | None = None,
         interval: float = 60.0,
         bankroll: float = 1000.0,
+        active_competition_engines: tuple[str, ...] = ACTIVE_ENGINES,
     ):
         if mode != "paper":
             raise RuntimeError(
@@ -359,7 +362,12 @@ class ExecutionEngine:
         self.client = client
         self.executor = executor
         self.conn = conn if conn is not None else state.connect()
-        self.competition = CompetitionArena(self.conn, experiment_report_interval=300.0)
+        self.competition = CompetitionArena(
+            self.conn, experiment_report_interval=300.0,
+            active_engines=active_competition_engines,
+        )
+        self.active_competition_engines = self.competition.active_engines
+        self.retired_competition_engines = self.competition.retired_engines
         self.interval = interval
         self.storage_monitor = storage.StorageMonitor(DB_PATH)
         self.discovery = IncrementalMarketDiscovery(
@@ -453,9 +461,17 @@ class ExecutionEngine:
         copy_b_scan_task = asyncio.create_task(
             self._champion_copy_b_scan_loop(), name="champion-copy-b-fast-scan",
         )
-        aggressive_scan_task = asyncio.create_task(
-            self._aggressive_champion_scan_loop(), name="aggressive-champion-fast-scan",
+        aggressive_scan_task = (
+            asyncio.create_task(self._aggressive_champion_scan_loop(),
+                                name="aggressive-champion-fast-scan")
+            if "aggressive_champion" in self.active_competition_engines else None
         )
+        state.set_status(self.conn, "competition_active_engines",
+                         json.dumps(self.active_competition_engines))
+        state.set_status(self.conn, "competition_retired_engines",
+                         json.dumps(self.retired_competition_engines))
+        log.info("PAPER COMPETITION ROSTER active=%s retired_settlement_only=%s",
+                 self.active_competition_engines, self.retired_competition_engines)
         original_coverage_task = asyncio.create_task(
             self._original_coverage_scan_loop(), name="original-coverage-scan",
         )
@@ -488,11 +504,13 @@ class ExecutionEngine:
         finally:
             for task in (discovery_task, monitor_task, copy_b_scan_task, aggressive_scan_task,
                          original_coverage_task, learning_task, settlement_task, storage_task):
-                task.cancel()
+                if task is not None:
+                    task.cancel()
             for task in (discovery_task, monitor_task, copy_b_scan_task, aggressive_scan_task,
                          original_coverage_task, learning_task, settlement_task, storage_task):
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                if task is not None:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
             state.set_status(
                 self.conn, "engine_running", "false"
             )
@@ -1272,6 +1290,8 @@ class ExecutionEngine:
 
     async def _scan_competition_engine_once(self, engine_name: str) -> int:
         """Refresh a small rotating quote set and evaluate one isolated bot."""
+        if engine_name not in self.active_competition_engines:
+            return 0
         original = engine_name == "original_champion"
         aggressive = engine_name == "aggressive_champion"
         if original:
@@ -2331,9 +2351,7 @@ class ExecutionEngine:
         competition_scores = competition_report.get("leaderboard", {})
         competition_activity = competition_report.get("engines", {})
         compact_competition = {}
-        for engine_name in ("original_champion", "champion_copy_a", "champion_copy_b",
-                            "technical_quant", "master_brain",
-                            "aggressive_champion"):
+        for engine_name in competition_scores:
             score = competition_scores.get(engine_name, {})
             activity = competition_activity.get(engine_name, {})
             compact_competition[engine_name] = {
@@ -2772,6 +2790,7 @@ def build(
         conn=conn,
         interval=args.interval,
         bankroll=args.bankroll,
+        active_competition_engines=PRODUCTION_ACTIVE_ENGINES,
     )
 
 
