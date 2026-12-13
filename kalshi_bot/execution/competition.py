@@ -972,25 +972,45 @@ class CompetitionArena:
     def _unified_shadow_calibration(self, strategy, event, probability):
         """Promote pooled corrections only on resolved, fee-aware holdout evidence."""
         rows = self.conn.execute(
-            "WITH ranked AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY "
-            "COALESCE(NULLIF(event_ticker,''),ticker) ORDER BY created_at,id) rn "
+            "WITH verified AS (SELECT COALESCE(NULLIF(event_ticker,''),ticker) event_key,"
+            "created_at observed_at,resolved_at,raw_fair_value_yes fair,market_result result,"
+            "side,entry_fill_price fill,entry_fee fee,hold_net net,engine,'shadow' source,id "
             "FROM bot_competition_experiments WHERE engine IN "
             "('original_champion','champion_copy_a','champion_copy_b','technical_quant') "
             "AND strategy=? AND status='settled' AND market_result IN ('yes','no') "
-            "AND raw_fair_value_yes IS NOT NULL AND entry_fill_price IS NOT NULL "
-            "AND entry_fee IS NOT NULL AND hold_net IS NOT NULL AND resolved_at IS NOT NULL) "
-            "SELECT COALESCE(NULLIF(event_ticker,''),ticker),created_at,resolved_at,"
-            "raw_fair_value_yes,market_result,side,entry_fill_price,entry_fee,hold_net,engine "
-            "FROM ranked WHERE rn=1 ORDER BY created_at DESC LIMIT ?",
-            (strategy, EXPERIMENT_CALIBRATION_LOOKBACK),
+            "AND raw_fair_value_yes IS NOT NULL AND resolved_at IS NOT NULL "
+            "UNION ALL SELECT COALESCE(NULLIF(t.event_ticker,''),t.ticker),t.opened_at,"
+            "MAX(t.closed_at,v.resolved_at),t.fair_value_yes,t.market_result,t.side,"
+            "NULL,NULL,NULL,t.engine,'completed',t.id "
+            "FROM bot_competition_trades t JOIN (SELECT ticker,market_result,MIN(resolved_at) resolved_at "
+            "FROM bot_competition_experiments WHERE status='settled' AND resolved_at IS NOT NULL "
+            "GROUP BY ticker,market_result) v ON v.ticker=t.ticker AND v.market_result=t.market_result "
+            "WHERE t.engine IN ('original_champion','champion_copy_a','champion_copy_b','technical_quant') "
+            "AND t.strategy=? AND t.status='closed' AND t.market_result IN ('yes','no') "
+            "AND t.fair_value_yes IS NOT NULL AND t.closed_at IS NOT NULL "
+            "UNION ALL SELECT COALESCE(NULLIF(m.event_ticker,''),d.ticker),d.created_at,"
+            "v.resolved_at,d.fair_value_yes,lower(m.result),d.side,NULL,NULL,NULL,d.engine,'rejected',d.id "
+            "FROM bot_competition_decisions d JOIN markets m ON m.ticker=d.ticker "
+            "JOIN (SELECT ticker,market_result,MIN(resolved_at) resolved_at FROM bot_competition_experiments "
+            "WHERE status='settled' AND resolved_at IS NOT NULL GROUP BY ticker,market_result) v "
+            "ON v.ticker=d.ticker AND v.market_result=lower(m.result) "
+            "WHERE d.engine IN ('original_champion','champion_copy_a','champion_copy_b','technical_quant') "
+            "AND d.strategy=? AND d.allowed=0 AND d.fair_value_yes IS NOT NULL "
+            "AND lower(m.result) IN ('yes','no')), ranked AS (SELECT *,ROW_NUMBER() OVER "
+            "(PARTITION BY event_key ORDER BY observed_at,source,engine,id) rn FROM verified "
+            "WHERE julianday(observed_at)<julianday(resolved_at)) "
+            "SELECT event_key,observed_at,resolved_at,fair,result,side,fill,fee,net,engine,source "
+            "FROM ranked WHERE rn=1 ORDER BY julianday(observed_at) DESC LIMIT ?",
+            (strategy, strategy, strategy, EXPERIMENT_CALIBRATION_LOOKBACK),
         ).fetchall()
         rows = sorted(rows, key=lambda r: (r[1], r[0]))
         split = len(rows) * 7 // 10
         holdout = rows[split:]
-        train = [r for r in rows[:split] if holdout and r[2] < holdout[0][1]]
+        train = [r for r in rows[:split] if holdout and dt.datetime.fromisoformat(r[2]) < dt.datetime.fromisoformat(holdout[0][1])]
         status = {"samples": len(rows), "validation_samples": len(holdout),
-                  "completed_trade_samples": 0, "rejected_opportunity_samples": 0,
-                  "verified_shadow_samples": len(rows),
+                  "completed_trade_samples": sum(r[10] == "completed" for r in rows),
+                  "rejected_opportunity_samples": sum(r[10] == "rejected" for r in rows),
+                  "verified_shadow_samples": sum(r[10] == "shadow" for r in rows),
                   "own_engine_samples": sum(r[9] == ORIGINAL_PROTECTED_BENCHMARK for r in rows),
                   "inherited_original_samples": 0, "active": False,
                   "candidate_status": "insufficient_chronological_samples",
@@ -1007,7 +1027,7 @@ class CompetitionArena:
                 p = max(0.01, min(0.99, float(r[3]) + delta))
                 brier += (p - (r[4] == "yes")) ** 2
                 side_p = p if r[5] == "yes" else 1 - p
-                if side_p - float(r[6]) - float(r[7]) >= 0.025:
+                if all(r[i] is not None for i in (6, 7, 8)) and side_p - float(r[6]) - float(r[7]) >= 0.025:
                     net += float(r[8])
             return brier / len(holdout), net
         frozen, base_net = score(0)
