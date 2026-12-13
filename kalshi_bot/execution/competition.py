@@ -1557,7 +1557,8 @@ class CompetitionArena:
         # Underlying bars exist before the contract opens. Use the already
         # validated probability model, not an invented momentum-to-probability
         # mapping. Both executable sides still pass the normal portfolio gates.
-        if engine == ORIGINAL_PROTECTED_BENCHMARK and use_learning:
+        if (engine == ORIGINAL_PROTECTED_BENCHMARK and use_learning
+                and self._loss_streak(engine, "early_underlying_momentum") < STRATEGY_LOSS_STREAK_PAUSE):
             features = market.meta.get("_paper_intelligence") or {}
             remaining = market.hours_to_close()
             if (market.meta.get("_paper_market_type") == "15_minute"
