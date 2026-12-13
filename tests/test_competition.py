@@ -10,6 +10,7 @@ from kalshi_bot.execution.competition import (
     CompetitionArena, ENGINES, ACTIVE_ENGINES, _adaptive_trail_giveback,
     _dynamic_stop_loss, _signal_invalidation, _risk_adjusted_contract_count,
     _original_risk_adjusted_contract_count, _review_sized_lot,
+    _original_fresh_candle_model_blend,
 )
 from kalshi_bot.execution.util import Book
 from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
@@ -65,6 +66,18 @@ def sports_market(result=""):
     candidate.meta.update({"event_ticker": candidate.ticker, "series_ticker": "KXNBAGAME",
                            "_paper_category": "Sports"})
     return candidate
+
+
+def test_original_blends_validated_model_only_on_fresh_mid_price_quotes():
+    fresh = {"entry_allowed": True, "candle_age_seconds": 45.0}
+    stale = {"entry_allowed": True, "candle_age_seconds": 181.0}
+
+    # The validated model is a vote in either direction, never a probability uplift.
+    assert _original_fresh_candle_model_blend(0.70, 0.80, fresh, 0.60) == pytest.approx(0.75)
+    assert _original_fresh_candle_model_blend(0.70, 0.60, fresh, 0.60) == pytest.approx(0.65)
+    assert _original_fresh_candle_model_blend(0.70, 0.80, stale, 0.60) == pytest.approx(0.70)
+    assert _original_fresh_candle_model_blend(0.70, 0.80, fresh, 0.81) == pytest.approx(0.70)
+    assert _original_fresh_candle_model_blend(0.70, None, fresh, 0.60) == pytest.approx(0.70)
 
 
 def test_four_accounts_are_isolated_and_master_holds_unvalidated_strategies(tmp_path):

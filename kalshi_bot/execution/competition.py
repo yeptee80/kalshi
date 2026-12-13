@@ -453,6 +453,34 @@ def _entry_price(book: Book, side: str) -> float | None:
     return 1.0 - book.best_bid if book.best_bid is not None else None
 
 
+def _original_fresh_candle_model_blend(strategy_probability: float,
+                                          model_probability: float | None,
+                                          features: dict,
+                                          market_mid: float | None) -> float:
+    """Let Original's validated combined model inform fresh 50–80c quotes.
+
+    The model is only a bounded vote when the live market quote is tradable and
+    market candles are fresh. It can raise or lower the strategy estimate; all
+    existing fee, uncertainty, sizing, and risk gates still decide entry.
+    """
+    if (model_probability is None or market_mid is None
+            or not 0.50 <= float(market_mid) <= 0.80
+            or features.get("entry_allowed") is not True):
+        return float(strategy_probability)
+    try:
+        candle_age = float(features.get("candle_age_seconds"))
+        model_probability = float(model_probability)
+        strategy_probability = float(strategy_probability)
+    except (TypeError, ValueError, OverflowError):
+        return float(strategy_probability)
+    if (not math.isfinite(candle_age) or candle_age > 180
+            or not math.isfinite(model_probability)
+            or not math.isfinite(strategy_probability)):
+        return float(strategy_probability)
+    model_probability = min(1.0, max(0.0, model_probability))
+    return 0.5 * strategy_probability + 0.5 * model_probability
+
+
 def _exit_price(book: Book, side: str) -> float | None:
     if side == "yes":
         return book.best_bid
@@ -1561,8 +1589,16 @@ class CompetitionArena:
                     fair = float(sig.fair_value)
                     raw_fair = fair
                     learning_status = None
-                # Adaptive Intelligence owns a separately calibrated estimate;
-                # the model is a bounded vote, never a replacement for evidence.
+                # Original's validated combined model was only used as a
+                # separate veto. Let it inform mid-priced quotes when the live
+                # two-sided book and market candles are fresh; it may move fair
+                # value either way, and the existing entry gates remain intact.
+                if engine == ORIGINAL_PROTECTED_BENCHMARK:
+                    fair = _original_fresh_candle_model_blend(
+                        fair, probability,
+                        market.meta.get("_paper_intelligence") or {}, market.mid,
+                    )
+                # Adaptive Intelligence retains its separately calibrated model vote.
                 if engine == "adaptive_intelligence" and probability is not None:
                     fair = 0.5 * fair + 0.5 * float(probability)
                     raw_fair = 0.5 * raw_fair + 0.5 * float(probability)
