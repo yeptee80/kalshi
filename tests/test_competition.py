@@ -334,6 +334,7 @@ def test_original_sizer_falls_back_to_one_qualified_high_price_contract():
 
     count, review = _review_sized_lot(
         "original_champion", 25, 25, 25, 25.0, options,
+        allow_original_one_lot_fallback=True,
     )
     assert count == 1
     assert review["allowed"]

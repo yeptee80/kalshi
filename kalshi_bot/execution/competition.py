@@ -248,7 +248,8 @@ def _original_risk_adjusted_contract_count(requested: float, price: float | None
 
 def _review_sized_lot(engine: str, requested: float, cap: int,
                       visible_contracts: float, budget: float,
-                      review_options: dict) -> tuple[int, dict]:
+                      review_options: dict, *,
+                      allow_original_one_lot_fallback: bool = False) -> tuple[int, dict]:
     """Find an executable lot using its own depth-weighted price and rounded fee.
 
     A one-contract fee can be higher per contract than the fee for a larger
@@ -282,7 +283,8 @@ def _review_sized_lot(engine: str, requested: float, cap: int,
         # Preserve Original's explicitly tested one-contract exception when
         # the full signal size fails reward/risk but this exact one-lot quote
         # still has positive conservative net value.
-        if (engine == ORIGINAL_PROTECTED_BENCHMARK and contracts == 1
+        if (allow_original_one_lot_fallback
+                and engine == ORIGINAL_PROTECTED_BENCHMARK and contracts == 1
                 and _original_risk_adjusted_contract_count(
                     1, price, review["conservative_net_per_contract"],
                     visible_contracts,
@@ -3054,6 +3056,10 @@ class CompetitionArena:
                         planned_contracts, review = _review_sized_lot(
                             engine, float(sig.contracts), planned_contracts,
                             visible_contracts, sizing_budget, review_options,
+                            allow_original_one_lot_fallback=(
+                                engine == ORIGINAL_PROTECTED_BENCHMARK
+                                and str(sig.strategy) == "tail_seller"
+                            ),
                         )
                     else:
                         review = review_candidate(**review_options, requested_contracts=max(1, planned_contracts))
