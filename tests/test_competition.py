@@ -2069,7 +2069,8 @@ def test_retire_nonperforming_bots_without_deleting_history(tmp_path):
 
     conn = state.connect(tmp_path / "reduced-roster.db")
     arena = CompetitionArena(conn, active_engines=PRODUCTION_ACTIVE_ENGINES)
-    retired = ("master_brain", "aggressive_champion")
+    assert PRODUCTION_ACTIVE_ENGINES == ("original_champion",)
+    retired = ("master_brain", "aggressive_champion", "champion_copy_a", "champion_copy_b", "technical_quant")
     for name in retired:
         ticker = f"KXRETIRED-{name}"
         conn.execute(
@@ -2092,7 +2093,7 @@ def test_retire_nonperforming_bots_without_deleting_history(tmp_path):
     conn.commit()
     before = list(conn.execute(
         "SELECT engine,cash,realized_net,fees_paid FROM bot_competition_accounts "
-        "WHERE engine IN (?,?) ORDER BY engine", retired
+        "WHERE engine IN (?,?,?,?,?) ORDER BY engine", retired
     ))
     candidate = market()
     result = arena.run([candidate], {candidate.ticker: Book(
@@ -2104,14 +2105,14 @@ def test_retire_nonperforming_bots_without_deleting_history(tmp_path):
     assert result["master_status"] == "retired_settlement_only"
     assert list(conn.execute(
         "SELECT engine,cash,realized_net,fees_paid FROM bot_competition_accounts "
-        "WHERE engine IN (?,?) ORDER BY engine", retired
+        "WHERE engine IN (?,?,?,?,?) ORDER BY engine", retired
     )) == before
     assert conn.execute(
-        "SELECT COUNT(*) FROM bot_competition_decisions WHERE engine IN (?,?)", retired
+        "SELECT COUNT(*) FROM bot_competition_decisions WHERE engine IN (?,?,?,?,?)", retired
     ).fetchone()[0] == 0
     assert conn.execute(
-        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine IN (?,?)", retired
-    ).fetchone()[0] == 2
+        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine IN (?,?,?,?,?)", retired
+    ).fetchone()[0] == len(retired)
     assert all(not ticker.startswith("KXRETIRED") for ticker in arena.open_tickers())
 
     # Explicit attempts to scan a retired engine cannot bypass the entry gate.
@@ -2119,7 +2120,7 @@ def test_retire_nonperforming_bots_without_deleting_history(tmp_path):
         bids=[(0.35, 100)], asks=[(0.36, 100)],
     )}, Context(), [PositiveEdge()], {}, engine_names=retired, include_audits=False)
     assert conn.execute(
-        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine IN (?,?)", retired
+        "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine IN (?,?,?,?,?)", retired
     ).fetchone()[0] == 2
 
     class OfficialClient:
@@ -2129,7 +2130,7 @@ def test_retire_nonperforming_bots_without_deleting_history(tmp_path):
     settled = asyncio.run(arena.settle_expired(OfficialClient()))
     assert settled["settled"] >= 2
     assert conn.execute(
-        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine IN (?,?) "
+        "SELECT COUNT(*) FROM bot_competition_trades WHERE engine IN (?,?,?,?,?) "
         "AND status='closed' AND close_reason='official_settlement'", retired
     ).fetchone()[0] == 2
     assert conn.execute(
