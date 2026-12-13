@@ -2136,3 +2136,63 @@ def test_retire_nonperforming_bots_without_deleting_history(tmp_path):
         "SELECT COUNT(*) FROM bot_competition_accounts"
     ).fetchone()[0] == 7
     conn.close()
+
+
+def test_shadow_calibration_reuses_only_settled_history_within_one_run(tmp_path):
+    conn = state.connect(tmp_path / "shadow-history-cache.db")
+    arena = CompetitionArena(conn)
+    for i in range(50):
+        conn.execute(
+            "INSERT INTO bot_competition_experiments "
+            "(engine,ticker,side,strategy,event_ticker,time_bucket,status,raw_fair_value_yes,"
+            "learned_fair_value_yes,market_result,created_at) "
+            "VALUES('original_champion',?,'yes','cache_test',?,?,'settled',0.8,0.8,?,?)",
+            (f"T{i}", f"E{i}", i, "yes" if i % 5 < 3 else "no",
+             (dt.datetime(2026, 1, 1, tzinfo=dt.UTC) + dt.timedelta(days=i)).isoformat()),
+        )
+    conn.commit()
+    queries = []
+    conn.set_trace_callback(queries.append)
+    cache = {}
+    unseen = arena._experiment_probability("original_champion", "cache_test", "NEW", 0.8,
+                                           history_cache=cache)
+    same_event = arena._experiment_probability("original_champion", "cache_test", "E0", 0.8,
+                                               history_cache=cache)
+    assert sum("WITH deduplicated AS" in query for query in queries) == 1
+    conn.set_trace_callback(None)
+    assert unseen == arena._experiment_probability("original_champion", "cache_test", "NEW", 0.8)
+    assert same_event == arena._experiment_probability("original_champion", "cache_test", "E0", 0.8)
+    assert same_event[0] == 0.8
+    assert same_event[1]["candidate_status"] == "validated_but_blocked_same_event"
+    # Each new run reads the latest settled data, not a stale fitted model.
+    conn.execute("DELETE FROM bot_competition_experiments WHERE engine='original_champion'")
+    assert arena._experiment_probability(
+        "original_champion", "cache_test", "NEW", 0.8, history_cache={}
+    )[1]["samples"] == 0
+    conn.close()
+
+
+def test_pending_ticker_index_retains_raw_only_official_outcomes(tmp_path):
+    from kalshi_bot.data.store import encode_market_payload
+    conn = state.connect(tmp_path / "raw-official-outcomes.db")
+    arena = CompetitionArena(conn)
+    sql = (
+        "INSERT INTO bot_competition_experiments "
+        "(engine,ticker,side,strategy,time_bucket,raw_fair_value_yes,learned_fair_value_yes,"
+        "entry_fill_price,created_at) VALUES('original_champion',?,'yes','index_test',?,0.6,0.6,0.4,?)"
+    )
+    now = market().ts.isoformat()
+    conn.executemany(sql, [("UNOBSERVED", i, now) for i in range(600)])
+    conn.execute(sql, ("RAW-ONLY", 999, now))
+    conn.execute("INSERT INTO markets(ticker,raw) VALUES(?,?)",
+                 ("RAW-ONLY", encode_market_payload({"ticker": "RAW-ONLY", "result": "no"})))
+    conn.commit()
+    queries = []
+    conn.set_trace_callback(queries.append)
+    assert arena._update_experiments([], {}, ("original_champion",)) == 601
+    conn.set_trace_callback(None)
+    payload_reads = [query for query in queries if "SELECT id,engine,ticker,side" in query]
+    assert payload_reads and all("RAW-ONLY" in query for query in payload_reads)
+    assert conn.execute("SELECT status FROM bot_competition_experiments WHERE ticker='RAW-ONLY'").fetchone()[0] == "settled"
+    assert conn.execute("SELECT COUNT(*) FROM bot_competition_experiments WHERE ticker='UNOBSERVED' AND status='pending'").fetchone()[0] == 600
+    conn.close()
