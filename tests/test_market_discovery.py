@@ -639,7 +639,7 @@ def test_scanner_persists_category_duration_and_unanalyzed_age(tmp_path):
     conn.close()
 
 
-def test_market_batches_rotate_across_full_inventory_and_prioritize_unseen(tmp_path):
+def test_market_batches_rotate_across_financial_inventory_and_prioritize_unseen(tmp_path):
     from kalshi_bot.execution.discovery import IncrementalMarketDiscovery
 
     conn = state.connect(tmp_path / "market-rotation.db")
@@ -656,12 +656,20 @@ def test_market_batches_rotate_across_full_inventory_and_prioritize_unseen(tmp_p
             "_paper_market_type": "15_minute", "_paper_newly_opened": False,
             "volume_fp": "100",
         }
-        ticker = f"KXGENERAL-SLOW-{number}"
+        ticker = f"KXSTOCK-SLOW-{number}"
         discovery.market_cache[ticker] = {
-            "ticker": ticker, "series_ticker": "KXGENERAL",
+            "ticker": ticker, "series_ticker": "KXSTOCK",
+            "_paper_category": "Financials",
             "_paper_market_type": "general", "_paper_newly_opened": False,
             "volume_fp": "100",
         }
+    eligible = set(discovery.market_cache)
+    # Keep the financial-only policy explicit: no new exotic quotes while
+    # rotating the financial inventory.
+    discovery.market_cache["KXNONFINANCIAL"] = {
+        "ticker": "KXNONFINANCIAL", "series_ticker": "KXNONFINANCIAL",
+        "_paper_category": "Entertainment", "_paper_market_type": "general",
+    }
     for ticker in discovery.market_cache:
         discovery._analysis_times[ticker] = None
 
@@ -672,7 +680,8 @@ def test_market_batches_rotate_across_full_inventory_and_prioritize_unseen(tmp_p
         assert len({row["ticker"] for row in batch}) == 4
         seen.update(row["ticker"] for row in batch)
 
-    assert seen == set(discovery.market_cache)
+    assert seen == eligible
+    assert "KXNONFINANCIAL" not in seen
     conn.close()
 
 
