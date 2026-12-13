@@ -464,7 +464,8 @@ def _original_fresh_candle_model_blend(strategy_probability: float,
     existing fee, uncertainty, sizing, and risk gates still decide entry.
     """
     if (model_probability is None or market_mid is None
-            or not 0.50 <= float(market_mid) <= 0.80
+            or not (0.50 <= float(market_mid) <= 0.80
+                    or 0.50 <= 1.0 - float(market_mid) <= 0.80)
             or features.get("entry_allowed") is not True):
         return float(strategy_probability)
     try:

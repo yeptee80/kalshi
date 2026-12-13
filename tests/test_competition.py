@@ -75,6 +75,8 @@ def test_original_blends_validated_model_only_on_fresh_mid_price_quotes():
     # The validated model is a vote in either direction, never a probability uplift.
     assert _original_fresh_candle_model_blend(0.70, 0.80, fresh, 0.60) == pytest.approx(0.75)
     assert _original_fresh_candle_model_blend(0.70, 0.60, fresh, 0.60) == pytest.approx(0.65)
+    # YES mid 40c means the complementary NO contract is 60c.
+    assert _original_fresh_candle_model_blend(0.70, 0.80, fresh, 0.40) == pytest.approx(0.75)
     assert _original_fresh_candle_model_blend(0.70, 0.80, stale, 0.60) == pytest.approx(0.70)
     assert _original_fresh_candle_model_blend(0.70, 0.80, fresh, 0.81) == pytest.approx(0.70)
     assert _original_fresh_candle_model_blend(0.70, None, fresh, 0.60) == pytest.approx(0.70)
