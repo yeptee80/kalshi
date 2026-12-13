@@ -450,6 +450,10 @@ CREATE TABLE IF NOT EXISTS bot_competition_experiments (
 );
 CREATE INDEX IF NOT EXISTS idx_competition_experiments_group
     ON bot_competition_experiments(engine,strategy,category,status);
+-- Cover pending-ticker discovery without reading historical exit JSON.
+CREATE INDEX IF NOT EXISTS idx_competition_experiments_pending_ticker
+    ON bot_competition_experiments(ticker,id,engine,market_result)
+    WHERE status='pending' AND entry_fill_price IS NOT NULL;
 """
 
 
