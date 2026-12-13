@@ -275,9 +275,19 @@ def _review_sized_lot(engine: str, requested: float, cap: int,
         # original signal size made the Original one-contract exception
         # unreachable whenever a large high-price signal failed the 10%
         # reward/risk floor, so qualified small lots were rounded to zero.
-        if contracts <= scaler(contracts, price,
-                               review["conservative_net_per_contract"], visible_contracts):
+        risk_cap = scaler(requested_count, price,
+                           review["conservative_net_per_contract"], visible_contracts)
+        if contracts <= risk_cap:
             return contracts, review
+        # Preserve Original's explicitly tested one-contract exception when
+        # the full signal size fails reward/risk but this exact one-lot quote
+        # still has positive conservative net value.
+        if (engine == ORIGINAL_PROTECTED_BENCHMARK and contracts == 1
+                and _original_risk_adjusted_contract_count(
+                    1, price, review["conservative_net_per_contract"],
+                    visible_contracts,
+                ) == 1):
+            return 1, review
     return 0, fallback
 
 
