@@ -1578,18 +1578,24 @@ class CompetitionArena:
         return proposals
 
     def _experiment_probability(self, engine: str, strategy: str, event: str,
-                                probability: float) -> tuple[float, dict]:
+                                probability: float, *,
+                                history_cache: dict | None = None) -> tuple[float, dict]:
         """Learn a small independent calibration from this variant's resolved samples."""
-        rows = self.conn.execute(
-            "WITH deduplicated AS (SELECT COALESCE(NULLIF(event_ticker,''),ticker) event_key,"
-            "created_at,raw_fair_value_yes,market_result,ROW_NUMBER() OVER (PARTITION BY "
-            "COALESCE(NULLIF(event_ticker,''),ticker) ORDER BY created_at,id) AS event_rank "
-            "FROM bot_competition_experiments WHERE engine=? AND strategy=? AND status='settled' "
-            "AND market_result IN ('yes','no') AND raw_fair_value_yes IS NOT NULL) "
-            "SELECT event_key,created_at,raw_fair_value_yes,market_result FROM deduplicated "
-            "WHERE event_rank=1 ORDER BY created_at DESC,event_key DESC LIMIT ?",
-            (engine, strategy, EXPERIMENT_CALIBRATION_LOOKBACK),
-        ).fetchall()
+        key = (engine, strategy)
+        rows = history_cache.get(key) if history_cache is not None else None
+        if rows is None:
+            rows = self.conn.execute(
+                "WITH deduplicated AS (SELECT COALESCE(NULLIF(event_ticker,''),ticker) event_key,"
+                "created_at,raw_fair_value_yes,market_result,ROW_NUMBER() OVER (PARTITION BY "
+                "COALESCE(NULLIF(event_ticker,''),ticker) ORDER BY created_at,id) AS event_rank "
+                "FROM bot_competition_experiments WHERE engine=? AND strategy=? AND status='settled' "
+                "AND market_result IN ('yes','no') AND raw_fair_value_yes IS NOT NULL) "
+                "SELECT event_key,created_at,raw_fair_value_yes,market_result FROM deduplicated "
+                "WHERE event_rank=1 ORDER BY created_at DESC,event_key DESC LIMIT ?",
+                (engine, strategy, EXPERIMENT_CALIBRATION_LOOKBACK),
+            ).fetchall()
+            if history_cache is not None:
+                history_cache[key] = rows
         history = sorted(rows, key=lambda row: (row[1], row[0]))
         split = int(math.floor(len(history) * 0.70))
         train, holdout = history[:split], history[split:]
@@ -1644,45 +1650,60 @@ class CompetitionArena:
                 return 0
             sql += " AND engine IN (" + ",".join("?" for _ in engine_names) + ")"
             params = engine_names
-        # Materialize one small keyset page at a time. The pending shadow
-        # history can contain hundreds of thousands of rows; fetchall used
-        # to retain all of their JSON payloads for each overlapping scan.
-        def pending_pages():
-            last_id = 0
-            while True:
-                page = self.conn.execute(
-                    sql + " AND id>? ORDER BY id LIMIT 256", (*params, last_id),
-                ).fetchall()
-                if not page:
-                    break
-                last_id = page[-1][0]
-                yield from page
-
-        examined = 0
+        # The historical payloads are large. Use a covering index to identify
+        # distinct pending tickers first; only load observation JSON for
+        # markets with a live observation or an official outcome. The exact
+        # same raw official payload still determines settlement.
+        filters = sql[sql.index(" WHERE "):]
+        groups = self.conn.execute(
+            "SELECT ticker,COUNT(*),MAX(lower(COALESCE(market_result,'')) "
+            "IN ('yes','no','void','scalar')) FROM bot_competition_experiments "
+            "INDEXED BY idx_competition_experiments_pending_ticker"
+            + filters + " GROUP BY ticker", params,
+        ).fetchall()
+        examined = sum(int(row[1]) for row in groups)
         official_cache: dict[str, dict] = {}
+
+        def official_payload(ticker: str) -> dict:
+            if ticker not in official_cache:
+                settled = self.conn.execute(
+                    "SELECT raw FROM markets WHERE ticker=?", (ticker,),
+                ).fetchone()
+                try:
+                    from kalshi_bot.data.store import decode_market_payload
+                    payload = decode_market_payload(settled[0]) or {} if settled else {}
+                    official_cache[ticker] = (
+                        payload if str(payload.get("result") or "").lower()
+                        in ("yes", "no", "void", "scalar") else {}
+                    )
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    official_cache[ticker] = {}
+            return official_cache[ticker]
+
+        def pending_pages():
+            for ticker, _count, has_stored_result in groups:
+                if (str(ticker) not in by_ticker and not has_stored_result
+                        and not official_payload(str(ticker))):
+                    continue
+                last_id = 0
+                while True:
+                    page = self.conn.execute(
+                        sql + " AND ticker=? AND id>? ORDER BY id LIMIT 256",
+                        (*params, ticker, last_id),
+                    ).fetchall()
+                    if not page:
+                        break
+                    last_id = page[-1][0]
+                    yield from page
+
         for row in pending_pages():
-            examined += 1
             (experiment_id, engine, ticker, side, entry, entry_fee, best, old_result,
              entry_context_json, exit_variants_json, observation_count, hold_reasons_json) = row
             market = by_ticker.get(str(ticker))
             result = str((market.meta.get("result") if market else old_result) or "").lower()
             resolved_meta = market.meta if market else {}
             if result not in ("yes", "no", "void", "scalar"):
-                ticker_key = str(ticker)
-                if ticker_key not in official_cache:
-                    settled = self.conn.execute(
-                        "SELECT raw FROM markets WHERE ticker=?", (ticker_key,),
-                    ).fetchone()
-                    try:
-                        from kalshi_bot.data.store import decode_market_payload
-                        payload = decode_market_payload(settled[0]) or {} if settled else {}
-                        official_cache[ticker_key] = (
-                            payload if str(payload.get("result") or "").lower()
-                            in ("yes", "no", "void", "scalar") else {}
-                        )
-                    except (TypeError, ValueError, json.JSONDecodeError):
-                        official_cache[ticker_key] = {}
-                resolved_meta = official_cache[ticker_key]
+                resolved_meta = official_payload(str(ticker))
                 result = str(resolved_meta.get("result") or "").lower()
             scalar_value = _official_scalar_value(resolved_meta) if result == "scalar" else None
             scalar_terminal = (result == "scalar" and scalar_value is not None
@@ -1815,7 +1836,8 @@ class CompetitionArena:
 
     def _record_experiment(self, engine: str, market: MarketState, book: Book,
                            signal, raw_fair: float, filter_reason: str,
-                           observed_at: dt.datetime) -> str:
+                           observed_at: dt.datetime, *,
+                           history_cache: dict | None = None) -> str:
         """Record one unfiltered one-contract paper observation with stressed fills."""
         side = str(signal.side)
         levels = book.asks if side == "yes" else book.bids
@@ -1825,6 +1847,7 @@ class CompetitionArena:
         event = str(market.meta.get("event_ticker") or market.ticker)
         learned, _ = self._experiment_probability(
             engine, str(signal.strategy), event, float(raw_fair),
+            history_cache=history_cache,
         )
         features = market.meta.get("_paper_intelligence") or {}
         if features.get("entry_allowed") is False:
@@ -2621,6 +2644,10 @@ class CompetitionArena:
         engine_names = tuple(engine for engine in engine_names if engine in self.active_engines)
         closed = self._mark_and_close(states, books, engine_names)
         self._update_experiments(states, books, engine_names)
+        # This synchronous run inserts only pending/blocked experiment rows
+        # after settlement; the settled history is identical for every shadow
+        # candidate of the same engine/strategy. Never share across runs.
+        experiment_history_cache: dict = {}
         self._refresh_daily_baselines(books, engine_names)
         shared_feed = self._shared_market_feed(states, books)
         sets = self.strategy_sets(champion_strategies)
@@ -3034,6 +3061,7 @@ class CompetitionArena:
                     reason = decision["reason"]
                 result = self._record_experiment(
                     engine, market, book, sig, float(sig.fair_value), reason, market.ts,
+                    history_cache=experiment_history_cache,
                 )
                 summary[engine]["unfiltered_shadow_signals"] += 1
                 if result == "pending":
