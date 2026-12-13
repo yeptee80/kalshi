@@ -1595,10 +1595,18 @@ class CompetitionArena:
                 # two-sided book and market candles are fresh; it may move fair
                 # value either way, and the existing entry gates remain intact.
                 if engine == ORIGINAL_PROTECTED_BENCHMARK:
+                    pre_model_fair = fair
+                    features = market.meta.get("_paper_intelligence") or {}
                     fair = _original_fresh_candle_model_blend(
-                        fair, probability,
-                        market.meta.get("_paper_intelligence") or {}, market.mid,
+                        fair, probability, features, market.mid,
                     )
+                    if probability is not None and abs(fair - pre_model_fair) > 1e-12:
+                        log.info(
+                            "ORIGINAL VALIDATED MODEL UPDATE ticker=%s yes_mid=%s candle_age_seconds=%s "
+                            "strategy_yes_probability=%.6f model_yes_probability=%.6f updated_yes_probability=%.6f",
+                            market.ticker, market.mid, features.get("candle_age_seconds"),
+                            pre_model_fair, float(probability), fair,
+                        )
                 # Adaptive Intelligence retains its separately calibrated model vote.
                 if engine == "adaptive_intelligence" and probability is not None:
                     fair = 0.5 * fair + 0.5 * float(probability)
