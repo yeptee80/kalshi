@@ -969,6 +969,83 @@ class CompetitionArena:
             "validated_source_families": validated,
         }
 
+    def _unified_shadow_calibration(self, strategy, event, probability):
+        """Promote pooled corrections only on resolved, fee-aware holdout evidence."""
+        rows = self.conn.execute(
+            "WITH verified AS (SELECT COALESCE(NULLIF(event_ticker,''),ticker) event_key,"
+            "created_at observed_at,resolved_at,raw_fair_value_yes fair,market_result result,"
+            "side,entry_fill_price fill,entry_fee fee,hold_net net,engine,'shadow' source,id "
+            "FROM bot_competition_experiments WHERE engine IN "
+            "('original_champion','champion_copy_a','champion_copy_b','technical_quant') "
+            "AND strategy=? AND status='settled' AND market_result IN ('yes','no') "
+            "AND raw_fair_value_yes IS NOT NULL AND resolved_at IS NOT NULL "
+            "UNION ALL SELECT COALESCE(NULLIF(t.event_ticker,''),t.ticker),t.opened_at,"
+            "MAX(t.closed_at,v.resolved_at),t.fair_value_yes,t.market_result,t.side,"
+            "NULL,NULL,NULL,t.engine,'completed',t.id "
+            "FROM bot_competition_trades t JOIN (SELECT ticker,market_result,MIN(resolved_at) resolved_at "
+            "FROM bot_competition_experiments WHERE status='settled' AND resolved_at IS NOT NULL "
+            "GROUP BY ticker,market_result) v ON v.ticker=t.ticker AND v.market_result=t.market_result "
+            "WHERE t.engine IN ('original_champion','champion_copy_a','champion_copy_b','technical_quant') "
+            "AND t.strategy=? AND t.status='closed' AND t.market_result IN ('yes','no') "
+            "AND t.fair_value_yes IS NOT NULL AND t.closed_at IS NOT NULL "
+            "UNION ALL SELECT COALESCE(NULLIF(m.event_ticker,''),d.ticker),d.created_at,"
+            "v.resolved_at,d.fair_value_yes,lower(m.result),d.side,NULL,NULL,NULL,d.engine,'rejected',d.id "
+            "FROM bot_competition_decisions d JOIN markets m ON m.ticker=d.ticker "
+            "JOIN (SELECT ticker,market_result,MIN(resolved_at) resolved_at FROM bot_competition_experiments "
+            "WHERE status='settled' AND resolved_at IS NOT NULL GROUP BY ticker,market_result) v "
+            "ON v.ticker=d.ticker AND v.market_result=lower(m.result) "
+            "WHERE d.engine IN ('original_champion','champion_copy_a','champion_copy_b','technical_quant') "
+            "AND d.strategy=? AND d.allowed=0 AND d.fair_value_yes IS NOT NULL "
+            "AND lower(m.result) IN ('yes','no')), ranked AS (SELECT *,ROW_NUMBER() OVER "
+            "(PARTITION BY event_key ORDER BY observed_at,source,engine,id) rn FROM verified "
+            "WHERE julianday(observed_at)<julianday(resolved_at) AND julianday(resolved_at)<=julianday(\'now\')) "
+            "SELECT event_key,observed_at,resolved_at,fair,result,side,fill,fee,net,engine,source "
+            "FROM ranked WHERE rn=1 ORDER BY julianday(observed_at) DESC LIMIT ?",
+            (strategy, strategy, strategy, EXPERIMENT_CALIBRATION_LOOKBACK),
+        ).fetchall()
+        rows = sorted(rows, key=lambda r: (dt.datetime.fromisoformat(r[1]), r[0]))
+        split = len(rows) * 7 // 10
+        holdout = rows[split:]
+        train = [r for r in rows[:split] if holdout and dt.datetime.fromisoformat(r[2]) < dt.datetime.fromisoformat(holdout[0][1])]
+        status = {"samples": len(rows), "validation_samples": len(holdout),
+                  "completed_trade_samples": sum(r[10] == "completed" for r in rows),
+                  "rejected_opportunity_samples": sum(r[10] == "rejected" for r in rows),
+                  "verified_shadow_samples": sum(r[10] == "shadow" for r in rows),
+                  "own_engine_samples": sum(r[9] == ORIGINAL_PROTECTED_BENCHMARK for r in rows),
+                  "inherited_original_samples": 0, "active": False,
+                  "candidate_status": "insufficient_chronological_samples",
+                  "holdout_brier_gain": None, "frozen_holdout_brier": None,
+                  "updated_holdout_brier": None, "correction": 0.0,
+                  "applied_to_current_event": False}
+        if len(train) < 28 or len(holdout) < 12:
+            return probability, status
+        correction = max(-0.10, min(0.10, sum(
+            (r[4] == "yes") - float(r[3]) for r in train) / len(train)))
+        def score(delta):
+            brier = net = 0.0
+            for r in holdout:
+                p = max(0.01, min(0.99, float(r[3]) + delta))
+                brier += (p - (r[4] == "yes")) ** 2
+                side_p = p if r[5] == "yes" else 1 - p
+                if all(r[i] is not None for i in (6, 7, 8)) and side_p - float(r[6]) - float(r[7]) >= 0.025:
+                    net += float(r[8])
+            return brier / len(holdout), net
+        frozen, base_net = score(0)
+        updated, adaptive_net = score(correction)
+        status.update(frozen_holdout_brier=frozen, updated_holdout_brier=updated,
+                      holdout_brier_gain=frozen-updated,
+                      frozen_holdout_net=base_net, updated_holdout_net=adaptive_net)
+        if frozen-updated <= 0.005 or adaptive_net <= base_net:
+            status["candidate_status"] = "rejected_holdout_accuracy_or_net_not_improved"
+            return probability, status
+        status.update(active=True, correction=correction,
+                      candidate_status="validated_for_unseen_events")
+        if any(r[0] == event for r in rows):
+            status["candidate_status"] = "validated_but_blocked_same_event"
+            return probability, status
+        status["applied_to_current_event"] = True
+        return max(0.01, min(0.99, probability + correction)), status
+
     def _calibrate_probability(self, engine: str, strategy: str, event: str,
                                probability: float) -> tuple[float, dict]:
         """Learn a bounded bias from independently resolved outcomes.
@@ -978,6 +1055,8 @@ class CompetitionArena:
         grouped by event, trained on older data, and must improve a later holdout.
         Only observations from the evaluated engine contribute to this calibration.
         """
+        if engine == ORIGINAL_PROTECTED_BENCHMARK:
+            return self._unified_shadow_calibration(strategy, event, probability)
         rows = self.conn.execute(
             "WITH outcomes AS ("
             " SELECT engine source_engine,COALESCE(NULLIF(event_ticker,''),ticker) event_key,"

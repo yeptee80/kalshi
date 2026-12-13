@@ -2210,3 +2210,45 @@ def test_early_spot_momentum_uses_completed_contiguous_consensus_bars():
     assert early_spot_momentum(rows, 600) == {}
     rows[3]["consensus"] = False
     assert early_spot_momentum(rows, 360) == {}
+
+
+def test_unified_calibration_merges_verified_sources_without_duplicate_events(tmp_path):
+    conn = state.connect(tmp_path / "unified-sources.db")
+    arena = CompetitionArena(conn)
+    for i, engine in enumerate(("original_champion", "champion_copy_a",
+                                "champion_copy_b", "technical_quant")):
+        ticker = f"UNIFIED-{i}"
+        conn.execute("INSERT INTO markets(ticker,event_ticker,result) VALUES(?,?,?)",
+                     (ticker, ticker, "yes"))
+        conn.execute(
+            "INSERT INTO bot_competition_experiments"
+            "(engine,ticker,side,strategy,category,event_ticker,time_bucket,raw_fair_value_yes,"
+            "learned_fair_value_yes,entry_quote,entry_fill_price,entry_fee,entry_slippage,"
+            "visible_contracts,filtered_reason,market_result,status,created_at,resolved_at,"
+            "entry_context_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (engine,ticker,"yes","unified","Crypto",ticker,i,.6,.6,.5,.51,.01,.01,20,
+             "eligible","yes","settled","2026-01-02T00:00:00+00:00",
+             "2026-01-03T00:00:00+00:00" if i != 3 else "2999-01-03T00:00:00+00:00","{}"))
+        if i in (1, 3):
+            conn.execute(
+                "INSERT INTO bot_competition_decisions"
+                "(engine,ticker,time_bucket,side,strategy,allowed,reason,expected_net_per_contract,"
+                "fair_value_yes,entry_market_yes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (engine,ticker,i,"yes","unified",0,"fees",0,.6,.5,"2026-01-01T00:00:00+00:00"))
+        if i == 2:
+            conn.execute(
+                "INSERT INTO bot_competition_trades"
+                "(engine,ticker,side,contracts,entry_price,entry_fee,realized_net,strategy,category,"
+                "duration_bucket,event_ticker,fair_value_yes,opened_at,closed_at,status,market_result)"
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (engine,ticker,"yes",1,.5,.01,-.1,"unified","Crypto","under_1h",ticker,.6,
+                 "2026-01-01T00:00:00+00:00","2026-01-02T00:00:00+00:00","closed","yes"))
+    conn.commit()
+    p, evidence = arena._unified_shadow_calibration("unified","NEW",.6)
+    assert p == .6
+    assert evidence["samples"] == 3
+    assert evidence["completed_trade_samples"] == 1
+    assert evidence["rejected_opportunity_samples"] == 1
+    assert evidence["verified_shadow_samples"] == 1
+    assert conn.execute("SELECT COUNT(*) FROM bot_competition_experiments").fetchone()[0] == 4
+    conn.close()
