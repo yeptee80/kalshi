@@ -522,5 +522,5 @@ def test_competition_decision_audit_fields_are_added_without_losing_existing_row
         "SELECT predicted_side_probability,executable_entry_price,expected_profit_per_contract "
         "FROM bot_competition_decisions WHERE ticker='TEST-AUDIT'"
     ).fetchone()
-    assert row == (0.65,0.60,0.04)
+    assert tuple(row) == (0.65,0.60,0.04)
     conn.close()
