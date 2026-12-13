@@ -359,7 +359,7 @@ class ExecutionEngine:
         self.client = client
         self.executor = executor
         self.conn = conn if conn is not None else state.connect()
-        self.competition = CompetitionArena(self.conn)
+        self.competition = CompetitionArena(self.conn, experiment_report_interval=300.0)
         self.interval = interval
         self.storage_monitor = storage.StorageMonitor(DB_PATH)
         self.discovery = IncrementalMarketDiscovery(
@@ -2468,8 +2468,12 @@ class ExecutionEngine:
             competition_report.get("master_status", "unknown"),
             len(competition_report.get("master_validated_strategies", [])),
             competition_report.get("shared_market_feed", {}),
-            compact_competition,
+            {name: {key: summary[key] for key in (
+                "equity", "realized_net", "fees", "closed", "wins", "losses",
+                "open", "open_exposure", "signals", "entries", "rejected",
+            )} for name, summary in compact_competition.items()},
         )
+        log.debug("PAPER COMPETITION DETAIL %s", compact_competition)
         log.info(
             "PAPER RESOURCE current_rss_mb=%s market_cache=%d analysis_cache=%d "
             "shared_states=%d shared_books=%d candle_asset_series=%d",
@@ -2779,6 +2783,10 @@ def main() -> None:
             "%(name)s %(message)s"
         ),
     )
+
+    # Successful per-request logs are extremely repetitive; HTTP warnings
+    # and bot/settlement diagnostics remain visible.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
     parser = argparse.ArgumentParser(
         description="Kalshi paper-trading engine"
