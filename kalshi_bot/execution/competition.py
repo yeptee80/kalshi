@@ -3181,7 +3181,7 @@ class CompetitionArena:
                     "fair_value_yes,entry_market_yes,created_at,predicted_side_probability,"
                     "executable_entry_price,expected_profit_per_contract,fee_per_contract,"
                     "slippage_buffer_per_contract,decision_contracts,quote_width) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (engine, market.ticker, int(market.ts.timestamp()) // 300, sig.side,
                      sig.strategy, int(allowed), reason, review.get("conservative_net_per_contract"),
                      fair, (book.best_bid + book.best_ask) / 2
