@@ -1657,7 +1657,8 @@ class CompetitionArena:
         filters = sql[sql.index(" WHERE "):]
         groups = self.conn.execute(
             "SELECT ticker,COUNT(*),MAX(lower(COALESCE(market_result,'')) "
-            "IN ('yes','no','void','scalar')) FROM bot_competition_experiments"
+            "IN ('yes','no','void','scalar')) FROM bot_competition_experiments "
+            "INDEXED BY idx_competition_experiments_pending_ticker"
             + filters + " GROUP BY ticker", params,
         ).fetchall()
         examined = sum(int(row[1]) for row in groups)
