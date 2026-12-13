@@ -2121,7 +2121,7 @@ def test_retire_nonperforming_bots_without_deleting_history(tmp_path):
     )}, Context(), [PositiveEdge()], {}, engine_names=retired, include_audits=False)
     assert conn.execute(
         "SELECT COUNT(*) FROM bot_competition_experiments WHERE engine IN (?,?,?,?,?)", retired
-    ).fetchone()[0] == 2
+    ).fetchone()[0] == len(retired)
 
     class OfficialClient:
         async def get_market(self, requested_ticker):
