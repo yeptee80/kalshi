@@ -5,7 +5,7 @@ on:
   push:
     branches: [main, paper-upgrade]
   pull_request:
-    branches: [main]
+    branches: [main, paper-upgrade]
   workflow_dispatch:
 
 permissions:
