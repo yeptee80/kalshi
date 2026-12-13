@@ -3051,6 +3051,10 @@ class CompetitionArena:
                 if not allowed:
                     summary[engine]["rejected"] += 1
                     summary[engine]["reason_counts"][reason] += 1
+            if summary[engine]["rejected"]:
+                log.info("PAPER ENTRY REJECTION AUDIT engine=%s signals=%d entries=%d reasons=%s",
+                         engine, len(proposals), summary[engine]["entries"],
+                         dict(summary[engine]["reason_counts"]))
             paused_names = set(summary[engine]["paused_after_loss_streak"])
             for market, book, sig, raw_fair in unfiltered_proposals:
                 decision = candidate_decisions.get((market.ticker, sig.side, sig.strategy))
