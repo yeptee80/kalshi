@@ -472,6 +472,26 @@ def _entry_price(book: Book, side: str) -> float | None:
     return 1.0 - book.best_bid if book.best_bid is not None else None
 
 
+def _original_strategy_has_profitable_holdout(validation: dict | None) -> bool:
+    """Allow Original to stand on a strategy's own verified holdout if the
+    broad candle model has been disabled for drift.
+    """
+    if not isinstance(validation, dict):
+        return False
+    try:
+        samples = int(validation.get("samples") or 0)
+        holdout = int(validation.get("validation_samples") or 0)
+        brier = float(validation.get("frozen_holdout_brier"))
+        net = float(validation.get("frozen_holdout_net"))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return (
+        samples >= 100 and holdout >= 30
+        and math.isfinite(brier) and brier <= 0.10
+        and math.isfinite(net) and net > 0.0
+    )
+
+
 def _original_fresh_candle_model_blend(strategy_probability: float,
                                           model_probability: float | None,
                                           features: dict,
@@ -1640,6 +1660,10 @@ class CompetitionArena:
                 if engine == "adaptive_intelligence" and probability is not None:
                     fair = 0.5 * fair + 0.5 * float(probability)
                     raw_fair = 0.5 * raw_fair + 0.5 * float(probability)
+                original_strategy_validated = (
+                    engine == ORIGINAL_PROTECTED_BENCHMARK
+                    and _original_strategy_has_profitable_holdout(learning_status)
+                )
                 # Strategy signals express a YES probability regardless of the
                 # requested side. Review both executable contracts so that a
                 # directional strategy cannot hide a better NO/YES alternative.
@@ -1683,15 +1707,14 @@ class CompetitionArena:
                             else None
                         )
                         min_edge = 0.005 if engine == ORIGINAL_PROTECTED_BENCHMARK else 0.01
+                        model_gate_required = (
+                            engine in EXPERIMENTAL_FUNDED_ENGINES
+                            or (engine == ORIGINAL_PROTECTED_BENCHMARK
+                                and not original_strategy_validated)
+                        )
                         review_flags = {
-                            "require_validated_model_for_expensive_contract": (
-                                engine in EXPERIMENTAL_FUNDED_ENGINES
-                                or engine == ORIGINAL_PROTECTED_BENCHMARK
-                            ),
-                            "require_validated_model_for_high_confidence": (
-                                engine in EXPERIMENTAL_FUNDED_ENGINES
-                                or engine == ORIGINAL_PROTECTED_BENCHMARK
-                            ),
+                            "require_validated_model_for_expensive_contract": model_gate_required,
+                            "require_validated_model_for_high_confidence": model_gate_required,
                         }
                         frozen_review = review_candidate(
                             side=side, strategy_yes_probability=raw_fair,
@@ -3056,11 +3079,13 @@ class CompetitionArena:
                         minimum_net_edge=0.005 if engine == "original_champion" else 0.01,
                         require_validated_model_for_expensive_contract=(
                             engine in EXPERIMENTAL_FUNDED_ENGINES
-                            or engine == ORIGINAL_PROTECTED_BENCHMARK
+                            or (engine == ORIGINAL_PROTECTED_BENCHMARK
+                                and not original_strategy_validated)
                         ),
                         require_validated_model_for_high_confidence=(
                             engine in EXPERIMENTAL_FUNDED_ENGINES
-                            or engine == ORIGINAL_PROTECTED_BENCHMARK
+                            or (engine == ORIGINAL_PROTECTED_BENCHMARK
+                                and not original_strategy_validated)
                         ),
                     )
                     if (engine in EXPERIMENTAL_FUNDED_ENGINES

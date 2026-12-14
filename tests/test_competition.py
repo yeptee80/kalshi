@@ -10,7 +10,7 @@ from kalshi_bot.execution.competition import (
     CompetitionArena, ENGINES, ACTIVE_ENGINES, _adaptive_trail_giveback,
     _dynamic_stop_loss, _signal_invalidation, _risk_adjusted_contract_count,
     _original_risk_adjusted_contract_count, _review_sized_lot,
-    _original_fresh_candle_model_blend,
+    _original_fresh_candle_model_blend, _original_strategy_has_profitable_holdout,
 )
 from kalshi_bot.execution.util import Book
 from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
@@ -2288,3 +2288,23 @@ def test_unified_calibration_merges_verified_sources_without_duplicate_events(tm
     assert evidence["verified_shadow_samples"] == 1
     assert conn.execute("SELECT COUNT(*) FROM bot_competition_experiments").fetchone()[0] == 4
     conn.close()
+
+def test_original_profitable_chronological_strategy_holdout_can_replace_drifted_model_gate():
+    holdout = {
+        "samples": 500, "validation_samples": 150,
+        "frozen_holdout_brier": 0.065211, "frozen_holdout_net": 2.40,
+    }
+    assert _original_strategy_has_profitable_holdout(holdout) is True
+    assert _original_strategy_has_profitable_holdout({**holdout, "frozen_holdout_net": 0.0}) is False
+    assert _original_strategy_has_profitable_holdout({**holdout, "validation_samples": 12}) is False
+
+    from kalshi_bot.execution.decision_review import review_candidate
+
+    review = review_candidate(
+        side="no", strategy_yes_probability=0.012, model_yes_probability=None,
+        book=Book(bids=[(0.052, 10)], asks=[(0.060, 10)]),
+        requested_contracts=1, slippage_buffer=0.01, minimum_net_edge=0.005,
+    )
+    assert review["expected_net_per_contract"] > 0
+    assert review["conservative_net_per_contract"] > 0.005
+    assert review["allowed"] is True
