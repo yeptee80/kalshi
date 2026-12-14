@@ -1616,14 +1616,18 @@ class CompetitionArena:
                     raw_fair = fair
                     learning_status = None
                 # Original's validated combined model was only used as a
-                # separate veto. Let it inform mid-priced quotes when the live
-                # two-sided book and market candles are fresh; it may move fair
+                # separate veto. Let it inform mid-priced executable quotes when
+                # market candles are fresh; it may move fair
                 # value either way, and the existing entry gates remain intact.
                 if engine == ORIGINAL_PROTECTED_BENCHMARK:
                     pre_model_fair = fair
                     features = market.meta.get("_paper_intelligence") or {}
+                    market_reference = market.mid
+                    if market_reference is None:
+                        market_reference = (market.yes_bid if market.yes_bid is not None
+                                            else market.yes_ask)
                     fair = _original_fresh_candle_model_blend(
-                        fair, probability, features, market.mid,
+                        fair, probability, features, market_reference,
                     )
                     if probability is not None and abs(fair - pre_model_fair) > 1e-12:
                         log.info(
@@ -1647,7 +1651,15 @@ class CompetitionArena:
                     river_sides = set(features.get("technical_quant_river_eligible_sides") or [])
                 single_sided = (getattr(strategy, "single_sided_shadow_signal", False)
                                 or str(sig.strategy) == ADAPTIVE_SPORTS_COMBO_EXPERIMENT)
-                candidate_sides = (str(sig.side),) if single_sided else ("yes", "no")
+                available_sides = tuple(
+                    side for side, levels in (("yes", book.asks), ("no", book.bids))
+                    if levels
+                )
+                candidate_sides = (
+                    (str(sig.side),)
+                    if single_sided and str(sig.side) in available_sides
+                    else (() if single_sided else available_sides)
+                )
                 for side in candidate_sides:
                     if river_sides is not None and side not in river_sides:
                         continue

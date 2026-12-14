@@ -57,7 +57,7 @@ class PoliticsFavorite(Strategy):
         if any(q and t.startswith(event + "-") for t, q in ctx.positions.items()):
             return []
         bid, ask = state.yes_bid, state.yes_ask
-        if bid is None or ask is None or ask - bid > self.max_spread:
+        if ask is None or (bid is not None and ask - bid > self.max_spread):
             return []
         if not (self.min_price <= ask <= self.max_price):
             return []

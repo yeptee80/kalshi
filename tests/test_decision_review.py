@@ -91,3 +91,52 @@ def test_review_expected_profit_counts_entry_fee_and_slippage_once():
     assert review["expected_net_per_contract"] == expected
     assert review["fee_per_contract"] == taker_fee(0.60, 1)
     assert review["remaining_upside_after_fees"] == 1 - 0.60 - taker_fee(0.60, 1) - taker_fee(0.99, 1)
+
+
+
+def test_review_allows_yes_entry_from_ask_only_book_after_costs():
+    from kalshi_bot.backtest.fees import taker_fee
+
+    book = Book(bids=[], asks=[(0.60, 5)])
+    review = review_candidate(
+        side="yes", strategy_yes_probability=0.90, model_yes_probability=0.90,
+        book=book, requested_contracts=1, slippage_buffer=0.01,
+        minimum_net_edge=0.01,
+    )
+    fee = taker_fee(0.60, 1)
+    assert review["allowed"] is True
+    assert review["single_sided_executable_quote"] is True
+    assert review["market_implied_yes_mid"] is None
+    assert review["executable_entry_price"] == 0.60
+    assert review["expected_net_per_contract"] == pytest.approx(0.90 - 0.60 - fee - 0.01)
+    assert review["conservative_net_per_contract"] == pytest.approx(
+        review["expected_net_per_contract"] - 0.01
+    )
+    assert "wide two-sided quote" not in review["failure_modes"]
+
+
+def test_review_allows_no_entry_from_bid_only_book_after_costs():
+    from kalshi_bot.backtest.fees import taker_fee
+
+    book = Book(bids=[(0.40, 5)], asks=[])
+    review = review_candidate(
+        side="no", strategy_yes_probability=0.10, model_yes_probability=0.10,
+        book=book, requested_contracts=1, slippage_buffer=0.01,
+        minimum_net_edge=0.01,
+    )
+    fee = taker_fee(0.60, 1)
+    assert review["allowed"] is True
+    assert review["single_sided_executable_quote"] is True
+    assert review["executable_entry_price"] == 0.60
+    assert review["expected_net_per_contract"] == pytest.approx(0.90 - 0.60 - fee - 0.01)
+    assert review["conservative_net_per_contract"] == pytest.approx(
+        review["expected_net_per_contract"] - 0.01
+    )
+
+
+def test_original_fast_scan_skips_only_books_without_any_executable_entry_side():
+    from kalshi_bot.execution.engine import _original_quote_skip_reason
+
+    assert _original_quote_skip_reason(Book(bids=[], asks=[(0.60, 3)])) is None
+    assert _original_quote_skip_reason(Book(bids=[(0.40, 3)], asks=[])) is None
+    assert _original_quote_skip_reason(Book()) == "empty_orderbook"

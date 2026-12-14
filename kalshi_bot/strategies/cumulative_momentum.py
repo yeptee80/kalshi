@@ -75,15 +75,16 @@ class CumulativeMomentum(Strategy):
         if any(q and t.startswith(event + "-") for t, q in ctx.positions.items()):
             return []
         bid = state.yes_bid
-        if bid is None or ask is None:
+        if ask is None:
             return []
-        if bid < self.cross_threshold or ask > self.max_entry_ask:
+        crossing_quote = bid if bid is not None else ask
+        if crossing_quote < self.cross_threshold or ask > self.max_entry_ask:
             return []
         if self.assumed_win - ask - taker_fee(ask, 1) < self.min_net_edge:
             return []
         return [Signal(
             ticker=state.ticker, side="yes", contracts=self.contracts,
             fair_value=self.assumed_win,
-            reason=f"momentum cross bid={bid:.2f} ask={ask:.2f} htc={htc:.0f}h",
+            reason=f"momentum cross quote={crossing_quote:.2f} ask={ask:.2f} htc={htc:.0f}h",
             strategy=self.name,
         )]

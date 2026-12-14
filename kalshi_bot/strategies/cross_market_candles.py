@@ -126,9 +126,12 @@ class CrossMarketCandles(Strategy):
         return None
 
     def generate_signals(self, state: MarketState, ctx: Context) -> list[Signal]:
-        if ctx.positions.get(state.ticker) or state.yes_bid is None or state.yes_ask is None:
+        if ctx.positions.get(state.ticker):
             return []
-        if state.spread is None or not 0 < state.spread <= self.max_spread:
+        if (state.spread is not None
+                and not 0 < state.spread <= self.max_spread):
+            return []
+        if state.yes_bid is None and state.yes_ask is None:
             return []
 
         event = state.meta.get("event_ticker") or ""
@@ -163,9 +166,11 @@ class CrossMarketCandles(Strategy):
         sibling_mean = sum(sibling_moves) / len(sibling_moves)
         mid = state.mid
         if mid is None:
-            return []
+            # With one executable side, use that fresh YES quote as the anchor.
+            mid = state.yes_bid if state.yes_bid is not None else state.yes_ask
 
-        if (own_move >= self.min_move
+        if (state.yes_ask is not None
+                and own_move >= self.min_move
                 and sibling_mean > 0
                 and own_move - sibling_mean >= self.min_relative_move):
             features = state.meta.get("_paper_intelligence") or {}
@@ -184,7 +189,8 @@ class CrossMarketCandles(Strategy):
                     strategy=self.name,
                 )]
 
-        if (own_move <= -self.min_move
+        if (state.yes_bid is not None
+                and own_move <= -self.min_move
                 and sibling_mean < 0
                 and sibling_mean - own_move >= self.min_relative_move):
             features = state.meta.get("_paper_intelligence") or {}
