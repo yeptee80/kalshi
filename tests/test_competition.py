@@ -2388,3 +2388,37 @@ def test_original_profitable_chronological_strategy_holdout_can_replace_drifted_
     assert review["expected_net_per_contract"] > 0
     assert review["conservative_net_per_contract"] > 0.005
     assert review["allowed"] is True
+
+
+def test_original_recent_loss_audit_is_read_only_and_uses_known_outcomes(tmp_path):
+    conn = state.connect(tmp_path / "original-loss-audit.db")
+    arena = CompetitionArena(conn)
+    for i, (side, result, reason) in enumerate([
+        ("yes", "no", "official_settlement"),
+        ("no", None, "original_dynamic_loss_protection"),
+        ("yes", None, "original_dynamic_loss_protection"),
+    ]):
+        ticker = f"KXAUDIT-{i}"
+        conn.execute(
+            "INSERT INTO bot_competition_trades "
+            "(engine,ticker,side,contracts,entry_price,entry_fee,exit_price,exit_fee,realized_net,"
+            "strategy,fair_value_yes,market_result,opened_at,closed_at,close_reason,status,entry_context_json) "
+            "VALUES('original_champion',?,?,1,.8,.02,.7,.01,-.13,'tail_seller',.7,?,?,?,?,'closed',?)",
+            (ticker,side,result,"2026-11-01T00:00:00+00:00",
+             f"2026-11-01T00:0{i+1}:00+00:00",reason,'{"candle_bearish_score":0.8}'),
+        )
+    conn.execute("INSERT INTO markets(ticker,event_ticker,result) VALUES(?,?,?)",
+                 ("KXAUDIT-1","KXAUDIT","no"))
+    conn.commit()
+    before = conn.total_changes
+    audit = arena._recent_original_loss_audit()
+    assert [r["ticker"] for r in audit] == ["KXAUDIT-2","KXAUDIT-1","KXAUDIT-0"]
+    assert audit[0]["hold_to_settlement_net"] is None
+    assert audit[0]["outcome_status"] == "unverified"
+    assert audit[1]["hold_to_settlement_net"] == pytest.approx(.18)
+    assert audit[1]["predicted_side_probability"] == pytest.approx(.3)
+    assert audit[2]["hold_to_settlement_net"] == pytest.approx(-.82)
+    assert audit[1]["entry_context"]["candle_bearish_score"] == .8
+    arena._loss_diagnostics("original_champion")
+    assert conn.total_changes == before
+    conn.close()
