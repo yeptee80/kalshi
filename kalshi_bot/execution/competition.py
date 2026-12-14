@@ -472,6 +472,26 @@ def _entry_price(book: Book, side: str) -> float | None:
     return 1.0 - book.best_bid if book.best_bid is not None else None
 
 
+def _original_strategy_has_profitable_holdout(validation: dict | None) -> bool:
+    """Allow Original to stand on a strategy's own verified holdout if the
+    broad candle model has been disabled for drift.
+    """
+    if not isinstance(validation, dict):
+        return False
+    try:
+        samples = int(validation.get("samples") or 0)
+        holdout = int(validation.get("validation_samples") or 0)
+        brier = float(validation.get("frozen_holdout_brier"))
+        net = float(validation.get("frozen_holdout_net"))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return (
+        samples >= 100 and holdout >= 30
+        and math.isfinite(brier) and brier <= 0.10
+        and math.isfinite(net) and net > 0.0
+    )
+
+
 def _original_fresh_candle_model_blend(strategy_probability: float,
                                           model_probability: float | None,
                                           features: dict,
@@ -1640,6 +1660,10 @@ class CompetitionArena:
                 if engine == "adaptive_intelligence" and probability is not None:
                     fair = 0.5 * fair + 0.5 * float(probability)
                     raw_fair = 0.5 * raw_fair + 0.5 * float(probability)
+                original_strategy_validated = (
+                    engine == ORIGINAL_PROTECTED_BENCHMARK
+                    and _original_strategy_has_profitable_holdout(learning_status)
+                )
                 # Strategy signals express a YES probability regardless of the
                 # requested side. Review both executable contracts so that a
                 # directional strategy cannot hide a better NO/YES alternative.
@@ -1669,7 +1693,7 @@ class CompetitionArena:
                             fair_value=fair, limit_price=sig.limit_price,
                             reason=sig.reason, strategy=sig.strategy,
                         ),
-                        fair, probability,
+                        fair, probability, original_strategy_validated,
                     ))
                     if use_learning and learning_status is not None:
                         # Compare the frozen and updated estimates on this same
@@ -1683,15 +1707,14 @@ class CompetitionArena:
                             else None
                         )
                         min_edge = 0.005 if engine == ORIGINAL_PROTECTED_BENCHMARK else 0.01
+                        model_gate_required = (
+                            engine in EXPERIMENTAL_FUNDED_ENGINES
+                            or (engine == ORIGINAL_PROTECTED_BENCHMARK
+                                and not original_strategy_validated)
+                        )
                         review_flags = {
-                            "require_validated_model_for_expensive_contract": (
-                                engine in EXPERIMENTAL_FUNDED_ENGINES
-                                or engine == ORIGINAL_PROTECTED_BENCHMARK
-                            ),
-                            "require_validated_model_for_high_confidence": (
-                                engine in EXPERIMENTAL_FUNDED_ENGINES
-                                or engine == ORIGINAL_PROTECTED_BENCHMARK
-                            ),
+                            "require_validated_model_for_expensive_contract": model_gate_required,
+                            "require_validated_model_for_high_confidence": model_gate_required,
                         }
                         frozen_review = review_candidate(
                             side=side, strategy_yes_probability=raw_fair,
@@ -1744,7 +1767,7 @@ class CompetitionArena:
                                 market.ticker, side, 1, probability,
                                 reason=f"validated model with fresh underlying 1/2/4m momentum {moves}",
                                 strategy="early_underlying_momentum",
-                            ), probability, probability))
+                            ), probability, probability, False))
         # Keep Adaptive's direct model candidate in independent research only.
         # Its former funded path was sports-specific; financial replacements
         # must accumulate shadow evidence before they can receive capital.
@@ -1764,7 +1787,7 @@ class CompetitionArena:
                         Signal(market.ticker, side, 5, model_probability,
                                reason="validated adaptive model edge; both contracts reviewed",
                                strategy="adaptive_model_edge"),
-                        model_probability, model_probability,
+                        model_probability, model_probability, False,
                     ))
         return proposals
 
@@ -2806,7 +2829,7 @@ class CompetitionArena:
     def _master_consensus_shadow(self, market, book, proposals, weights):
         """One vote per strategy family, never per correlated account."""
         votes = {}
-        for sig,fair,_ in proposals:
+        for sig, fair, *_ in proposals:
             if sig.strategy in weights:
                 votes.setdefault(sig.strategy,float(fair))
         if len(votes)<2 or (market.meta.get("_paper_intelligence") or {}).get("entry_allowed") is False:
@@ -2984,9 +3007,9 @@ class CompetitionArena:
                 if engine == "master_brain":
                     unfiltered_proposals.extend(self._master_consensus_shadow(
                         research_market, book, shadow_candidates, master_weights))
-                for sig, fair, _ in shadow_candidates:
+                for sig, fair, _, _ in shadow_candidates:
                     unfiltered_proposals.append((research_market, book, sig, fair))
-                for sig, fair, model_probability in self._candidates(
+                for sig, fair, model_probability, original_strategy_validated in self._candidates(
                     engine, market, book, sets[engine], ctx, active_model, approved_master,
                     summary[engine]["candlestick_effects"],
                 ):
@@ -3056,11 +3079,13 @@ class CompetitionArena:
                         minimum_net_edge=0.005 if engine == "original_champion" else 0.01,
                         require_validated_model_for_expensive_contract=(
                             engine in EXPERIMENTAL_FUNDED_ENGINES
-                            or engine == ORIGINAL_PROTECTED_BENCHMARK
+                            or (engine == ORIGINAL_PROTECTED_BENCHMARK
+                                and not original_strategy_validated)
                         ),
                         require_validated_model_for_high_confidence=(
                             engine in EXPERIMENTAL_FUNDED_ENGINES
-                            or engine == ORIGINAL_PROTECTED_BENCHMARK
+                            or (engine == ORIGINAL_PROTECTED_BENCHMARK
+                                and not original_strategy_validated)
                         ),
                     )
                     if (engine in EXPERIMENTAL_FUNDED_ENGINES
