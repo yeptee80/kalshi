@@ -2829,7 +2829,7 @@ class CompetitionArena:
     def _master_consensus_shadow(self, market, book, proposals, weights):
         """One vote per strategy family, never per correlated account."""
         votes = {}
-        for sig,fair,_ in proposals:
+        for sig, fair, *_ in proposals:
             if sig.strategy in weights:
                 votes.setdefault(sig.strategy,float(fair))
         if len(votes)<2 or (market.meta.get("_paper_intelligence") or {}).get("entry_allowed") is False:
