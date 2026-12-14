@@ -1262,8 +1262,11 @@ class CompetitionArena:
         """Require fresh, independent evidence after Original's latest loss.
 
         Old profitable observations cannot override a new losing streak.
-        Only Original's own first executable observation per event is used;
-        a training outcome must be known before the holdout starts.
+        Use only Original's first executable observation time per event.
+        When both sides are observed at that time, pick the higher estimated
+        net using entry-time information, never settlement outcomes. A later
+        observation must not replace an earlier unresolved selection.
+        A training outcome must be known before the holdout starts.
         """
         cutoff = self.conn.execute(
             "SELECT MAX(julianday(closed_at)) FROM bot_competition_trades "
@@ -1271,17 +1274,22 @@ class CompetitionArena:
             (ORIGINAL_PROTECTED_BENCHMARK, strategy),
         ).fetchone()[0]
         rows = self.conn.execute(
-            "WITH ranked AS (SELECT COALESCE(NULLIF(event_ticker,''),ticker) event_key,"
+            "WITH eligible AS (SELECT id,COALESCE(NULLIF(event_ticker,''),ticker) event_key,"
             "julianday(created_at) observed,julianday(resolved_at) resolved,hold_net,"
-            "ROW_NUMBER() OVER(PARTITION BY COALESCE(NULLIF(event_ticker,''),ticker) "
-            "ORDER BY julianday(created_at),id) rn FROM bot_competition_experiments "
-            "WHERE engine=? AND strategy=? AND entry_fill_price IS NOT NULL "
-            "AND visible_contracts>=1 AND status='settled' AND hold_net IS NOT NULL "
-            "AND market_result IN ('yes','no') "
-            "AND julianday(created_at)<julianday(resolved_at) "
-            "AND julianday(resolved_at)<=julianday('now')) "
+            "status,market_result,"
+            "(CASE WHEN side='yes' THEN raw_fair_value_yes ELSE 1-raw_fair_value_yes END)"
+            "-entry_fill_price-COALESCE(entry_fee,0)-0.01 expected_net "
+            "FROM bot_competition_experiments WHERE engine=? AND strategy=? "
+            "AND entry_fill_price>0 AND entry_fill_price<1 AND visible_contracts>=1 "
+            "AND side IN ('yes','no') AND raw_fair_value_yes BETWEEN 0 AND 1 "
+            "AND julianday(created_at) IS NOT NULL),"
+            "ranked AS (SELECT *,ROW_NUMBER() OVER(PARTITION BY event_key "
+            "ORDER BY observed,expected_net DESC,id) rn FROM eligible) "
             "SELECT event_key,observed,resolved,hold_net FROM ranked "
-            "WHERE rn=1 AND observed>? ORDER BY observed,event_key",
+            "WHERE rn=1 AND observed>? AND expected_net>0 "
+            "AND status='settled' AND hold_net IS NOT NULL "
+            "AND market_result IN ('yes','no') AND observed<resolved "
+            "AND resolved<=julianday('now') ORDER BY observed,event_key",
             (ORIGINAL_PROTECTED_BENCHMARK, strategy, cutoff),
         ).fetchall()
         split = len(rows) * 7 // 10
@@ -2959,6 +2967,7 @@ class CompetitionArena:
                             "specialist_scope_markets": 0,
                             "out_of_scope_market_domains": Counter(),
                             "candlestick_effects": Counter(),
+                             "shadow_candlestick_effects": Counter(),
                             "unfiltered_shadow_signals": 0,
                             "unfiltered_shadow_executable": 0,
                             "unfiltered_shadow_blocked": 0} for engine in self.active_engines}
@@ -2974,6 +2983,9 @@ class CompetitionArena:
                             if engine == ORIGINAL_PROTECTED_BENCHMARK
                             else self._shadow_strategy_holdout(strategy.name)
                         )
+                        if engine == ORIGINAL_PROTECTED_BENCHMARK and include_audits:
+                            log.info("ORIGINAL LOSS RECOVERY strategy=%s streak=%d evidence=%s",
+                                     strategy.name, streak, json.dumps(shadow, sort_keys=True))
                         if not shadow["positive_holdout"]:
                             summary[engine]["paused_after_loss_streak"][strategy.name] = {
                                 "consecutive_losses": streak, "shadow_holdout": shadow,
@@ -3074,7 +3086,8 @@ class CompetitionArena:
                     research_market.meta["_paper_intelligence"] = research_features
                 shadow_candidates = self._candidates(
                     engine, research_market, book, unfiltered_sets[engine], ctx, active_model,
-                    approved_master, None, use_learning=False, relax_strategy_filters=True,
+                    approved_master, summary[engine]["shadow_candlestick_effects"],
+                    use_learning=False, relax_strategy_filters=True,
                 )
                 if engine == "master_brain":
                     unfiltered_proposals.extend(self._master_consensus_shadow(
@@ -3181,12 +3194,13 @@ class CompetitionArena:
                                       market, book, sig, fair, review, planned_contracts, review_options))
             if not proposals:
                 log.info("PAPER ENTRY INACTIVITY engine=%s states=%d financial_scope=%d "
-                         "out_of_scope=%s active_strategies=%s paused=%s shadow_candidates=%d candle_effects=%s",
+                         "out_of_scope=%s active_strategies=%s paused=%s shadow_candidates=%d candle_effects=%s shadow_candle_effects=%s",
                          engine, len(states), summary[engine]["specialist_scope_markets"],
                          dict(summary[engine]["out_of_scope_market_domains"]),
                          sorted(active_strategy_names),
                          sorted(summary[engine]["paused_after_loss_streak"]),
-                         len(unfiltered_proposals), dict(summary[engine]["candlestick_effects"]))
+                         len(unfiltered_proposals), dict(summary[engine]["candlestick_effects"]),
+                         dict(summary[engine]["shadow_candlestick_effects"]))
             if engine == ORIGINAL_PROTECTED_BENCHMARK:
                 # Prefer qualified mid-price entries at comparable net edge.
                 # Never turn a rejected proposal into an eligible one.

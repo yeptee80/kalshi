@@ -2519,3 +2519,63 @@ def test_original_loss_recovery_requires_fresh_own_chronological_events(tmp_path
     assert report["train_events"] == 0
     assert not report["positive_holdout"]
     conn.close()
+
+
+def test_original_recovery_selects_side_before_outcome_and_never_replaces_pending(tmp_path):
+    conn = state.connect(tmp_path / "original-recovery-sides.db")
+    arena = CompetitionArena(conn)
+    engine = "original_champion"
+    strategy = "cross_market_candles"
+    conn.execute(
+        "INSERT INTO bot_competition_trades "
+        "(engine,ticker,side,contracts,entry_price,entry_fee,realized_net,strategy,"
+        "fair_value_yes,opened_at,closed_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (engine,"KXLOSS","yes",1,.5,.01,-.51,strategy,.6,
+         "2026-11-20T00:00:00+00:00","2026-11-20T01:00:00+00:00","closed"),
+    )
+    start = dt.datetime(2026,11,21,tzinfo=dt.UTC)
+
+    def observe(i, side, observed, *, price, fair, outcome="no", pending=False):
+        net = None if pending else float(side == outcome) - price - .01
+        conn.execute(
+            "INSERT INTO bot_competition_experiments "
+            "(engine,ticker,side,strategy,event_ticker,time_bucket,raw_fair_value_yes,"
+            "learned_fair_value_yes,entry_fill_price,entry_fee,visible_contracts,hold_net,"
+            "market_result,status,created_at,resolved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (engine,f"KXPAIR-{i}",side,strategy,f"PAIR-{i}",
+             int(observed.timestamp())//300,fair,fair,price,.01,10,net,
+             None if pending else outcome,"pending" if pending else "settled",
+             observed.isoformat(),None if pending else (observed+dt.timedelta(minutes=1)).isoformat()),
+        )
+
+    # Candidate insertion order is YES then NO; the entry-time directional
+    # estimate favors NO. No settlement label participates in side selection.
+    for i in range(20):
+        observed = start + dt.timedelta(minutes=10*i)
+        observe(i,"yes",observed,price=.65,fair=.2)
+        observe(i,"no",observed,price=.4,fair=.2)
+    report = arena._original_loss_recovery_holdout(strategy)
+    assert report["distinct_events"] == 20
+    assert report["positive_holdout"]
+    assert report["train_net"] == 8.12
+    assert report["holdout_net"] == 3.48
+
+    # Make the six chronologically held-out predictions wrong. Selecting
+    # the eventual winner retrospectively would hide the failure.
+    conn.execute(
+        "UPDATE bot_competition_experiments SET market_result='yes',"
+        "hold_net=CASE WHEN side='yes' THEN .34 ELSE -.41 END "
+        "WHERE engine=? AND event_ticker IN (?,?,?,?,?,?)",
+        (engine, *(f"PAIR-{i}" for i in range(14,20))),
+    )
+    report = arena._original_loss_recovery_holdout(strategy)
+    assert report["holdout_net"] == -2.52
+    assert not report["positive_holdout"]
+
+    # A later successful settled record cannot displace a first pending
+    # eligible observation from the same event.
+    observed = start + dt.timedelta(days=1)
+    observe(21,"no",observed,price=.4,fair=.2,pending=True)
+    observe(21,"no",observed+dt.timedelta(minutes=10),price=.3,fair=.2)
+    assert arena._original_loss_recovery_holdout(strategy)["distinct_events"] == 20
+    conn.close()
