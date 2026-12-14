@@ -2463,13 +2463,14 @@ def test_original_loss_recovery_requires_fresh_own_chronological_events(tmp_path
     conn = state.connect(tmp_path / "original-fresh-recovery.db")
     arena = CompetitionArena(conn)
     strategy = "cross_market_candles"
-    conn.execute(
-        "INSERT INTO bot_competition_trades "
-        "(engine,ticker,side,contracts,entry_price,entry_fee,realized_net,strategy,"
-        "opened_at,closed_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        ("original_champion","KXLOSS","yes",1,.05,.01,-.06,strategy,
-         "2026-11-20T00:00:00+00:00","2026-11-20T01:00:00+00:00","closed"),
-    )
+    for i in range(4):
+        conn.execute(
+            "INSERT INTO bot_competition_trades "
+            "(engine,ticker,side,contracts,entry_price,entry_fee,realized_net,strategy,"
+            "fair_value_yes,opened_at,closed_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("original_champion",f"KXLOSS-{i}","yes",1,.05,.01,-.06,strategy,.08,
+             "2026-11-20T00:00:00+00:00","2026-11-20T01:00:00+00:00","closed"),
+        )
     def observation(index, engine, observed, resolved, event=None, net=.1):
         conn.execute(
             "INSERT INTO bot_competition_experiments "
@@ -2489,6 +2490,15 @@ def test_original_loss_recovery_requires_fresh_own_chronological_events(tmp_path
         observation(i,"champion_copy_a",observed.isoformat(),
                     (observed+dt.timedelta(minutes=1)).isoformat())
     assert not arena._original_loss_recovery_holdout(strategy)["positive_holdout"]
+    class CandleSignal(PositiveEdge):
+        name = strategy
+    arena.strategy_sets = lambda champion: {"original_champion": [CandleSignal()]}
+    arena._shadow_strategy_holdout = lambda name: {"positive_holdout": True}
+    report = arena.run([], {}, Context(), [], {}, engine_names=("original_champion",),
+                       include_audits=False)
+    paused = report["engines"]["original_champion"]["paused_after_loss_streak"]
+    assert paused[strategy]["consecutive_losses"] == 4
+    assert not paused[strategy]["shadow_holdout"]["positive_holdout"]
     # Same-event repeats from before the loss cannot be fresh evidence.
     observation(100,"original_champion",after.isoformat(),
                 (after+dt.timedelta(minutes=1)).isoformat(),event="E0")
