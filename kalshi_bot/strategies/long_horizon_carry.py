@@ -104,9 +104,9 @@ class LongHorizonCarry(Strategy):
         if htc is None or not (self.min_hours_to_close <= htc <= self.max_hours_to_close):
             return []
         bid, ask = state.yes_bid, state.yes_ask
-        if bid is None or ask is None or bid <= 0.0 or ask >= 1.0:
+        if ask is None or ask <= 0.0 or ask >= 1.0:
             return []
-        if ask - bid > self.max_spread:
+        if bid is not None and ask - bid > self.max_spread:
             return []
         if not (self.min_price <= ask <= self.max_price):
             return []
@@ -129,12 +129,13 @@ class LongHorizonCarry(Strategy):
         # and float error (0.339999...+0.04) must not reject the boundary case
         if fair - ask - taker_fee(ask, 1) < self.min_net_edge - 1e-9:
             return []
-        limit = bid if self.prefer_maker else ask
+        limit = bid if self.prefer_maker and bid is not None else ask
+        spread_description = f"{ask - bid:.2f}" if bid is not None else "unavailable"
         return [Signal(
             ticker=state.ticker, side="yes", contracts=self.contracts,
             fair_value=fair,
             limit_price=limit,
-            reason=(f"lh carry ask={ask:.2f} spread={ask - bid:.2f} "
+            reason=(f"lh carry ask={ask:.2f} spread={spread_description} "
                     f"htc={htc / 24:.0f}d"),
             strategy=self.name,
         )]

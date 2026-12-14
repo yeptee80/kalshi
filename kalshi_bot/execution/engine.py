@@ -103,6 +103,7 @@ ORIGINAL_COVERAGE_SCAN_INTERVAL_SECONDS = 30.0
 ORIGINAL_COVERAGE_BATCH_SIZE = 10
 ORIGINAL_COVERAGE_BATCHES_PER_SCAN = 4
 ORIGINAL_COVERAGE_REPORT_WINDOW_SECONDS = 300.0
+ORIGINAL_COVERAGE_FAILED_ATTEMPT_RETRY_SECONDS = 120.0
 
 DEFAULT_SERIES = ["AUTO"]
 DEFAULT_STRATEGIES = ["cross_market_candles"]
@@ -115,11 +116,11 @@ MODEL_ENTRY_SLIPPAGE_BUFFER = 0.01
 
 
 def _original_quote_skip_reason(book: Book) -> str | None:
-    """Explain unusable entry snapshots before spending time on market features."""
+    """Skip only books with no executable YES ask or NO bid."""
     if book.empty:
         return "empty_orderbook"
-    if book.best_bid is None or book.best_ask is None:
-        return "incomplete_two_sided_orderbook"
+    if not book.asks and not book.bids:
+        return "no_executable_entry_quote"
     return None
 
 
@@ -1256,7 +1257,7 @@ class ExecutionEngine:
             if (_market_domain(market) == "financial"
                     and not market.meta.get("_paper_position_only")
                     and market_accepts_entries(market.meta, dt.datetime.now(dt.UTC))):
-                if market.yes_bid is not None and market.yes_ask is not None:
+                if market.yes_bid is not None or market.yes_ask is not None:
                     self._original_recently_reviewed[market.ticker] = now
                     self._original_coverage_reviewed[market.ticker] = now
 
@@ -1289,7 +1290,7 @@ class ExecutionEngine:
             book = books.get(ticker)
             if (cached is None or book is None or cached[0] is not book
                     or now - cached[1] > CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS
-                    or book.best_bid is None or book.best_ask is None):
+                    or (not book.asks and not book.bids)):
                 continue
             chosen.append(copy.deepcopy(market))
             selected.add(ticker)
@@ -1445,7 +1446,9 @@ class ExecutionEngine:
             remaining = [m for m in remaining
                          if clock - self._original_recently_reviewed.get(str(m.get("ticker")), -1e9)
                          >= ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS
-                         and clock - self._original_coverage_attempted.get(str(m.get("ticker")), -1e9) >= 30]
+                         and clock - self._original_coverage_attempted.get(
+                             str(m.get("ticker")), -1e9
+                         ) >= ORIGINAL_COVERAGE_FAILED_ATTEMPT_RETRY_SECONDS]
             remaining.sort(key=lambda m: (
                 clock - self._original_coverage_reviewed.get(str(m.get("ticker")), -1e9)
                 < ORIGINAL_COVERAGE_REPORT_WINDOW_SECONDS,
@@ -1500,6 +1503,9 @@ class ExecutionEngine:
         quote_errors = 0
         empty_books = 0
         incomplete_books = 0
+        fresh_entry_quote_books = 0
+        fresh_two_sided_quote_books = 0
+        fresh_one_sided_quote_books = 0
         late_entry_gate_skips = 0
         # Multiple contracts on the same underlying share identical external
         # candle/spot snapshots during this scan. Read/analyze each asset once.
@@ -1525,13 +1531,19 @@ class ExecutionEngine:
                 quote_errors += 1
                 log.debug("fast-scanner quote unavailable for %s (%s)", ticker, type(exc).__name__)
                 continue
+            if book.best_bid is None or book.best_ask is None:
+                incomplete_books += 1
             quote_skip_reason = _original_quote_skip_reason(book)
             if quote_skip_reason == "empty_orderbook":
                 empty_books += 1
                 continue
-            if quote_skip_reason == "incomplete_two_sided_orderbook":
-                incomplete_books += 1
+            if quote_skip_reason is not None:
                 continue
+            fresh_entry_quote_books += 1
+            if book.best_bid is not None and book.best_ask is not None:
+                fresh_two_sided_quote_books += 1
+            else:
+                fresh_one_sided_quote_books += 1
 
             market = copy.deepcopy(market)
             recent_candles = state.recent_live_candles(
@@ -1591,6 +1603,8 @@ class ExecutionEngine:
                     "last_scan_empty_books": empty_books,
                     "last_scan_incomplete_books": incomplete_books,
                     "last_scan_fresh_two_sided_quotes": 0,
+                    "last_scan_fresh_entry_quotes": 0,
+                    "last_scan_one_sided_books": 0,
                     "last_scan_late_entry_gate_skips": 0,
                 })
             metrics.update({
@@ -1640,7 +1654,9 @@ class ExecutionEngine:
                 "last_scan_quote_errors": quote_errors,
                 "last_scan_empty_books": empty_books,
                 "last_scan_incomplete_books": incomplete_books,
-                "last_scan_fresh_two_sided_quotes": len(states) + late_entry_gate_skips,
+                "last_scan_fresh_two_sided_quotes": fresh_two_sided_quote_books,
+                "last_scan_fresh_entry_quotes": fresh_entry_quote_books,
+                "last_scan_one_sided_books": fresh_one_sided_quote_books,
                 "last_scan_late_entry_gate_skips": late_entry_gate_skips,
             })
         metrics.update({

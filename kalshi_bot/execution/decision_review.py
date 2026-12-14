@@ -78,8 +78,8 @@ def review_candidate(*, side: str, strategy_yes_probability: float,
     failure_modes = []
     if filled + 1e-9 < float(requested_contracts):
         failure_modes.append("visible depth cannot fill requested size")
-    if spread is None or spread > 0.08:
-        failure_modes.append("wide or incomplete two-sided quote")
+    if spread is not None and spread > 0.08:
+        failure_modes.append("wide two-sided quote")
     if disagreement > 0.08:
         failure_modes.append("strategy estimate conflicts with validated model")
     if raw_net is None or raw_net <= 0:
@@ -106,7 +106,7 @@ def review_candidate(*, side: str, strategy_yes_probability: float,
         filled + 1e-9 >= float(requested_contracts)
         and executable_price is not None and fee is not None
         and conservative_net is not None and conservative_net >= minimum_net_edge
-        and (spread is not None and 0.0 <= spread <= 0.20)
+        and (spread is None or 0.0 <= spread <= 0.20)
         and remaining_upside is not None and remaining_upside >= minimum_net_edge
         and not expensive_without_model
         and not extreme_without_model
@@ -117,6 +117,7 @@ def review_candidate(*, side: str, strategy_yes_probability: float,
         "validated_model_side_probability": model_side_probability,
         "conservative_side_probability": probability,
         "market_implied_yes_mid": market_mid,
+        "single_sided_executable_quote": bool(spread is None and executable_price is not None),
         "executable_entry_price": executable_price,
         "filled_visible_contracts": filled,
         "requested_contracts": float(requested_contracts),

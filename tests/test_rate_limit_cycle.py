@@ -584,7 +584,7 @@ def test_discovery_prioritizes_btc_eth_then_rotates_other_markets(tmp_path):
     db.close()
 
 
-def test_original_supplemental_only_uses_fresh_new_two_sided_financial_quotes(tmp_path):
+def test_original_supplemental_uses_fresh_new_executable_financial_quotes(tmp_path):
     import datetime as dt
     from kalshi_bot.execution.util import Book
     from kalshi_bot.strategies.base import Context, MarketState
@@ -619,9 +619,9 @@ def test_original_supplemental_only_uses_fresh_new_two_sided_financial_quotes(tm
     engine.competition = Competition()
     engine._review_original_supplemental(candidates, books, Context(), None)
     engine._review_original_supplemental(candidates, books, Context(), None)
-    assert calls == [(("original_champion",), ["KXBTC15M-NEW"], False)]
+    assert calls == [(("original_champion",), ["KXBTC15M-NEW", "KXBTC15M-ONE-SIDED"], False)]
     metrics = json.loads(state.get_status(conn, "original_supplemental_scan"))
-    assert metrics["additional_market_reviews"] == 1
+    assert metrics["additional_market_reviews"] == 2
     assert metrics["last_markets_evaluated"] == 0
     assert metrics["additional_api_requests"] == 0
     assert metrics["paper_only"]

@@ -69,9 +69,12 @@ class TailSeller(Strategy):
         if htc is None or htc > self.max_hours_to_close or htc < 0:
             return []
         bid, ask = state.yes_bid, state.yes_ask
-        if bid is None or ask is None:
+        if bid is None or not self.min_premium <= bid <= self.max_tail_ask:
             return []
-        if bid < self.min_premium or ask > self.max_tail_ask:
+        # The executable NO ask is the complement of the YES bid. A missing
+        # YES ask must not erase that one-sided quote; when present, it still
+        # confirms the contract remains inside the observed tail band.
+        if ask is not None and ask > self.max_tail_ask:
             return []
 
         event = state.meta.get("event_ticker") or state.ticker.rsplit("-", 1)[0]

@@ -143,12 +143,25 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
         underlying_candles or [], observed_at=observed_at,
         base_minutes=underlying_interval_minutes,
     )
+    yes_entry_available = ask is not None and ask_depth >= 1
+    no_entry_available = bid is not None and bid_depth >= 1
+    entry_quote_sides = tuple(
+        side for side, available in (("yes", yes_entry_available), ("no", no_entry_available))
+        if available
+    )
+    valid_prices = (
+        (bid is None or 0.0 <= float(bid) <= 1.0)
+        and (ask is None or 0.0 <= float(ask) <= 1.0)
+        and (not both_sides or float(bid) <= float(ask))
+    )
     reasons = []
     if not both_sides:
-        reasons.append("two_sided_book_missing")
+        reasons.append("two_sided_observation_unavailable")
+    if not entry_quote_sides:
+        reasons.append("no_executable_entry_depth")
     if crossed:
         reasons.append("crossed_book")
-    if bid_depth < 1 or ask_depth < 1:
+    if both_sides and (bid_depth < 1 or ask_depth < 1):
         reasons.append("insufficient_top_five_depth")
     if spread is not None and spread > 0.20:
         reasons.append("spread_over_20c")
@@ -157,10 +170,14 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
     # Entries require an internally valid live two-sided quote. Candle data is
     # useful context but is not required for non-candle strategies.
     observation_allowed = (
-        both_sides and not crossed and 0.0 <= float(bid) <= 1.0
-        and 0.0 <= float(ask) <= 1.0 and float(bid) <= float(ask)
+        both_sides and not crossed and valid_prices
     )
-    entry_allowed = observation_allowed and bid_depth >= 1 and ask_depth >= 1 and spread <= 0.20
+    # One fresh executable YES ask or NO ask (complement of the YES bid) is
+    # enough for entry review. Learning labels still require a two-sided quote.
+    entry_allowed = (
+        bool(entry_quote_sides) and not crossed and valid_prices
+        and (spread is None or 0.0 <= spread <= 0.20)
+    )
     values = {
         "mid": mid,
         "spread": spread,
@@ -208,6 +225,7 @@ def extract_market_features(book: Book, candles: list[dict], *, observed_at: flo
         "quality": "reliable" if entry_allowed else "unreliable",
         "observation_allowed": observation_allowed,
         "entry_allowed": entry_allowed,
+        "entry_quote_sides": entry_quote_sides,
         "rejection_reasons": reasons,
         "candlestick_context": {
             "category": str(category or "unknown"),

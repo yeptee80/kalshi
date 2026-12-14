@@ -153,3 +153,55 @@ def test_original_repaired_recent_momentum_enters_only_when_full_risk_review_pas
     assert trade[2] * trade[1] + trade[3] <= 24
     assert trade[4] == "cross_market_candles"
     conn.close()
+
+
+
+def test_one_sided_candle_momentum_enters_only_the_quoted_direction():
+    now = dt.datetime.fromtimestamp(600, dt.UTC)
+    own_ticker = "KXBTC15M-26DEC060700-00"
+    other_ticker = "KXETH15M-26DEC060700-00"
+    sibling = [
+        {"end_ts": 120, "close": 0.10, "event_ticker": "EV-ETH", "series_ticker": "KXETH15M"},
+        {"end_ts": 240, "close": 0.10, "event_ticker": "EV-ETH", "series_ticker": "KXETH15M"},
+        {"end_ts": 360, "close": 0.10, "event_ticker": "EV-ETH", "series_ticker": "KXETH15M"},
+        {"end_ts": 540, "close": 0.11, "event_ticker": "EV-ETH", "series_ticker": "KXETH15M"},
+    ]
+    upward = [
+        {"end_ts": 120, "close": 0.10, "event_ticker": "EV-BTC", "series_ticker": "KXBTC15M"},
+        {"end_ts": 240, "close": 0.11, "event_ticker": "EV-BTC", "series_ticker": "KXBTC15M"},
+        {"end_ts": 360, "close": 0.11, "event_ticker": "EV-BTC", "series_ticker": "KXBTC15M"},
+        {"end_ts": 540, "close": 0.15, "event_ticker": "EV-BTC", "series_ticker": "KXBTC15M"},
+    ]
+    yes_only = MarketState(
+        ticker=own_ticker, ts=now, yes_bid=None, yes_ask=0.05, last=0.05,
+        meta={"event_ticker": "EV-BTC", "series_ticker": "KXBTC15M",
+              "_paper_category": "Crypto", "_paper_market_type": "15_minute"},
+    )
+    context = Context(market_candles={
+        own_ticker: upward, other_ticker: sibling,
+    })
+    yes_signals = CrossMarketCandles().generate_signals(yes_only, context)
+    assert len(yes_signals) == 1
+    assert yes_signals[0].side == "yes"
+
+    downward = [
+        {"end_ts": 120, "close": 0.90, "event_ticker": "EV-BTC", "series_ticker": "KXBTC15M"},
+        {"end_ts": 240, "close": 0.89, "event_ticker": "EV-BTC", "series_ticker": "KXBTC15M"},
+        {"end_ts": 360, "close": 0.88, "event_ticker": "EV-BTC", "series_ticker": "KXBTC15M"},
+        {"end_ts": 540, "close": 0.84, "event_ticker": "EV-BTC", "series_ticker": "KXBTC15M"},
+    ]
+    no_only = MarketState(
+        ticker=own_ticker, ts=now, yes_bid=0.95, yes_ask=None, last=0.95,
+        meta={"event_ticker": "EV-BTC", "series_ticker": "KXBTC15M",
+              "_paper_category": "Crypto", "_paper_market_type": "15_minute"},
+    )
+    context.market_candles[own_ticker] = downward
+    context.market_candles[other_ticker] = [
+        {"end_ts": 120, "close": 0.90, "event_ticker": "EV-ETH", "series_ticker": "KXETH15M"},
+        {"end_ts": 240, "close": 0.90, "event_ticker": "EV-ETH", "series_ticker": "KXETH15M"},
+        {"end_ts": 360, "close": 0.90, "event_ticker": "EV-ETH", "series_ticker": "KXETH15M"},
+        {"end_ts": 540, "close": 0.89, "event_ticker": "EV-ETH", "series_ticker": "KXETH15M"},
+    ]
+    no_signals = CrossMarketCandles().generate_signals(no_only, context)
+    assert len(no_signals) == 1
+    assert no_signals[0].side == "no"

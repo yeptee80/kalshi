@@ -31,9 +31,29 @@ def test_book_features_detect_quality_pressure_and_trend():
     assert features["spot_price"] == 65000
 
 
-def test_missing_or_crossed_book_blocks_entries():
-    no_ask = parse_orderbook({"orderbook_fp": {"yes_dollars": [["0.5", "10"]], "no_dollars": []}})
-    assert extract_market_features(no_ask, [], observed_at=1200)["entry_allowed"] is False
+def test_single_sided_book_allows_only_its_executable_entry_side():
+    yes_only = parse_orderbook({"orderbook_fp": {
+        "yes_dollars": [], "no_dollars": [["0.40", "10"]],
+    }})
+    yes_features = extract_market_features(yes_only, [], observed_at=1200)
+    assert yes_features["entry_allowed"] is True
+    assert yes_features["observation_allowed"] is False
+    assert yes_features["entry_quote_sides"] == ("yes",)
+    assert yes_features["quality"] == "reliable"
+
+    no_only = parse_orderbook({"orderbook_fp": {
+        "yes_dollars": [["0.40", "10"]], "no_dollars": [],
+    }})
+    no_features = extract_market_features(no_only, [], observed_at=1200)
+    assert no_features["entry_allowed"] is True
+    assert no_features["observation_allowed"] is False
+    assert no_features["entry_quote_sides"] == ("no",)
+
+    empty = parse_orderbook({"orderbook_fp": {"yes_dollars": [], "no_dollars": []}})
+    assert extract_market_features(empty, [], observed_at=1200)["entry_allowed"] is False
+
+
+def test_crossed_two_sided_book_still_blocks_entries():
     crossed = parse_orderbook({"orderbook_fp": {
         "yes_dollars": [["0.65", "10"]], "no_dollars": [["0.50", "10"]],
     }})
