@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import math
 import sqlite3
+from collections import Counter
 
 from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.execution import state
@@ -426,8 +427,10 @@ def _candlestick_pattern_backtest(rows) -> dict:
         selected.extend(band_groups[:10])
         price_band_summary[band] = {
             "groups_evaluated": len(band_groups),
-            "opportunities": sum(item["events"] for item in band_groups),
-            "rejected_opportunities": sum(item["rejected_opportunities"] for item in band_groups),
+            "pattern_event_observations": sum(item["events"] for item in band_groups),
+            "rejected_pattern_event_observations": sum(
+                item["rejected_opportunities"] for item in band_groups
+            ),
             "profitable_holdout_groups": sum(
                 item["chronological_holdout_profitable_after_cost_stress"]
                 for item in band_groups
