@@ -49,6 +49,14 @@ class LargePaperEntry(Strategy):
         return [Signal(market.ticker, "yes", 1000, 0.80,
                        reason="sizing-limit test", strategy=self.name)]
 
+class ValidatedTailSeller(Strategy):
+    name = "tail_seller"
+    single_sided_shadow_signal = True
+
+    def generate_signals(self, market, ctx):
+        return [Signal(market.ticker, "no", 25, 0.012,
+                       reason="validated positive-net tail-seller test", strategy=self.name)]
+
 
 def market(result=""):
     now = dt.datetime.now(dt.UTC)
@@ -364,6 +372,37 @@ def test_original_sizer_falls_back_to_one_qualified_high_price_contract():
         allow_original_one_lot_fallback=True,
     )
     assert count == 0
+
+
+def test_original_tail_seller_zero_size_reaches_final_one_contract_review(tmp_path):
+    conn = state.connect(tmp_path / "original-tail-seller-zero-size.db")
+    arena = CompetitionArena(conn, active_engines=("original_champion",))
+    strategy = ValidatedTailSeller()
+    arena.strategy_sets = lambda champion: {"original_champion": [strategy]}
+    arena._calibrate_probability = lambda engine, name, event, probability: (
+        probability, {
+            "samples": 500, "validation_samples": 150,
+            "frozen_holdout_brier": 0.06, "frozen_holdout_net": 2.4,
+        },
+    )
+
+    candidate = market()
+    ticker = candidate.ticker
+    book = Book(bids=[(0.08, 25)], asks=[(0.10, 25)])
+    report = arena.run([candidate], {ticker: book}, Context(), [strategy], {})
+
+    row = conn.execute(
+        "SELECT contracts,side,status,entry_price FROM bot_competition_trades "
+        "WHERE engine='original_champion' AND ticker=?",
+        (ticker,),
+    ).fetchone()
+    assert report["engines"]["original_champion"]["entries"] == 1
+    assert row is not None and row[0] == 1 and row[1] == "no" and row[2] == "open"
+    assert row[3] == pytest.approx(0.92)
+    assert conn.execute(
+        "SELECT cash FROM bot_competition_accounts WHERE engine='original_champion'"
+    ).fetchone()[0] < 1000
+    conn.close()
 
 
 @pytest.mark.parametrize("engine", ["original_champion", "champion_copy_b", "technical_quant"])
