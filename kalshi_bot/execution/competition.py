@@ -1258,6 +1258,45 @@ class CompetitionArena:
                 "holdout_events": len(holdout), "train_net": round(train_net, 4),
                 "holdout_net": round(holdout_net, 4), "positive_holdout": valid}
 
+    def _original_loss_recovery_holdout(self, strategy: str) -> dict:
+        """Require fresh, independent evidence after Original's latest loss.
+
+        Old profitable observations cannot override a new losing streak.
+        Only Original's own first executable observation per event is used;
+        a training outcome must be known before the holdout starts.
+        """
+        cutoff = self.conn.execute(
+            "SELECT MAX(julianday(closed_at)) FROM bot_competition_trades "
+            "WHERE engine=? AND strategy=? AND status='closed' AND realized_net<0",
+            (ORIGINAL_PROTECTED_BENCHMARK, strategy),
+        ).fetchone()[0]
+        rows = self.conn.execute(
+            "WITH ranked AS (SELECT COALESCE(NULLIF(event_ticker,''),ticker) event_key,"
+            "julianday(created_at) observed,julianday(resolved_at) resolved,hold_net,"
+            "ROW_NUMBER() OVER(PARTITION BY COALESCE(NULLIF(event_ticker,''),ticker) "
+            "ORDER BY julianday(created_at),id) rn FROM bot_competition_experiments "
+            "WHERE engine=? AND strategy=? AND entry_fill_price IS NOT NULL "
+            "AND visible_contracts>=1 AND status='settled' AND hold_net IS NOT NULL "
+            "AND market_result IN ('yes','no') "
+            "AND julianday(created_at)<julianday(resolved_at) "
+            "AND julianday(resolved_at)<=julianday('now')) "
+            "SELECT event_key,observed,resolved,hold_net FROM ranked "
+            "WHERE rn=1 AND observed>? ORDER BY observed,event_key",
+            (ORIGINAL_PROTECTED_BENCHMARK, strategy, cutoff),
+        ).fetchall()
+        split = len(rows) * 7 // 10
+        holdout = rows[split:]
+        train = [row for row in rows[:split] if holdout and row[2] < holdout[0][1]]
+        # hold_net includes recorded entry fees/slippage; stress another cent.
+        train_net = sum(float(row[3]) - 0.01 for row in train)
+        holdout_net = sum(float(row[3]) - 0.01 for row in holdout)
+        valid = (len(train) >= 14 and len(holdout) >= 6
+                 and train_net > 0 and holdout_net > 0)
+        return {"distinct_events": len(rows), "train_events": len(train),
+                "holdout_events": len(holdout), "train_net": round(train_net, 4),
+                "holdout_net": round(holdout_net, 4), "positive_holdout": valid,
+                "validation_scope": "original_only_after_latest_loss"}
+
     @staticmethod
     def _shared_market_feed(states: list[MarketState], books: dict[str, Book]) -> dict:
         """Summarize the exact same quote universe passed to every engine."""
@@ -2930,7 +2969,11 @@ class CompetitionArena:
                 for strategy in sets[engine]:
                     streak = self._loss_streak(engine, strategy.name)
                     if streak >= STRATEGY_LOSS_STREAK_PAUSE:
-                        shadow = self._shadow_strategy_holdout(strategy.name)
+                        shadow = (
+                            self._original_loss_recovery_holdout(strategy.name)
+                            if engine == ORIGINAL_PROTECTED_BENCHMARK
+                            else self._shadow_strategy_holdout(strategy.name)
+                        )
                         if not shadow["positive_holdout"]:
                             summary[engine]["paused_after_loss_streak"][strategy.name] = {
                                 "consecutive_losses": streak, "shadow_holdout": shadow,
