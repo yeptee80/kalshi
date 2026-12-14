@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import sqlite3
+from collections import Counter
 
 from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.execution import state
@@ -41,6 +43,8 @@ def record_shadow_signal(
             "candlestick_context": context.get("candlestick_context") or {},
             "independent_decision_review": context.get("independent_decision_review") or {},
             "features": {key: context.get(key) for key in (
+                "momentum_3", "momentum_10", "realized_volatility",
+                "microprice_delta", "depth_imbalance", "spread",
                 "candle_bullish_score", "candle_bearish_score", "candle_rsi_14",
                 "candle_macd_histogram", "candle_ma_trend_strength",
                 "spot_candle_bullish_score", "spot_candle_bearish_score",
@@ -166,23 +170,41 @@ def shadow_performance(conn: sqlite3.Connection) -> list[dict]:
 
 
 def _candlestick_pattern_backtest(rows) -> dict:
-    """Chronologically score settled candle-pattern shadow entries after fees.
+    """Evaluate candle entries by executable side/price and paired exit policy.
 
-    Entries are hypothetical one-contract quotes. Outcomes come only from
-    settled shadow rows; no live/account state is changed by this report.
+    Only officially settled shadow opportunities are used. Exit policies are
+    scored on the same chronological holdout: an early exit uses its observed
+    net only when its trigger fired; otherwise that policy holds to settlement.
+    No live/account state is changed by this report.
     """
     directions = {
-        "bullish_engulfing": 1, "bullish_harami": 1, "hammer": 1,
-        "inverted_hammer": 1, "morning_star": 1, "three_white_soldiers": 1,
-        "marubozu_bullish": 1, "breakout_up": 1, "false_breakout_down": 1,
-        "uptrend_pullback_recovery": 1, "uptrend_continuation": 1,
-        "bear_trend_exhaustion": 1,
-        "bearish_engulfing": -1, "bearish_harami": -1, "hanging_man": -1,
-        "shooting_star": -1, "evening_star": -1, "three_black_crows": -1,
-        "marubozu_bearish": -1, "breakout_down": -1, "false_breakout_up": -1,
-        "downtrend_pullback_rejection": -1, "downtrend_continuation": -1,
-        "bull_trend_exhaustion": -1,
+        "downtrend_continuation": -1,
+        "breakout_down": -1,
+        "uptrend_continuation": 1,
+        "breakout_up": 1,
     }
+    price_bands = (
+        ("10_to_30c", 0.10, 0.30),
+        ("30_to_50c", 0.30, 0.50),
+        ("50_to_70c", 0.50, 0.70),
+        ("70_to_80c", 0.70, 0.80),
+        ("80_to_90c", 0.80, 0.90),
+        ("90_to_95c", 0.90, 0.95),
+    )
+
+    def price_band(entry: float) -> str:
+        for name, lower, upper in price_bands:
+            if lower <= entry < upper or (name == "90_to_95c" and entry == upper):
+                return name
+        return "under_10c" if entry < 0.10 else "over_95c"
+
+    def finite_number(value):
+        try:
+            result = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return result if math.isfinite(result) else None
+
     buckets = {}
     seen = set()
     for row in rows:
@@ -193,6 +215,23 @@ def _candlestick_pattern_backtest(rows) -> dict:
                 continue
             payload = json.loads(row["market_context_json"] or "{}")
             candle_context = payload.get("candlestick_context") or {}
+            features = payload.get("features") or {}
+            momentum_3 = finite_number(features.get("momentum_3"))
+            momentum_10 = finite_number(features.get("momentum_10"))
+            side_direction = 1 if side == "yes" else -1
+            directional_momentum = [
+                value * side_direction for value in (momentum_3, momentum_10)
+                if value is not None and abs(value) > 1e-12
+            ]
+            if not directional_momentum:
+                momentum_alignment = "unknown"
+            elif all(value > 0 for value in directional_momentum):
+                momentum_alignment = "aligned"
+            elif all(value < 0 for value in directional_momentum):
+                momentum_alignment = "opposed"
+            else:
+                momentum_alignment = "mixed"
+
             created = str(row["created_at"] or "")
             close = str(row["market_close_time"] or "")
             expiry_bucket = "unknown"
@@ -211,8 +250,17 @@ def _candlestick_pattern_backtest(rows) -> dict:
                                  else "over_1h")
             except (TypeError, ValueError, AttributeError):
                 pass
-            price_bucket = ("50_to_80c" if 0.50 <= entry <= 0.80
-                            else "under_50c" if entry < 0.50 else "over_80c")
+
+            acted = bool(row["acted"])
+            skip_reason = str(row["skip_reason"] or "").strip()
+            decision_status = (
+                "acted" if acted else
+                "shadow_only" if not skip_reason or skip_reason.lower() in {
+                    "shadow only", "parallel shadow only",
+                } else "rejected"
+            )
+            result = str(row["market_result"] or "").lower()
+            price_bucket = price_band(entry)
             strategy = str(row["strategy"] or "unknown")
             event = str(row["event_key"] or row["ticker"])
             for source in ("market", "underlying"):
@@ -220,13 +268,16 @@ def _candlestick_pattern_backtest(rows) -> dict:
                 for timeframe, frame in (report.get("by_timeframe") or {}).items():
                     for pattern in frame.get("patterns") or ():
                         pattern = str(pattern).lower()
-                        direction = directions.get(pattern, 0)
-                        if not direction:
+                        direction = directions.get(pattern)
+                        if direction is None:
                             continue
                         aligned = ((side == "yes") == (direction > 0))
-                        key = (strategy, source, str(timeframe), pattern,
-                               "aligned" if aligned else "opposing",
-                               price_bucket, expiry_bucket)
+                        key = (
+                            strategy, source, str(timeframe), pattern,
+                            "aligned" if aligned else "opposing",
+                            side, price_bucket, expiry_bucket,
+                            momentum_alignment, decision_status,
+                        )
                         dedup_key = (key, event)
                         if dedup_key in seen:
                             continue
@@ -238,11 +289,58 @@ def _candlestick_pattern_backtest(rows) -> dict:
                                       if row["quick_exit_pnl"] is not None else None),
                             "trailing": (float(row["trailing_exit_pnl"])
                                          if row["trailing_exit_pnl"] is not None else None),
+                            "momentum_3": momentum_3,
+                            "momentum_10": momentum_10,
+                            "market_result": result,
+                            "skip_reason": skip_reason,
                         })
         except (TypeError, ValueError, KeyError, json.JSONDecodeError):
             continue
 
+    def exit_policy_metrics(values):
+        """Compare hold, quick and trailing policies on identical opportunities."""
+        policies = {}
+        for name, exit_column in (
+            ("hold_to_settlement", None),
+            ("quick_exit", "quick"),
+            ("trailing_exit", "trailing"),
+        ):
+            nets = []
+            triggers = 0
+            for item in values:
+                did_exit = exit_column is not None and item[exit_column] is not None
+                net = item[exit_column] if did_exit else item["hold"]
+                if did_exit:
+                    triggers += 1
+                # Shadow PnL includes fees. Apply entry slippage to every policy
+                # and exit slippage only where an early exit actually filled.
+                slippage = 0.01 + (0.01 if did_exit else 0.0)
+                nets.append((float(net), slippage))
+            fee_net = sum(value for value, _ in nets)
+            stressed = sum(value - cost for value, cost in nets)
+            baseline = policies.get("hold_to_settlement", {}).get(
+                "net_after_fees_and_slippage"
+            )
+            policies[name] = {
+                "samples": len(values),
+                "triggered_exits": triggers,
+                "net_after_fees": round(fee_net, 4),
+                "net_after_fees_and_slippage": round(stressed, 4),
+                "delta_vs_settlement_after_cost_stress": (
+                    0.0 if name == "hold_to_settlement" else None
+                ),
+                "wins": sum(value - cost > 0 for value, cost in nets),
+                "losses": sum(value - cost < 0 for value, cost in nets),
+            }
+            if name != "hold_to_settlement" and baseline is not None:
+                policies[name]["delta_vs_settlement_after_cost_stress"] = round(
+                    stressed - baseline, 4
+                )
+        return policies
+
     groups = []
+    minimum_total_events = 100
+    minimum_holdout_events = 30
     for key, samples in buckets.items():
         samples.sort(key=lambda item: item["created_at"])
         split = int(len(samples) * 0.70)
@@ -252,71 +350,112 @@ def _candlestick_pattern_backtest(rows) -> dict:
         if not validation:
             continue
 
-        def net(values, column, stress):
-            selected = [item[column] for item in values if item[column] is not None]
-            return {
-                "samples": len(selected),
-                "net_after_fees": round(sum(selected), 4),
-                "net_after_fees_and_slippage": round(
-                    sum(selected) - len(selected) * 0.01, 4),
-                "wins": sum(value > 0 for value in selected),
-                "losses": sum(value < 0 for value in selected),
-                "slippage_assumption_per_contract": 0.01 if selected else None,
-                "slippage_stage": stress,
-            }
-        strategy, source, timeframe, pattern, alignment, price_bucket, expiry_bucket = key
-        hold = net(validation, "hold", "entry")
+        def hold_net(values):
+            return round(sum(item["hold"] for item in values), 4)
+
+        training_policies = exit_policy_metrics(train)
+        validation_policies = exit_policy_metrics(validation)
+        selected_policy = max(
+            training_policies,
+            key=lambda name: (
+                training_policies[name]["net_after_fees_and_slippage"],
+                name == "hold_to_settlement",
+            ),
+        )
+        training_selected_net = training_policies[selected_policy][
+            "net_after_fees_and_slippage"
+        ]
+        validation_selected_net = validation_policies[selected_policy][
+            "net_after_fees_and_slippage"
+        ]
+        validated = (
+            len(samples) >= minimum_total_events
+            and len(validation) >= minimum_holdout_events
+            and training_selected_net > 0.0
+            and validation_selected_net > 0.0
+        )
+        (strategy, source, timeframe, pattern, alignment, side, price_bucket,
+         expiry_bucket, momentum_alignment, decision_status) = key
+        holdout_results = Counter(item["market_result"] for item in validation)
+        rejected_reasons = Counter(
+            item["skip_reason"] for item in samples
+            if decision_status == "rejected" and item["skip_reason"]
+        )
+        momentum_3_values = [item["momentum_3"] for item in samples
+                             if item["momentum_3"] is not None]
+        momentum_10_values = [item["momentum_10"] for item in samples
+                              if item["momentum_10"] is not None]
         groups.append({
             "strategy": strategy, "source": source, "timeframe_minutes": timeframe,
-            "pattern": pattern, "alignment": alignment, "entry_price_band": price_bucket,
+            "pattern": pattern, "alignment": alignment, "side": side,
+            "entry_price_band": price_bucket,
             "time_to_close_band": expiry_bucket,
+            "momentum_alignment": momentum_alignment,
+            "decision_status": decision_status,
             "events": len(samples), "training_events": len(train),
             "validation_events": len(validation),
-            "training_hold_net_after_entry_fees": round(
-                sum(item["hold"] for item in train), 4),
-            "validation_hold": hold,
-            "validation_quick_exit": net(validation, "quick", "exit"),
-            "validation_trailing_exit": net(validation, "trailing", "exit"),
-            "chronological_holdout_positive_after_cost_stress": (
-                hold["samples"] >= 10 and hold["net_after_fees_and_slippage"] > 0
-            ),
+            "official_validation_outcomes": dict(holdout_results),
+            "rejected_opportunities": sum(rejected_reasons.values()),
+            "rejection_reasons": dict(rejected_reasons),
+            "mean_momentum_3": round(sum(momentum_3_values) / len(momentum_3_values), 6)
+            if momentum_3_values else None,
+            "mean_momentum_10": round(sum(momentum_10_values) / len(momentum_10_values), 6)
+            if momentum_10_values else None,
+            "training_hold_net_after_fees": hold_net(train),
+            "training_hold_net_after_cost_stress": training_policies[
+                "hold_to_settlement"
+            ]["net_after_fees_and_slippage"],
+            "training_exit_policies_identical_opportunities": training_policies,
+            "training_selected_exit_policy": selected_policy,
+            "validation_hold_net_after_fees": hold_net(validation),
+            "validation_exit_policies_identical_opportunities": validation_policies,
+            "validation_selected_policy_net_after_cost_stress": validation_selected_net,
+            "chronological_holdout_profitable_after_cost_stress": validated,
         })
+
     sort_key = lambda item: (
-        not item["chronological_holdout_positive_after_cost_stress"],
-        -item["validation_hold"]["net_after_fees_and_slippage"],
-        -item["validation_events"], item["strategy"], item["pattern"],
+        not item["chronological_holdout_profitable_after_cost_stress"],
+        -item["validation_selected_policy_net_after_cost_stress"],
+        -item["validation_events"], item["side"], item["strategy"], item["pattern"],
     )
     groups.sort(key=sort_key)
-    price_bands = ("under_50c", "50_to_80c", "over_80c")
+    band_names = tuple(name for name, _, _ in price_bands) + ("under_10c", "over_95c")
     selected = []
     price_band_summary = {}
-    for band in price_bands:
+    for band in band_names:
         band_groups = [item for item in groups if item["entry_price_band"] == band]
         selected.extend(band_groups[:10])
         price_band_summary[band] = {
             "groups_evaluated": len(band_groups),
-            "profitable_holdout_groups": sum(
-                item["chronological_holdout_positive_after_cost_stress"]
-                for item in band_groups
+            "pattern_event_observations": sum(item["events"] for item in band_groups),
+            "rejected_pattern_event_observations": sum(
+                item["rejected_opportunities"] for item in band_groups
             ),
-            "best_holdout_net_after_fees_and_slippage": (
-                band_groups[0]["validation_hold"]["net_after_fees_and_slippage"]
-                if band_groups else None
+            "profitable_holdout_groups": sum(
+                item["chronological_holdout_profitable_after_cost_stress"]
+                for item in band_groups
             ),
             "returned_groups": min(10, len(band_groups)),
         }
     selected.sort(key=sort_key)
     return {
-        "method": "officially settled candle shadow entries; first event per strategy/pattern/band; 70/30 chronological split; entry fee included; 1c adverse slippage stress",
+        "method": (
+            "officially settled shadow opportunities; event-deduplicated within "
+            "strategy/pattern/side/price/momentum/disposition; 70/30 chronological "
+            "split; train-selected exit policy scored on identical holdout events; "
+            "fees included and 1c entry plus conditional 1c exit slippage stress"
+        ),
+        "focus_patterns": list(directions),
         "groups": selected,
         "groups_evaluated": len(groups),
         "price_band_summary": price_band_summary,
         "profitable_holdout_groups": sum(
-            item["chronological_holdout_positive_after_cost_stress"] for item in groups
+            item["chronological_holdout_profitable_after_cost_stress"] for item in groups
         ),
-        "minimum_holdout_events_for_profit_flag": 10,
+        "minimum_total_events_for_validation": minimum_total_events,
+        "minimum_holdout_events_for_validation": minimum_holdout_events,
+        "early_exit_fallback": "settlement outcome when that exit trigger did not occur",
     }
-
 
 def shadow_research_report(conn: sqlite3.Connection) -> dict:
     """Report raw and event-deduplicated counterfactual performance.
@@ -329,7 +468,8 @@ def shadow_research_report(conn: sqlite3.Connection) -> dict:
     rows = conn.execute(
         "SELECT t.id,t.strategy,t.ticker,t.side,t.entry_price,t.entry_fee,t.hold_pnl,"
         "t.quick_exit_pnl,t.trailing_exit_pnl,t.market_result,t.signal_bucket,t.created_at,"
-        "t.market_close_time,t.market_context_json,COALESCE(NULLIF(m.event_ticker,''),t.ticker) event_key,"
+        "t.market_close_time,t.market_context_json,t.acted,t.skip_reason,"
+        "COALESCE(NULLIF(m.event_ticker,''),t.ticker) event_key,"
         "COALESCE(NULLIF(s.category,''),NULLIF(sr.category,''),'unknown') category "
         "FROM bot_shadow_trades t LEFT JOIN markets m ON m.ticker=t.ticker "
         "LEFT JOIN bot_market_scan_state s ON s.ticker=t.ticker "
