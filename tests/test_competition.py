@@ -339,6 +339,20 @@ def test_original_sizer_falls_back_to_one_qualified_high_price_contract():
     assert count == 1
     assert review["allowed"]
 
+    # If the multi-contract size rounded to zero, reconsider exactly one lot
+    # only when its own fee-aware review, available cash, and visible depth pass.
+    count, review = _review_sized_lot(
+        "original_champion", 25, 0, 25, 1.0, options,
+        allow_original_one_lot_fallback=True,
+    )
+    assert count == 1
+    assert review["allowed"]
+    count, _ = _review_sized_lot(
+        "original_champion", 25, 0, 25, 0.50, options,
+        allow_original_one_lot_fallback=True,
+    )
+    assert count == 0
+
 
 @pytest.mark.parametrize("engine", ["original_champion", "champion_copy_b", "technical_quant"])
 @pytest.mark.parametrize("side", ["yes", "no"])

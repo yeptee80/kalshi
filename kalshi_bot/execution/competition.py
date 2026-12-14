@@ -290,6 +290,18 @@ def _review_sized_lot(engine: str, requested: float, cap: int,
                     visible_contracts,
                 ) == 1):
             return 1, review
+    if (allow_original_one_lot_fallback and engine == ORIGINAL_PROTECTED_BENCHMARK
+            and max_contracts == 0 and requested_count > 0 and visible_contracts >= 1
+            and fallback.get("allowed")):
+        # A zero preliminary cap can come from a multi-contract reward/risk
+        # scaler. Recheck one actual contract, but never exceed real depth,
+        # cash budget, or the fee-aware review.
+        price = fallback.get("executable_entry_price")
+        net = fallback.get("conservative_net_per_contract")
+        if (price is not None and net is not None
+                and float(price) + taker_fee(float(price), 1) <= budget + 1e-9
+                and scaler(1, price, net, visible_contracts) >= 1):
+            return 1, fallback
     return 0, fallback
 
 
