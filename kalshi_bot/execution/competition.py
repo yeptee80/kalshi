@@ -3205,7 +3205,9 @@ class CompetitionArena:
                         reason = "competition_aggregate_exposure_cap"
                     elif price >= cash:
                         reason = "insufficient_competition_cash"
-                if reason == "eligible" and planned_contracts < 1:
+                if (reason == "eligible" and planned_contracts < 1
+                        and not (engine == ORIGINAL_PROTECTED_BENCHMARK
+                                 and str(sig.strategy) == "tail_seller")):
                     reason = "risk_size_or_visible_depth_below_one_contract"
                 contracts = 0
                 if reason == "eligible" and price is not None:
