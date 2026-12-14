@@ -180,41 +180,98 @@ async def test_shadow_only_market_is_resolved_without_a_real_position(tmp_path):
 
 
 
-def test_candlestick_shadow_backtest_uses_official_settlements_and_early_price_band(tmp_path):
+def test_candlestick_backtest_stratifies_sides_bands_rejections_and_paired_exits(tmp_path):
     conn = state.connect(tmp_path / "candle-shadow-backtest.db")
     base = dt.datetime(2026, 11, 1, tzinfo=dt.UTC)
-    context = {
-        "candlestick_context": {
-            "market": {"by_timeframe": {
-                "1": {"patterns": ["bullish_engulfing"]},
-            }},
-            "underlying": {},
-        },
-        "candle_bullish_score": 0.9,
-    }
-    for i in range(40):
-        ticker = f"KXCANDLE-BT-{i}"
-        opened = base + dt.timedelta(minutes=i)
-        signal = Signal(ticker, "yes", 1, 0.72, strategy="experiment_candlestick_reversal")
-        assert record_shadow_signal(
-            conn, signal, 0.60, observed_at=opened, market_context=context,
-        )
-        assert settle_shadow_trades(
-            conn, ticker, "yes", market_close_time=(opened + dt.timedelta(minutes=5)).isoformat(),
-        ) == 1
+    patterns = [
+        ("yes", 0.20, "breakout_up", "10_to_30c", 100),
+        ("no", 0.40, "breakout_down", "30_to_50c", 100),
+        ("yes", 0.60, "uptrend_continuation", "50_to_70c", 1),
+        ("no", 0.75, "downtrend_continuation", "70_to_80c", 1),
+        ("yes", 0.85, "breakout_up", "80_to_90c", 1),
+        ("no", 0.925, "downtrend_continuation", "90_to_95c", 1),
+    ]
+
+    for side, price, pattern, expected_band, count in patterns:
+        side_direction = 1 if side == "yes" else -1
+        for i in range(count):
+            ticker = f"KXCANDLE-{expected_band}-{side}-{i}"
+            opened = base + dt.timedelta(days=len(expected_band), minutes=i)
+            outcome = "yes" if side == "yes" else "no"
+            conn.execute(
+                "INSERT INTO markets(ticker,event_ticker,status,result) VALUES(?,?,?,?)",
+                (ticker, f"EVENT-{ticker}", "settled", outcome),
+            )
+            signal = Signal(
+                ticker, side, 1, 0.80 if side == "yes" else 0.20,
+                strategy="experiment_candlestick_reversal",
+            )
+            context = {
+                "candlestick_context": {
+                    "market": {"by_timeframe": {"1": {"patterns": [pattern]}}},
+                    "underlying": {},
+                },
+                "momentum_3": side_direction * 0.02,
+                "momentum_10": side_direction * 0.03,
+            }
+            assert record_shadow_signal(
+                conn, signal, price, observed_at=opened, acted=False,
+                skip_reason="risk review rejected", market_context=context,
+            )
+            assert settle_shadow_trades(
+                conn, ticker, outcome,
+                market_close_time=(opened + dt.timedelta(minutes=5)).isoformat(),
+            ) == 1
+            if count > 1:
+                conn.execute(
+                    "UPDATE bot_shadow_trades SET quick_exit_pnl=?,trailing_exit_pnl=? "
+                    "WHERE ticker=?",
+                    (0.10 if i % 2 == 0 else None,
+                     0.14 if i % 4 == 0 else None, ticker),
+                )
+    conn.commit()
 
     report = shadow_research_report(conn)
     candle_bt = report["candlestick_pattern_backtest"]
-    group = next(
+    yes_group = next(
         item for item in candle_bt["groups"]
-        if item["pattern"] == "bullish_engulfing"
-        and item["entry_price_band"] == "50_to_80c"
-        and item["alignment"] == "aligned"
+        if item["pattern"] == "breakout_up"
+        and item["side"] == "yes"
+        and item["entry_price_band"] == "10_to_30c"
     )
-    assert candle_bt["profitable_holdout_groups"] >= 1
-    assert candle_bt["price_band_summary"]["50_to_80c"]["groups_evaluated"] >= 1
-    assert group["events"] == 40
-    assert group["validation_events"] == 12
-    assert group["validation_hold"]["net_after_fees_and_slippage"] > 0
-    assert group["chronological_holdout_positive_after_cost_stress"] is True
+    no_group = next(
+        item for item in candle_bt["groups"]
+        if item["pattern"] == "breakout_down"
+        and item["side"] == "no"
+        and item["entry_price_band"] == "30_to_50c"
+    )
+
+    assert set(candle_bt["price_band_summary"]) >= {
+        "10_to_30c", "30_to_50c", "50_to_70c",
+        "70_to_80c", "80_to_90c", "90_to_95c",
+    }
+    assert yes_group["decision_status"] == "rejected"
+    assert yes_group["rejected_opportunities"] == 100
+    assert yes_group["rejection_reasons"] == {"risk review rejected": 100}
+    assert yes_group["events"] == 100
+    assert yes_group["validation_events"] == 30
+    assert yes_group["momentum_alignment"] == "aligned"
+    assert yes_group["official_validation_outcomes"] == {"yes": 30}
+    assert yes_group["validation_exit_policies_identical_opportunities"][
+        "hold_to_settlement"
+    ]["samples"] == 30
+    assert yes_group["validation_exit_policies_identical_opportunities"][
+        "quick_exit"
+    ]["samples"] == 30
+    assert yes_group["validation_exit_policies_identical_opportunities"][
+        "quick_exit"
+    ]["triggered_exits"] == 15
+    assert yes_group["validation_exit_policies_identical_opportunities"][
+        "trailing_exit"
+    ]["triggered_exits"] == 8
+    assert yes_group["training_selected_exit_policy"] == "hold_to_settlement"
+    assert yes_group["chronological_holdout_profitable_after_cost_stress"] is True
+    assert no_group["side"] == "no"
+    assert no_group["momentum_alignment"] == "aligned"
+    assert no_group["entry_price_band"] == "30_to_50c"
     conn.close()
