@@ -374,7 +374,21 @@ def test_original_sizer_falls_back_to_one_qualified_high_price_contract():
     assert count == 0
 
 
-def test_original_tail_seller_zero_size_reaches_final_one_contract_review(tmp_path):
+def test_original_tail_seller_zero_size_reaches_final_one_contract_review(tmp_path, monkeypatch):
+    import kalshi_bot.execution.competition as competition_module
+    from kalshi_bot.execution.decision_review import review_candidate
+
+    real_sizer = competition_module._review_sized_lot
+    calls = 0
+
+    def zero_initial_size(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return 0, review_candidate(**args[6], requested_contracts=1)
+        return real_sizer(*args, **kwargs)
+
+    monkeypatch.setattr(competition_module, "_review_sized_lot", zero_initial_size)
     conn = state.connect(tmp_path / "original-tail-seller-zero-size.db")
     arena = CompetitionArena(conn, active_engines=("original_champion",))
     strategy = ValidatedTailSeller()
@@ -396,6 +410,7 @@ def test_original_tail_seller_zero_size_reaches_final_one_contract_review(tmp_pa
         "WHERE engine='original_champion' AND ticker=?",
         (ticker,),
     ).fetchone()
+    assert calls == 2
     assert report["engines"]["original_champion"]["entries"] == 1
     assert row is not None and row[0] == 1 and row[1] == "no" and row[2] == "open"
     assert row[3] == pytest.approx(0.92)
