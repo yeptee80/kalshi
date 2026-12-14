@@ -2422,3 +2422,38 @@ def test_original_recent_loss_audit_is_read_only_and_uses_known_outcomes(tmp_pat
     arena._loss_diagnostics("original_champion")
     assert conn.total_changes == before
     conn.close()
+
+
+def test_original_one_lot_immediate_stop_brent_regression(tmp_path, monkeypatch):
+    from kalshi_bot.execution import competition as module
+    candidate = market()
+    candidate.meta["close_time"] = (candidate.ts + dt.timedelta(hours=18)).isoformat()
+    candidate.meta["_paper_intelligence"] = {"realized_volatility": .0025, "entry_allowed": True}
+    book = Book(bids=[(.08, 25)], asks=[(.10, 25)])
+    assert module._original_entry_already_at_stop(candidate, book, "no", .012, .92, 1)
+    assert not module._original_entry_already_at_stop(
+        candidate, Book(bids=[(.08,25)], asks=[(.08,25)]), "no", .012, .92, 1)
+    assert not module._original_entry_already_at_stop(
+        candidate, Book(bids=[(.08,25)], asks=[]), "no", .012, .92, 1)
+    real_sizer = module._review_sized_lot
+    calls = 0
+    def zero_initial_size(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return 0, module.review_candidate(**args[5], requested_contracts=1)
+        return real_sizer(*args, **kwargs)
+    monkeypatch.setattr(module, "_review_sized_lot", zero_initial_size)
+    conn = state.connect(tmp_path / "original-brent-stop.db")
+    arena = CompetitionArena(conn, active_engines=("original_champion",))
+    strategy = ValidatedTailSeller()
+    arena.strategy_sets = lambda champion: {"original_champion": [strategy]}
+    arena._calibrate_probability = lambda engine,name,event,probability: (
+        probability, {"samples":500,"validation_samples":150,
+                      "frozen_holdout_brier":.06,"frozen_holdout_net":2.4})
+    report = arena.run([candidate], {candidate.ticker:book}, Context(), [strategy], {})
+    assert report["engines"]["original_champion"]["entries"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM bot_competition_trades").fetchone()[0] == 0
+    assert conn.execute("SELECT reason FROM bot_competition_decisions WHERE engine='original_champion'").fetchone()[0] == "original_entry_already_at_dynamic_stop"
+    assert conn.execute("SELECT cash FROM bot_competition_accounts WHERE engine='original_champion'").fetchone()[0] == 1000
+    conn.close()
