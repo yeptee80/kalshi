@@ -385,7 +385,7 @@ def test_original_tail_seller_zero_size_reaches_final_one_contract_review(tmp_pa
         nonlocal calls
         calls += 1
         if calls == 1:
-            return 0, review_candidate(**args[6], requested_contracts=1)
+            return 0, review_candidate(**args[5], requested_contracts=1)
         return real_sizer(*args, **kwargs)
 
     monkeypatch.setattr(competition_module, "_review_sized_lot", zero_initial_size)
