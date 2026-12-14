@@ -44,7 +44,7 @@ from kalshi_bot.execution.decision_review import review_candidate
 from kalshi_bot import storage
 from kalshi_bot.execution.intelligence import (
     FEATURE_NAMES, extract_market_features, market_feature_report,
-    market_supports_learning_observation, predict_yes, record_feature_sample,
+    model_is_live_eligible, market_supports_learning_observation, predict_yes, record_feature_sample,
     resolve_feature_sample,
     training_samples_from_database, MODEL_MIN_SAMPLES,
 )
