@@ -3230,6 +3230,10 @@ class CompetitionArena:
                             engine, float(sig.contracts), contracts,
                             int(review.get("filled_visible_contracts") or 0),
                             max_cost, review_options,
+                            allow_original_one_lot_fallback=(
+                                engine == ORIGINAL_PROTECTED_BENCHMARK
+                                and str(sig.strategy) == "tail_seller"
+                            ),
                         )
                         price = review["executable_entry_price"]
                     else:

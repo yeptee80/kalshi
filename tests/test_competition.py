@@ -347,6 +347,18 @@ def test_original_sizer_falls_back_to_one_qualified_high_price_contract():
     )
     assert count == 1
     assert review["allowed"]
+
+    # The final budget recheck uses the same narrow fallback when it receives
+    # a one-lot cap after the initial multi-contract scaler returned zero.
+    count, _ = _review_sized_lot("original_champion", 25, 1, 25, 1.0, options)
+    assert count == 0
+    count, review = _review_sized_lot(
+        "original_champion", 25, 1, 25, 1.0, options,
+        allow_original_one_lot_fallback=True,
+    )
+    assert count == 1
+    assert review["allowed"]
+
     count, _ = _review_sized_lot(
         "original_champion", 25, 0, 25, 0.50, options,
         allow_original_one_lot_fallback=True,
