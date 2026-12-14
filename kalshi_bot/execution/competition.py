@@ -3686,8 +3686,63 @@ class CompetitionArena:
         return {"unique_official_binary_events": len(rows), "confidence_bins": bins,
                 "method": "one earliest closed trade per event; directional side probability"}
 
+    def _recent_original_loss_audit(self) -> list[dict]:
+        """Read-only audit of the latest three losses, including known terminal outcomes."""
+        rows = self.conn.execute(
+            "SELECT t.id,t.ticker,t.strategy,t.category,t.side,t.contracts,t.entry_price,"
+            "t.entry_fee,t.exit_price,t.exit_fee,t.realized_net,t.fair_value_yes,"
+            "t.entry_reason,t.entry_context_json,t.close_reason,t.opened_at,t.closed_at,"
+            "t.market_result,m.result,o.result,o.settlement_value "
+            "FROM bot_competition_trades t LEFT JOIN markets m ON m.ticker=t.ticker "
+            "LEFT JOIN bot_adaptive_official_outcomes o ON o.ticker=t.ticker "
+            "WHERE t.engine='original_champion' AND t.status='closed' AND t.realized_net<0 "
+            "ORDER BY t.closed_at DESC,t.id DESC LIMIT 3"
+        ).fetchall()
+        audit = []
+        for (trade_id,ticker,strategy,category,side,contracts,entry,entry_fee,exit_price,
+             exit_fee,net,fair_yes,entry_reason,raw_context,close_reason,opened,closed,
+             stored_result,market_result,cached_result,scalar) in rows:
+            results = {str(r).lower() for r in (stored_result,market_result,cached_result)
+                       if str(r).lower() in {"yes","no","void","scalar"}}
+            result = next(iter(results)) if len(results) == 1 else None
+            payout = None
+            if result in {"yes","no"}:
+                payout = float(result == side)
+            elif result == "void":
+                payout = 0.5
+            elif result == "scalar":
+                if close_reason == "official_settlement" and exit_price is not None:
+                    payout = float(exit_price)
+                elif scalar is not None and 0 <= float(scalar) <= 1:
+                    payout = float(scalar) if side == "yes" else 1.0-float(scalar)
+            try:
+                context = json.loads(raw_context or "{}")
+            except (TypeError,ValueError):
+                context = {}
+            if not isinstance(context,dict):
+                context = {}
+            hold_net = ((payout-float(entry))*float(contracts)-float(entry_fee)
+                        if payout is not None else None)
+            audit.append({
+                "trade_id":trade_id,"ticker":ticker,"strategy":strategy,"category":category,
+                "side":side,"contracts":contracts,"entry_price":entry,"entry_fee":entry_fee,
+                "exit_price":exit_price,"exit_fee":exit_fee,"realized_net":net,
+                "predicted_side_probability":(float(fair_yes) if side == "yes" else 1-float(fair_yes))
+                    if fair_yes is not None else None,
+                "entry_reason":entry_reason,"entry_context":context,"close_reason":close_reason,
+                "opened_at":opened,"closed_at":closed,"official_result":result,
+                "outcome_status":"conflicting" if len(results)>1 else "known" if payout is not None else "unverified",
+                "hold_to_settlement_net":round(hold_net,6) if hold_net is not None else None,
+            })
+        return audit
+
     def _loss_diagnostics(self, engine: str) -> list[dict]:
         """Summarize realized loss causes without changing trading decisions."""
+        if engine == ORIGINAL_PROTECTED_BENCHMARK:
+            audit = self._recent_original_loss_audit()
+            if audit != getattr(self, "_last_original_loss_audit", None):
+                log.info("ORIGINAL RECENT LOSS AUDIT %s", json.dumps(audit, sort_keys=True))
+                self._last_original_loss_audit = audit
         rows = self.conn.execute(
             "SELECT category,strategy,COALESCE(NULLIF(close_reason,''),'unknown'),COUNT(*),"
             "SUM(realized_net),AVG(realized_net),AVG(entry_fee+exit_fee),"
