@@ -847,12 +847,34 @@ class ExecutionEngine:
                         candidate = result.get("candidate") or {}
                         log.info(
                             "adaptive market model candidate rejected; validated model preserved: "
-                            "n=%d reason=%s fresh_validation=%s brier=%s baseline=%s active_brier=%s",
+                            "n=%d reason=%s fresh_validation=%s brier=%s baseline=%s active_brier=%s "
+                            "market_brier=%s",
                             sample_count, result.get("rejection_reason", "candidate_failed_validation"),
                             result.get("fresh_validation_count", candidate.get("validation_count")),
                             candidate.get("validation_brier"), candidate.get("baseline_brier"),
                             candidate.get("active_model_fresh_validation_brier"),
+                            result.get("active_model_fresh_market_brier"),
                         )
+                        # Preserve the old model and all its learning data, but
+                        # do not let a drifted model veto entries when the same
+                        # fresh chronological holdout shows it trailing market.
+                        if (active.get("validated")
+                                and result.get("active_model_live_eligible") is False):
+                            active["live_eligible"] = False
+                            active["live_eligibility_reason"] = (
+                                "fresh_chronological_holdout_failed_market_benchmark"
+                            )
+                            active["live_eligibility_checked_at"] = now_iso()
+                            state.set_status(
+                                self.conn, "adaptive_market_model",
+                                json.dumps(active, sort_keys=True),
+                            )
+                            log.warning(
+                                "adaptive market model retained for records but disabled for live "
+                                "probabilities: active_brier=%s market_brier=%s",
+                                candidate.get("active_model_fresh_validation_brier"),
+                                result.get("active_model_fresh_market_brier"),
+                            )
                     else:
                         log.info(
                             "adaptive market model is waiting for resolved data: n=%d status=%s fresh_validation=%s",
@@ -2680,7 +2702,7 @@ class ExecutionEngine:
             "competition": competition_report,
             "historical_trade_audit": trade_audit,
             "adaptive_model": {
-                "active": bool(active_model.get("validated")),
+                "active": bool(active_model.get("validated") and active_model.get("live_eligible") is not False),
                 "sample_count": active_model.get("sample_count", 0),
                 "available_training_samples": model_samples,
                 "minimum_samples": 100,
@@ -2749,8 +2771,9 @@ class ExecutionEngine:
             for index, name in enumerate(model_feature_names)
             if index < len(model_weights) and name in candle_feature_names
         }
-        log.info("CANDLE PROBABILITY MODEL validated=%s validation_brier=%s feature_weights=%s",
+        log.info("CANDLE PROBABILITY MODEL validated=%s live_eligible=%s validation_brier=%s feature_weights=%s",
                  bool(active_model.get("validated")),
+                 active_model.get("live_eligible") is not False,
                  active_model.get("validation_brier"), candle_model_weights)
         log.info(
             "CANDLE ANALYSIS market_series=%d underlying_series=%d coverage=%s patterns=%s "
