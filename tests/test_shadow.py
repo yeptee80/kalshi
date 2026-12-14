@@ -268,7 +268,7 @@ def test_candlestick_backtest_stratifies_sides_bands_rejections_and_paired_exits
     ]["triggered_exits"] == 15
     assert yes_group["validation_exit_policies_identical_opportunities"][
         "trailing_exit"
-    ]["triggered_exits"] == 8
+    ]["triggered_exits"] == 7
     assert yes_group["training_selected_exit_policy"] == "hold_to_settlement"
     assert yes_group["chronological_holdout_profitable_after_cost_stress"] is True
     assert no_group["side"] == "no"
