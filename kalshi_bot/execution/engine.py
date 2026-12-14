@@ -1945,6 +1945,31 @@ class ExecutionEngine:
             active_model = json.loads(active_model_raw)
         except (TypeError, ValueError):
             active_model = {}
+        try:
+            training_report = json.loads(
+                state.get_status(self.conn, "adaptive_market_model_training", "{}") or "{}"
+            )
+        except (TypeError, ValueError):
+            training_report = {}
+        if not model_is_live_eligible(active_model, training_report):
+            active_model["live_eligible"] = False
+            active_model["live_eligibility_reason"] = (
+                "fresh_chronological_holdout_failed_market_benchmark"
+            )
+            active_model["live_eligibility_checked_at"] = now_iso()
+            state.set_status(
+                self.conn, "adaptive_market_model",
+                json.dumps(active_model, sort_keys=True),
+            )
+            log.warning(
+                "adaptive market model retained for records but disabled for live "
+                "probabilities using persisted chronological validation: active_brier=%s market_brier=%s",
+                ((training_report.get("candidate") or {}).get(
+                    "active_model_fresh_validation_brier")
+                 if isinstance(training_report.get("candidate"), dict) else None),
+                (training_report.get("active_model_fresh_market_brier")
+                 if isinstance(training_report, dict) else None),
+            )
 
         book_failures = Counter()
         market_book_unavailable = Counter()
