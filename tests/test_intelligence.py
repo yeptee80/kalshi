@@ -7,7 +7,8 @@ import math
 from kalshi_bot.execution import state
 from kalshi_bot.execution.intelligence import (
     FEATURE_NAMES, extract_market_features, market_supports_learning_observation,
-    market_feature_report, predict_yes, record_feature_sample, resolve_feature_sample, train_candidate,
+    market_feature_report, model_is_live_eligible, predict_yes, record_feature_sample,
+    resolve_feature_sample, train_candidate,
     training_samples_from_database,
 )
 from kalshi_bot.execution.util import parse_orderbook
@@ -492,3 +493,15 @@ def test_drifted_model_is_preserved_but_not_used_for_live_predictions():
         predict_yes(model, {"mid": 0.75}, allow_ineligible=True),
         1 / (1 + math.exp(-2)), rel_tol=1e-12,
     )
+
+def test_persisted_legacy_drift_report_disables_stale_model_immediately():
+    active = {"validated": True}
+    report = {
+        "status": "rejected",
+        "candidate": {
+            "active_model_fresh_validation_brier": 0.13627115100923445,
+            "market_implied_brier": 0.0880089933799342,
+        },
+    }
+    assert model_is_live_eligible(active, report) is False
+    assert model_is_live_eligible(active, {"status": "insufficient_data"}) is True

@@ -596,6 +596,34 @@ def train_candidate(samples: list[tuple[str, str, str]], active: dict | None = N
     return {"status": "activated", **common, "active_model_preserved": False}
 
 
+def model_is_live_eligible(model: dict | None, training_report: dict | None) -> bool:
+    """Check the active model against its latest persisted chronological report.
+
+    Older training reports predate the explicit live_eligible flag, so use
+    their candidate's fresh active-model and market Brier scores when present.
+    """
+    if not model or not model.get("validated") or model.get("live_eligible") is False:
+        return False
+    report = training_report if isinstance(training_report, dict) else {}
+    if report.get("status") != "rejected":
+        return True
+    if report.get("active_model_live_eligible") is False:
+        return False
+    candidate = report.get("candidate")
+    candidate = candidate if isinstance(candidate, dict) else {}
+    active_brier = candidate.get("active_model_fresh_validation_brier")
+    market_brier = (report.get("active_model_fresh_market_brier")
+                    if report.get("active_model_fresh_market_brier") is not None
+                    else candidate.get("market_implied_brier"))
+    try:
+        active_brier, market_brier = float(active_brier), float(market_brier)
+    except (TypeError, ValueError, OverflowError):
+        return True
+    if not math.isfinite(active_brier) or not math.isfinite(market_brier):
+        return True
+    return active_brier <= market_brier - 0.005
+
+
 def predict_yes(model: dict | None, features: dict, *,
                allow_ineligible: bool = False) -> float | None:
     if (not model or not model.get("validated")
