@@ -1,5 +1,6 @@
 from kalshi_bot.execution.decision_review import review_candidate
 from kalshi_bot.execution.util import Book
+import pytest
 
 
 def test_quantitative_review_uses_executable_vwap_fee_and_uncertainty():

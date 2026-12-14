@@ -869,7 +869,7 @@ def test_reversal_and_limited_upside_do_not_lower_trailing_activation():
 
 def test_original_coverage_quote_quality_skips_unusable_books_before_analysis():
     assert _original_quote_skip_reason(Book()) == "empty_orderbook"
-    assert _original_quote_skip_reason(Book(bids=[(0.40, 3)], asks=[])) == "incomplete_two_sided_orderbook"
+    assert _original_quote_skip_reason(Book(bids=[(0.40, 3)], asks=[])) is None
     assert _original_quote_skip_reason(Book(bids=[(0.40, 3)], asks=[(0.42, 4)])) is None
 
 

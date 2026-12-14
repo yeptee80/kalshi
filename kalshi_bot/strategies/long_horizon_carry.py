@@ -130,11 +130,12 @@ class LongHorizonCarry(Strategy):
         if fair - ask - taker_fee(ask, 1) < self.min_net_edge - 1e-9:
             return []
         limit = bid if self.prefer_maker and bid is not None else ask
+        spread_description = f"{ask - bid:.2f}" if bid is not None else "unavailable"
         return [Signal(
             ticker=state.ticker, side="yes", contracts=self.contracts,
             fair_value=fair,
             limit_price=limit,
-            reason=(f"lh carry ask={ask:.2f} spread={ask - bid:.2f} "
+            reason=(f"lh carry ask={ask:.2f} spread={spread_description} "
                     f"htc={htc / 24:.0f}d"),
             strategy=self.name,
         )]
