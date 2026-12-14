@@ -2457,3 +2457,55 @@ def test_original_one_lot_immediate_stop_brent_regression(tmp_path, monkeypatch)
     assert conn.execute("SELECT reason FROM bot_competition_decisions WHERE engine='original_champion'").fetchone()[0] == "original_entry_already_at_dynamic_stop"
     assert conn.execute("SELECT cash FROM bot_competition_accounts WHERE engine='original_champion'").fetchone()[0] == 1000
     conn.close()
+
+
+def test_original_loss_recovery_requires_fresh_own_chronological_events(tmp_path):
+    conn = state.connect(tmp_path / "original-fresh-recovery.db")
+    arena = CompetitionArena(conn)
+    strategy = "cross_market_candles"
+    conn.execute(
+        "INSERT INTO bot_competition_trades "
+        "(engine,ticker,side,contracts,entry_price,entry_fee,realized_net,strategy,"
+        "opened_at,closed_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        ("original_champion","KXLOSS","yes",1,.05,.01,-.06,strategy,
+         "2026-11-20T00:00:00+00:00","2026-11-20T01:00:00+00:00","closed"),
+    )
+    def observation(index, engine, observed, resolved, event=None, net=.1):
+        conn.execute(
+            "INSERT INTO bot_competition_experiments "
+            "(engine,ticker,side,strategy,event_ticker,time_bucket,raw_fair_value_yes,"
+            "learned_fair_value_yes,entry_fill_price,visible_contracts,hold_net,"
+            "market_result,status,created_at,resolved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (engine,f"KXREPLAY-{engine}-{index}","yes",strategy,event or f"E{index}",index,
+             .8,.8,.6,10,net,"yes","settled",observed,resolved),
+        )
+    before = dt.datetime(2026,11,19,tzinfo=dt.UTC)
+    after = dt.datetime(2026,11,21,tzinfo=dt.UTC)
+    for i in range(20):
+        observed = before + dt.timedelta(minutes=5*i)
+        observation(i,"original_champion",observed.isoformat(),
+                    (observed+dt.timedelta(minutes=1)).isoformat())
+        observed = after + dt.timedelta(minutes=5*i)
+        observation(i,"champion_copy_a",observed.isoformat(),
+                    (observed+dt.timedelta(minutes=1)).isoformat())
+    assert not arena._original_loss_recovery_holdout(strategy)["positive_holdout"]
+    # Same-event repeats from before the loss cannot be fresh evidence.
+    observation(100,"original_champion",after.isoformat(),
+                (after+dt.timedelta(minutes=1)).isoformat(),event="E0")
+    assert arena._original_loss_recovery_holdout(strategy)["distinct_events"] == 0
+    # Fresh independent events; every training label is known before holdout.
+    for i in range(20):
+        observed = after + dt.timedelta(minutes=5*i)
+        observation(200+i,"original_champion",observed.isoformat(),
+                    (observed+dt.timedelta(minutes=1)).isoformat())
+    report = arena._original_loss_recovery_holdout(strategy)
+    assert report["positive_holdout"] is True
+    assert report["train_events"] == 14 and report["holdout_events"] == 6
+    # Later-resolving training labels cannot leak into the holdout.
+    conn.execute("UPDATE bot_competition_experiments SET resolved_at=? "
+                 "WHERE engine='original_champion' AND time_bucket>=200 AND time_bucket<214",
+                 ((after+dt.timedelta(days=1)).isoformat(),))
+    report = arena._original_loss_recovery_holdout(strategy)
+    assert report["train_events"] == 0
+    assert not report["positive_holdout"]
+    conn.close()
