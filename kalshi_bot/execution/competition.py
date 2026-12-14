@@ -157,6 +157,23 @@ def _dynamic_stop_loss(context: dict, entry_fill: float) -> tuple[float, str]:
     return stop, "atr_volatility_time_liquidity_adjusted"
 
 
+def _original_entry_already_at_stop(market: MarketState, book: Book, side: str,
+                                    fair_yes: float, price: float, contracts: int) -> bool:
+    """Reject a lot that its unchanged defensive stop would immediately liquidate."""
+    if contracts < 1:
+        return False
+    levels = book.bids if side == "yes" else book.asks
+    liquidation = _visible_fill(levels[:5], float(contracts), complement=side == "no")
+    if liquidation is None:
+        # A missing opposite quote is not proof that the stop has been crossed.
+        return False
+    exit_price = max(0.0, liquidation - EXPERIMENT_EXIT_SLIPPAGE)
+    net_per = (exit_price-price
+               -(taker_fee(price, contracts)+taker_fee(exit_price, contracts))/contracts)
+    stop, _ = _dynamic_stop_loss(_shadow_exit_context(market, book, side, fair_yes, price), price)
+    return net_per <= -stop
+
+
 def _official_scalar_value(market) -> float | None:
     """Read Kalshi's official scalar dollar payout only when it is valid."""
     if not isinstance(market, dict) or market.get("settlement_value_dollars") is None:
@@ -3249,6 +3266,10 @@ class CompetitionArena:
                         reason = "risk_size_below_one_contract"
                     elif not review["allowed"]:
                         reason = ";".join(review["failure_modes"] or ["entry_review_rejected"])
+                if (reason == "eligible" and engine == ORIGINAL_PROTECTED_BENCHMARK
+                        and sig.strategy == "tail_seller" and contracts == 1 and price is not None
+                        and _original_entry_already_at_stop(market, book, sig.side, fair, price, contracts)):
+                    reason = "original_entry_already_at_dynamic_stop"
                 allowed = reason == "eligible" and contracts > 0
                 candidate_decisions[(market.ticker, sig.side, sig.strategy)] = {
                     "allowed": bool(allowed), "reason": reason,
