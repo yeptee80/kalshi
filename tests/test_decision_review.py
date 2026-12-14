@@ -15,8 +15,9 @@ def test_quantitative_review_uses_executable_vwap_fee_and_uncertainty():
     assert review["market_implied_yes_mid"] == 0.50
     assert review["fee_per_contract"] > 0
     assert review["expected_net_per_contract"] > review["conservative_net_per_contract"]
-    assert review["allowed"] is False
-    assert "uncertainty margin leaves too little expected net edge" in review["failure_modes"]
+    assert review["uncertainty_margin"] == pytest.approx(0.02)
+    assert review["allowed"] is True
+    assert "uncertainty margin leaves too little expected net edge" not in review["failure_modes"]
 
 
 def test_quantitative_review_refuses_thin_book_and_reports_why():
@@ -141,3 +142,23 @@ def test_original_fast_scan_skips_only_books_without_any_executable_entry_side()
     assert _original_quote_skip_reason(Book(bids=[], asks=[(0.60, 3)])) is None
     assert _original_quote_skip_reason(Book(bids=[(0.40, 3)], asks=[])) is None
     assert _original_quote_skip_reason(Book()) == "empty_orderbook"
+
+def test_model_disagreement_is_not_haircut_twice_and_negative_net_stays_blocked():
+    book = Book(bids=[(0.0308, 20)], asks=[(0.0392, 20)])
+    review = review_candidate(
+        side="no", strategy_yes_probability=0.012,
+        model_yes_probability=0.11715384539568405,
+        book=book, requested_contracts=1, slippage_buffer=0.01,
+        minimum_net_edge=0.005,
+    )
+
+    # For the NO contract the model is the lower forecast. The spread/floor
+    # remain, but the same 10.5-point forecast disagreement is not charged again.
+    assert review["model_disagreement"] == pytest.approx(0.1051538454)
+    assert review["uncertainty_margin"] == pytest.approx(0.0121)
+    assert review["expected_net_per_contract"] < 0
+    assert review["conservative_net_per_contract"] < 0
+    assert review["allowed"] is False
+    assert "strategy estimate conflicts with validated model" in review["failure_modes"]
+    assert "fees and slippage erase estimated edge" in review["failure_modes"]
+

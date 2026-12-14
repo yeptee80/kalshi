@@ -65,9 +65,11 @@ def review_candidate(*, side: str, strategy_yes_probability: float,
               if best_bid is not None and best_ask is not None else None)
     fee = taker_fee(executable_price, filled) / filled if executable_price is not None and filled else None
 
-    # Model uncertainty grows with disagreement and market quote width. A
-    # small epistemic floor remains when only a strategy estimate is present.
-    uncertainty = 0.01 + (0.5 * disagreement) + (max(0.0, spread or 0.0) * 0.25)
+    # The lower forecast already accounts for strategy/model disagreement.
+    # Applying a second disagreement haircut would charge the same uncertainty
+    # twice. Retain the conservative floor and quote-width allowance; report
+    # disagreement separately for audit and rejection analysis.
+    uncertainty = 0.01 + (max(0.0, spread or 0.0) * 0.25)
     probability = min(side_probability, model_side_probability) if model_side_probability is not None else side_probability
     raw_net = (probability - executable_price - fee - float(slippage_buffer)
                if executable_price is not None and fee is not None else None)
