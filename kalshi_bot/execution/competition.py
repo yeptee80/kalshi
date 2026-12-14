@@ -1693,7 +1693,7 @@ class CompetitionArena:
                             fair_value=fair, limit_price=sig.limit_price,
                             reason=sig.reason, strategy=sig.strategy,
                         ),
-                        fair, probability,
+                        fair, probability, original_strategy_validated,
                     ))
                     if use_learning and learning_status is not None:
                         # Compare the frozen and updated estimates on this same
@@ -1767,7 +1767,7 @@ class CompetitionArena:
                                 market.ticker, side, 1, probability,
                                 reason=f"validated model with fresh underlying 1/2/4m momentum {moves}",
                                 strategy="early_underlying_momentum",
-                            ), probability, probability))
+                            ), probability, probability, False))
         # Keep Adaptive's direct model candidate in independent research only.
         # Its former funded path was sports-specific; financial replacements
         # must accumulate shadow evidence before they can receive capital.
@@ -1787,7 +1787,7 @@ class CompetitionArena:
                         Signal(market.ticker, side, 5, model_probability,
                                reason="validated adaptive model edge; both contracts reviewed",
                                strategy="adaptive_model_edge"),
-                        model_probability, model_probability,
+                        model_probability, model_probability, False,
                     ))
         return proposals
 
@@ -3007,9 +3007,9 @@ class CompetitionArena:
                 if engine == "master_brain":
                     unfiltered_proposals.extend(self._master_consensus_shadow(
                         research_market, book, shadow_candidates, master_weights))
-                for sig, fair, _ in shadow_candidates:
+                for sig, fair, _, _ in shadow_candidates:
                     unfiltered_proposals.append((research_market, book, sig, fair))
-                for sig, fair, model_probability in self._candidates(
+                for sig, fair, model_probability, original_strategy_validated in self._candidates(
                     engine, market, book, sets[engine], ctx, active_model, approved_master,
                     summary[engine]["candlestick_effects"],
                 ):
