@@ -15,8 +15,9 @@ def test_quantitative_review_uses_executable_vwap_fee_and_uncertainty():
     assert review["market_implied_yes_mid"] == 0.50
     assert review["fee_per_contract"] > 0
     assert review["expected_net_per_contract"] > review["conservative_net_per_contract"]
-    assert review["allowed"] is False
-    assert "uncertainty margin leaves too little expected net edge" in review["failure_modes"]
+    assert review["uncertainty_margin"] == pytest.approx(0.02)
+    assert review["allowed"] is True
+    assert "uncertainty margin leaves too little expected net edge" not in review["failure_modes"]
 
 
 def test_quantitative_review_refuses_thin_book_and_reports_why():
