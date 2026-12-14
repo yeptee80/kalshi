@@ -555,7 +555,8 @@ def train_candidate(samples: list[tuple[str, str, str]], active: dict | None = N
     active_brier = None
     if active and active.get("validated"):
         active_predictions = [
-            predict_yes(active, {name: value for name, value in zip(FEATURE_NAMES, row[3])}) or 0.5
+            predict_yes(active, {name: value for name, value in zip(FEATURE_NAMES, row[3])},
+                        allow_ineligible=True) or 0.5
             for row in validation_rows
         ]
         active_brier = sum((float(p) - row[4]) ** 2 for p, row in zip(active_predictions, validation_rows)) / len(validation_rows)
@@ -577,17 +578,28 @@ def train_candidate(samples: list[tuple[str, str, str]], active: dict | None = N
         key: river_shadow.get(key) for key in ("status", "validation_brier",
          "market_implied_brier", "active_model_brier", "calibration", "drift_detected", "adopted")
     }})
+    market_brier = candidate.get("market_implied_brier")
+    active_model_live_eligible = None
+    if active and active.get("validated"):
+        active_model_live_eligible = bool(
+            active_brier is not None and market_brier is not None
+            and active_brier <= market_brier - 0.005
+        )
     common = {"candidate": candidate, "challengers": summaries, "river_shadow": river_shadow,
               "split": split_report, "sample_count": len(rows),
-              "fresh_validation_count": len(validation_rows)}
+              "fresh_validation_count": len(validation_rows),
+              "active_model_live_eligible": active_model_live_eligible,
+              "active_model_fresh_market_brier": market_brier}
     if not candidate["validated"]:
         return {"status": "rejected", **common, "active_model_preserved": bool(active),
                 "rejection_reason": "candidate_failed_baseline_or_active_model_validation"}
     return {"status": "activated", **common, "active_model_preserved": False}
 
 
-def predict_yes(model: dict | None, features: dict) -> float | None:
-    if not model or not model.get("validated"):
+def predict_yes(model: dict | None, features: dict, *,
+               allow_ineligible: bool = False) -> float | None:
+    if (not model or not model.get("validated")
+            or (not allow_ineligible and model.get("live_eligible") is False)):
         return None
     # Keep previously validated models readable when new optional features are
     # added. Older models carry their original feature-name list and weights.

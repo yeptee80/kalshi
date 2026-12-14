@@ -295,6 +295,18 @@ def test_model_activates_only_after_chronological_validation_and_predicts():
     replay = train_candidate(samples, model)
     assert replay["status"] == "insufficient_fresh_validation"
     assert replay["active_model_preserved"] is True
+    stale_model = {
+        "validated": True,
+        "means": [0.0] * len(FEATURE_NAMES),
+        "scales": [1.0] * len(FEATURE_NAMES),
+        "weights": [0.0] * len(FEATURE_NAMES),
+        "bias": 0.0,
+    }
+    stale_validation = train_candidate(samples, stale_model)
+    assert stale_validation["active_model_live_eligible"] is False
+    assert stale_validation["active_model_fresh_market_brier"] < (
+        stale_validation["candidate"]["active_model_fresh_validation_brier"]
+    )
     drift = []
     for i in range(30):
         mid = 0.2 + (i % 10) * 0.06
@@ -466,3 +478,17 @@ def test_verified_feature_sample_backfills_time_to_close_without_future_leakage(
     features = json.loads(next(raw for sample_ticker, _, raw in samples if sample_ticker == ticker))
     assert features["time_to_close_log_minutes"] == math.log1p(60)
     conn.close()
+
+def test_drifted_model_is_preserved_but_not_used_for_live_predictions():
+    model = {
+        "validated": True, "live_eligible": False,
+        "means": [0.0] * len(FEATURE_NAMES),
+        "scales": [1.0] * len(FEATURE_NAMES),
+        "weights": [0.0] * len(FEATURE_NAMES),
+        "bias": 2.0,
+    }
+    assert predict_yes(model, {"mid": 0.75}) is None
+    assert math.isclose(
+        predict_yes(model, {"mid": 0.75}, allow_ineligible=True),
+        1 / (1 + math.exp(-2)), rel_tol=1e-12,
+    )
