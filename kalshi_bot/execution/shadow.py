@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import sqlite3
 
 from kalshi_bot.backtest.fees import taker_fee
@@ -464,7 +465,7 @@ def shadow_research_report(conn: sqlite3.Connection) -> dict:
     rows = conn.execute(
         "SELECT t.id,t.strategy,t.ticker,t.side,t.entry_price,t.entry_fee,t.hold_pnl,"
         "t.quick_exit_pnl,t.trailing_exit_pnl,t.market_result,t.signal_bucket,t.created_at,"
-        "t.market_close_time,t.market_context_json,t.acted,t.skip_reason,t.market_result,"
+        "t.market_close_time,t.market_context_json,t.acted,t.skip_reason,"
         "COALESCE(NULLIF(m.event_ticker,''),t.ticker) event_key,"
         "COALESCE(NULLIF(s.category,''),NULLIF(sr.category,''),'unknown') category "
         "FROM bot_shadow_trades t LEFT JOIN markets m ON m.ticker=t.ticker "
