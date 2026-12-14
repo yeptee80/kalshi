@@ -488,6 +488,7 @@ def test_drifted_model_is_preserved_but_not_used_for_live_predictions():
         "bias": 2.0,
     }
     assert predict_yes(model, {"mid": 0.75}) is None
-    assert predict_yes(model, {"mid": 0.75}, allow_ineligible=True) == pytest.approx(
-        1 / (1 + math.exp(-2))
+    assert math.isclose(
+        predict_yes(model, {"mid": 0.75}, allow_ineligible=True),
+        1 / (1 + math.exp(-2)), rel_tol=1e-12,
     )
