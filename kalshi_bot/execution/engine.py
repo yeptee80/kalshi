@@ -190,6 +190,20 @@ def _record_original_fast_candle(conn, market: dict, book: Book, observed_ts: in
     return True
 
 
+def _original_fast_scan_model(conn, model: object) -> dict:
+    """Use the same persisted validation gate as the regular paper cycle."""
+    if not isinstance(model, dict):
+        return {}
+    try:
+        report = json.loads(state.get_status(
+            conn, "adaptive_market_model_training", "{}") or "{}")
+    except (TypeError, ValueError):
+        report = {}
+    if not model_is_live_eligible(model, report):
+        return {**model, "live_eligible": False}
+    return model
+
+
 def _copy_b_market_number(value, default: float = 0.0) -> float:
     """Parse optional numeric catalog fields without letting bad metadata abort Copy B."""
     if isinstance(value, bool):
@@ -1452,6 +1466,8 @@ class ExecutionEngine:
             active_model = json.loads(model_raw)
         except (TypeError, ValueError):
             active_model = {}
+        if original:
+            active_model = _original_fast_scan_model(self.conn, active_model)
         open_tickers = {str(row[0]) for row in self.conn.execute(
             "SELECT DISTINCT ticker FROM bot_competition_trades "
             "WHERE engine=? AND status='open'", (engine_name,),
