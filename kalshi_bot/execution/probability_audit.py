@@ -488,9 +488,10 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
     # Existing compact rejection diagnostics remain bounded.
     try:
         rejected = conn.execute(
-            "SELECT reason,COUNT(*) FROM bot_competition_decisions "
-            "WHERE engine='original_champion' AND allowed=0 "
-            "GROUP BY reason ORDER BY COUNT(*) DESC LIMIT 20"
+            "SELECT reason,COUNT(*) FROM (SELECT reason FROM bot_competition_decisions "
+            "WHERE engine='original_champion' AND allowed=0 ORDER BY id DESC LIMIT ?) "
+            "GROUP BY reason ORDER BY COUNT(*) DESC LIMIT 20",
+            (limit,),
         ).fetchall()
         report["rejection_reasons"] = [{"reason": str(row[0] or ""),
                                         "count": int(row[1] or 0)} for row in rejected]
