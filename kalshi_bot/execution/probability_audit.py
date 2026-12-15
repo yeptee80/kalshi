@@ -403,6 +403,16 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
             mom_dir = ("up" if momentum is not None and momentum > 0 else
                        "down" if momentum is not None and momentum < 0 else "unknown")
             candle[f"{obs['side']}:{candle_dir}:momentum_{mom_dir}"] += 1
+            candle_payload = ctx.get("candlestick_context") or {}
+            for pattern_source, source_report in candle_payload.items():
+                frames = source_report.get("by_timeframe") or {} if isinstance(source_report, dict) else {}
+                for timeframe, frame in frames.items():
+                    for pattern in frame.get("patterns") or ():
+                        pattern_key = (str(pattern_source), str(timeframe), str(pattern).lower(),
+                                       obs["side"], _band(obs["price"]))
+                        pattern_groups[pattern_key].setdefault(obs["event"], {
+                            "win": obs["label"], "net": float(obs["hold"] or 0.0),
+                        })
 
         if paired:
             def mean(values):
@@ -459,6 +469,21 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         ]
         if paired:
             report["candle_context"] = dict(candle.most_common(30))
+            report["candle_pattern_validation"] = [
+                {
+                    "source": key[0], "timeframe": key[1], "pattern": key[2],
+                    "side": key[3],
+                    "entry_band": str(int(ENTRY_BANDS[key[4]][0] * 100)) + "%-" +
+                                  str(int(min(ENTRY_BANDS[key[4]][1], 1) * 100)) + "%",
+                    "distinct_events": len(values),
+                    "wins": sum(int(value["win"]) for value in values.values()),
+                    "hold_net_after_recorded_costs_and_shadow_slippage": round(
+                        sum(value["net"] for value in values.values()), 4,
+                    ),
+                }
+                for key, values in sorted(pattern_groups.items(),
+                    key=lambda item: (-len(item[1]), item[0]))[:40]
+            ]
 
     # Actual net profitability: chronological event holdout, by engine/strategy.
     profit_groups = defaultdict(list)
