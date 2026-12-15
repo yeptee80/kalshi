@@ -118,7 +118,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
             "AND status='settled' AND filtered_reason='eligible' "
             "AND market_result IN ('yes','no') AND hold_net IS NOT NULL "
             "AND entry_fill_price>0 AND entry_fill_price<1 "
-            "ORDER BY created_at DESC,id DESC LIMIT ?",
+            "ORDER BY id DESC LIMIT ?",
             (*engines, limit),
         ).fetchall()
     except sqlite3.OperationalError as exc:
