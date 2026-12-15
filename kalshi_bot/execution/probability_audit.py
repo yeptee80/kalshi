@@ -219,6 +219,13 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
     if len(legacy_rows) >= 2:
         legacy_split = min(len(legacy_rows)-1, max(1, legacy_split))
     legacy_train, legacy_test = legacy_rows[:legacy_split], legacy_rows[legacy_split:]
+    legacy_test_start = _timestamp(legacy_test[0]["created"]) if legacy_test else None
+    legacy_train = [
+        obs for obs in legacy_train
+        if legacy_test_start is not None
+        and _timestamp(obs["resolved"]) is not None
+        and _timestamp(obs["resolved"]) < legacy_test_start
+    ]
     report["distinct_strategy_events"] = len(legacy_rows)
     report["training_events"] = len(legacy_train)
     report["holdout_events"] = len(legacy_test)
@@ -253,10 +260,12 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
     # Build one global event-time map. Every row for an event stays on the same
     # side of the split even when several engines or contracts saw that event.
     event_time = {}
+    event_stamp = {}
     for obs in observations + trade_observations:
-        stamp = obs["created"]
-        if stamp and (obs["event"] not in event_time or stamp < event_time[obs["event"]]):
+        stamp = _timestamp(obs["created"])
+        if stamp is not None and (obs["event"] not in event_time or stamp < event_time[obs["event"]]):
             event_time[obs["event"]] = stamp
+            event_stamp[obs["event"]] = obs["created"]
     ordered_events = sorted(event_time, key=lambda event: (event_time[event], event))
     split_at = int(len(ordered_events) * 0.70)
     if len(ordered_events) >= 2:
@@ -270,8 +279,8 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         "distinct_events": len(ordered_events),
         "training_events": len(train_events),
         "holdout_events": len(holdout_events),
-        "training_event_max": max((event_time[e] for e in train_events), default=None),
-        "holdout_event_min": min((event_time[e] for e in holdout_events), default=None),
+        "training_event_max": max((event_stamp[e] for e in train_events), default=None),
+        "holdout_event_min": min((event_stamp[e] for e in holdout_events), default=None),
         "engine_scope": list(engines),
         "probabilities": {},
         "promotion": "not_promoted",
