@@ -45,6 +45,16 @@ def _timestamp(value):
     except (TypeError, ValueError, OverflowError):
         return None
 
+def _chronological_split(values, time_fn):
+    """Split by time without allowing equal-time events into both folds."""
+    if len(values) < 2:
+        return len(values)
+    split = min(len(values) - 1, max(1, int(len(values) * 0.70)))
+    while split > 0 and time_fn(values[split - 1]) == time_fn(values[split]):
+        split -= 1
+    return split
+
+
 def _context(raw):
     try:
         parsed = json.loads(raw or "{}")
@@ -101,7 +111,8 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         "status": "insufficient_chronological_samples",
         "scope": "verified binary outcomes from competition trades and eligible settled experiments",
         "rows_scanned_max_per_source": limit,
-        "possible_truncation": {"settled_shadow": False, "completed_trades": False},
+        "possible_truncation": {"settled_shadow": False, "completed_trades": False,
+                                "unattributed_shadow": False},
         "probability_comparison": {},
         "entry_bands": [],
         "candle_context": {},
@@ -184,6 +195,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
     except sqlite3.OperationalError:
         unattributed_shadow_rows = []
     report["unattributed_settled_shadow_rows"] = len(unattributed_shadow_rows)
+    report["possible_truncation"]["unattributed_shadow"] = len(unattributed_shadow_rows) >= limit
     for row in unattributed_shadow_rows:
         side = str(row[3] or "").lower()
         outcome = str(row[9] or "").lower()
@@ -268,9 +280,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         if old is None or (obs["created"], obs["id"]) < (old["created"], old["id"]):
             original_events[key] = obs
     legacy_rows = sorted(original_events.values(), key=lambda o: (o["created"], o["event"], o["id"]))
-    legacy_split = int(len(legacy_rows) * 0.70)
-    if len(legacy_rows) >= 2:
-        legacy_split = min(len(legacy_rows)-1, max(1, legacy_split))
+    legacy_split = _chronological_split(legacy_rows, lambda obs: _timestamp(obs["created"]))
     legacy_train, legacy_test = legacy_rows[:legacy_split], legacy_rows[legacy_split:]
     legacy_test_start = _timestamp(legacy_test[0]["created"]) if legacy_test else None
     legacy_train = [
@@ -320,9 +330,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
             event_time[obs["event"]] = stamp
             event_stamp[obs["event"]] = obs["created"]
     ordered_events = sorted(event_time, key=lambda event: (event_time[event], event))
-    split_at = int(len(ordered_events) * 0.70)
-    if len(ordered_events) >= 2:
-        split_at = min(len(ordered_events) - 1, max(1, split_at))
+    split_at = _chronological_split(ordered_events, lambda event: event_time[event])
     train_events = set(ordered_events[:split_at])
     holdout_events = set(ordered_events[split_at:])
     report["cross_engine_probability_validation"] = {
@@ -368,9 +376,10 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         candle = Counter()
         pattern_groups = defaultdict(dict)
         band_summary = defaultdict(lambda: {
-            "events": set(), "wins": 0, "net": 0.0, "fees": 0.0,
+            "events": set(), "opportunities": set(), "wins": 0, "net": 0.0, "fees": 0.0,
             "raw_brier": [], "current_brier": [], "candidate_brier": [],
         })
+        candle_opportunities = set()
         for obs in shadow_holdout:
             samples = bins.get((obs["side"], _band(obs["price"])), {})
             if len(samples) < MIN_TRAIN_PER_BUCKET:
@@ -395,16 +404,23 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
             expected_net = side_probability - obs["price"] - fee_per_contract
             if expected_net > 0:
                 group["nets"].append(float(obs["hold"] or 0.0))
+            opportunity_key = (obs["event"], obs["ticker"], obs["side"],
+                               round(obs["price"], 6))
             band = band_summary[(obs["side"], _band(obs["price"]))]
             band["events"].add(obs["event"])
-            band["wins"] += int(obs["label"])
-            band["net"] += float(obs["hold"] or 0.0)
-            band["fees"] += fee_per_contract
-            band["raw_brier"].append(brier_raw)
-            band["current_brier"].append(brier_current)
-            band["candidate_brier"].append(brier_candidate)
+            if opportunity_key not in band["opportunities"]:
+                band["opportunities"].add(opportunity_key)
+                band["wins"] += int(obs["label"])
+                band["net"] += float(obs["hold"] or 0.0)
+                band["fees"] += fee_per_contract
+                band["raw_brier"].append(brier_raw)
+                band["current_brier"].append(brier_current)
+                band["candidate_brier"].append(brier_candidate)
 
             ctx = obs["context"]
+            if opportunity_key in candle_opportunities:
+                continue
+            candle_opportunities.add(opportunity_key)
             bull = _number(ctx.get("candle_bullish_score"))
             bear = _number(ctx.get("candle_bearish_score"))
             momentum = _number(ctx.get("momentum_3"))
@@ -422,7 +438,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
                     for pattern in frame.get("patterns") or ():
                         pattern_key = (str(pattern_source), str(timeframe), str(pattern).lower(),
                                        obs["side"], _band(obs["price"]))
-                        pattern_groups[pattern_key].setdefault(obs["event"], {
+                        pattern_groups[pattern_key].setdefault(opportunity_key, {
                             "win": obs["label"], "net": float(obs["hold"] or 0.0),
                         })
 
@@ -430,20 +446,37 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
             def mean(values):
                 return sum(values) / len(values) if values else None
 
-            all_raw = [p["brier_raw"] for p in paired]
-            all_current = [p["brier_current"] for p in paired]
-            all_candidate = [p["brier_candidate"] for p in paired]
+            # Multiple engines/strategies can observe one executable opportunity.
+            # Score it once globally, preferring Original's row and then the
+            # engine-attributed settled-shadow source.
+            unique_pairs = {}
+            for pair in paired:
+                key = (pair["event"], pair["ticker"], pair["side"], round(pair["price"], 6))
+                priority = (pair["engine"] != "original_champion",
+                            pair["source"] != "settled_shadow", pair["created"], pair["id"])
+                old = unique_pairs.get(key)
+                if old is None or priority < old[0]:
+                    unique_pairs[key] = (priority, pair)
+            paired_unique = [entry[1] for entry in unique_pairs.values()]
+            all_raw = [p["brier_raw"] for p in paired_unique]
+            all_current = [p["brier_current"] for p in paired_unique]
+            all_candidate = [p["brier_candidate"] for p in paired_unique]
             raw_brier, current_brier, candidate_brier = mean(all_raw), mean(all_current), mean(all_candidate)
-            model_net = sum(net for g in summaries.values() for net in g["nets"])
+            selected_nets = [
+                float(p["hold"] or 0.0) for p in paired_unique
+                if p["candidate"] - p["price"] - p["fee"] > 0
+            ]
+            model_net = sum(selected_nets)
             candidate_ready = (
-                len({p["event"] for p in paired}) >= MIN_HOLDOUT_EVENTS
+                len({p["event"] for p in paired_unique}) >= MIN_HOLDOUT_EVENTS
                 and candidate_brier <= current_brier - 0.005
                 and model_net > 0
             )
             report["cross_engine_probability_validation"].update({
                 "status": "validated_candidate" if candidate_ready else "candidate_not_validated",
                 "paired_holdout_rows": len(paired),
-                "paired_holdout_events": len({p["event"] for p in paired}),
+                "paired_unique_opportunities": len(paired_unique),
+                "paired_holdout_events": len({p["event"] for p in paired_unique}),
                 "raw_strategy_brier": round(raw_brier, 6),
                 "current_learned_strategy_brier": round(current_brier, 6),
                 "price_band_candidate_brier": round(candidate_brier, 6),
@@ -471,7 +504,8 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
 
         report["entry_bands"] = [
             {"side": side, "band": f"{ENTRY_BANDS[index][0]:.0%}-{min(ENTRY_BANDS[index][1],1):.0%}",
-             "distinct_events": len(val["events"]), "wins": val["wins"],
+             "distinct_events": len(val["events"]), "opportunities": len(val["opportunities"]),
+             "wins": val["wins"],
              "hold_net_after_fees_and_slippage": round(val["net"], 4),
              "recorded_entry_fees": round(val["fees"], 4),
              "raw_brier": round(sum(val["raw_brier"])/len(val["raw_brier"]),6),
@@ -511,9 +545,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         for row in sorted(rows, key=lambda r: (r["source"] != "completed_trade", r["created"], r["ticker"])):
             by_event.setdefault(row["event"], row)
         values = sorted(by_event.values(), key=lambda r: (r["created"], r["event"]))
-        split = int(len(values) * .70)
-        if len(values) >= 2:
-            split = min(len(values)-1, max(1, split))
+        split = _chronological_split(values, lambda row: _timestamp(row["created"]))
         train, test = values[:split], values[split:]
         test_start = _timestamp(test[0]["created"]) if test else None
         train = [r for r in train if test_start is not None
@@ -543,16 +575,20 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
     exit_rows = [o for o in observations if o["hold"] is not None]
     by_exit_event = {}
     for o in exit_rows:
-        key = (o["engine"], o["strategy"], o["event"], o["ticker"], o["side"])
-        by_exit_event.setdefault(key, o)
-    exit_rows = sorted(by_exit_event.values(), key=lambda r: (r["created"], r["event"]))
+        key = (o["event"], o["ticker"], o["side"], round(o["price"], 6))
+        old = by_exit_event.get(key)
+        priority = (o["engine"] != "original_champion", o["source"] != "settled_shadow",
+                    o["created"], o["id"])
+        if old is None or priority < old[0]:
+            by_exit_event[key] = (priority, o)
+    exit_rows = sorted((item[1] for item in by_exit_event.values()),
+                        key=lambda r: (r["created"], r["event"]))
     exits_by_event = {}
     for row in exit_rows:
         exits_by_event.setdefault(row["event"], row["created"])
     ordered_exit_events = sorted(exits_by_event, key=lambda e: (exits_by_event[e], e))
-    exit_split = int(len(ordered_exit_events) * .70)
-    if len(ordered_exit_events) >= 2:
-        exit_split = min(len(ordered_exit_events)-1,max(1,exit_split))
+    exit_split = _chronological_split(
+        ordered_exit_events, lambda event: _timestamp(exits_by_event[event]))
     exit_train_events = set(ordered_exit_events[:exit_split])
     exit_test_events = set(ordered_exit_events[exit_split:])
     exit_test_start = min((_timestamp(exits_by_event[e]) for e in exit_test_events

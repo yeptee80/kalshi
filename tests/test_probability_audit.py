@@ -112,10 +112,29 @@ def test_expanded_audit_uses_settled_experiments_from_all_engines_without_leakag
     assert paired["training_events_with_resolved_labels"] == 69
     assert paired["paired_holdout_events"] == 30
     assert paired["paired_holdout_rows"] == 60
+    assert paired["paired_unique_opportunities"] == 30
     assert paired["current_learned_strategy_brier"] is not None
     assert paired["price_band_candidate_brier"] is not None
     assert report["exit_policy_comparison"]["distinct_events"] == 100
     assert report["exit_policy_comparison"]["holdout_events"] == 30
-    assert report["exit_policy_comparison"]["eligible_settled_shadow_rows"] == 200
+    assert report["exit_policy_comparison"]["eligible_settled_shadow_rows"] == 100
+    assert all(row["wins"] <= row["opportunities"] for row in report["entry_bands"])
     assert paired["promotion"] in ("not_promoted", "eligible_for_separate_review")
     conn.close()
+
+
+
+def test_equal_timestamp_events_never_straddle_chronological_folds():
+    from kalshi_bot.execution.probability_audit import _chronological_split
+
+    values = [(i, 1.0 if i < 6 else (2.0 if i < 9 else 3.0)) for i in range(10)]
+    split = _chronological_split(values, lambda item: item[1])
+
+    assert split == 6
+    assert values[split - 1][1] < values[split][1]
+    # If the nominal cut lands inside a timestamp group, move it to that
+    # group's beginning rather than allowing time ties across folds.
+    tied = [(i, 1.0 if i < 4 else (2.0 if i < 8 else 3.0)) for i in range(10)]
+    tied_split = _chronological_split(tied, lambda item: item[1])
+    assert tied_split == 4
+    assert tied[tied_split - 1][1] < tied[tied_split][1]
