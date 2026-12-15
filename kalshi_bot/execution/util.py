@@ -29,6 +29,44 @@ def today_utc() -> str:
     return dt.datetime.now(dt.UTC).date().isoformat()
 
 
+MARKET_CLOSE_TIME_KEYS = (
+    "close_time", "expected_expiration_time", "expiration_time",
+    "latest_expiration_time",
+)
+
+
+def market_close_time(market: dict | None) -> str | None:
+    """Return the first usable Kalshi close/expiration timestamp alias."""
+    if not isinstance(market, dict):
+        return None
+    for key in MARKET_CLOSE_TIME_KEYS:
+        value = market.get(key)
+        if value:
+            return str(value)
+    return None
+
+
+def parse_market_datetime(value: str | None) -> dt.datetime | None:
+    """Parse an ISO timestamp as UTC when the source omits its timezone."""
+    if not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=dt.UTC) if parsed.tzinfo is None else parsed.astimezone(dt.UTC)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def market_accepts_entries(market: dict, now: dt.datetime) -> bool:
+    if str(market.get("status") or "open").lower() not in {"open", "active"}:
+        return False
+    if str(market.get("result") or "").lower() in {"yes", "no", "void", "scalar"}:
+        return False
+    opens = parse_market_datetime(market.get("open_time"))
+    closes = parse_market_datetime(market_close_time(market))
+    return (opens is None or opens <= now) and (closes is None or closes > now)
+
+
 @dataclass
 class Book:
     """Normalized YES-side view of an orderbook.

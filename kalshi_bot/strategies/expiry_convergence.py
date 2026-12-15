@@ -58,7 +58,10 @@ class ExpiryConvergence(Strategy):
             ticker=state.ticker,
             side=side,
             contracts=self.contracts,
-            fair_value=fair if side == "yes" else 1 - fair,
+            # Signal.fair_value is always P(YES); the arena and executor derive
+            # the NO probability as its complement. Keeping that invariant here
+            # prevents a NO favorite from being complemented twice.
+            fair_value=fair,
             reason=f"favorite {side}@{price:.2f} htc={state.hours_to_close():.1f}",
             strategy=self.name,
         )

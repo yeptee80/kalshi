@@ -1,155 +1,139 @@
-# kalshi-bot
+# Kalshi paper trading bot
 
-Algorithmic trading system for [Kalshi](https://kalshi.com) event contracts:
-collects market history into SQLite, backtests strategies against it, and runs
-the same strategy code live in paper, demo, or real-money mode behind a web
-dashboard.
+This project reads public Kalshi market data and runs a persistent, simulated
+paper account. It is locked to paper mode: the engine accepts only
+`PaperExecutor`, the API client rejects non-GET requests and credentials, and
+the former demo/live executor refuses construction. No Kalshi orders are sent.
 
 Requires Python 3.12+.
 
-## Setup
+## Run locally
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
-cp .env.example .env      # only needed for demo/live trading
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/python -m kalshi_bot.execution.engine --mode paper --interval 60
 ```
 
-Market data collection, backtesting, and paper trading need **no credentials**.
-For demo trading, sign up at demo.kalshi.co, generate an API key in settings,
-and put the key ID plus the PEM path in `.env`. For live, the same at
-kalshi.com. Keep the PEM outside the repo (`~/.kalshi/` by convention) — `.env`
-and `*.pem` are gitignored.
+The default paper balance is $1,000. The engine scans continuously while the
+process runs, once per minute by default. It includes discoverable 15-minute
+markets across categories, including BTC and ETH, plus supported sports
+moneylines, spreads, alternative spreads, totals, and alternative totals.
 
-Relevant `.env` keys (see `.env.example` for the full list):
-
-| Key | Purpose |
-|-----|---------|
-| `KALSHI_API_KEY_ID`, `KALSHI_PRIVATE_KEY_PATH` | Production credentials |
-| `KALSHI_DEMO_API_KEY_ID`, `KALSHI_DEMO_PRIVATE_KEY_PATH` | Demo credentials |
-| `TRADING_MODE` | `demo` \| `paper` \| `live` |
-| `LIVE_TRADING_ACK` | Must be `yes` before live orders are routed |
-| `MAX_POSITION_PER_MARKET`, `MAX_TOTAL_EXPOSURE`, `MAX_DAILY_LOSS` | Risk caps, in dollars |
-| `ODDS_API_KEY` | Optional; sportsbook lines for `sports_devig` |
-
-## Running
+Start the dashboard separately if desired:
 
 ```bash
-# 1. collect history into data/kalshi.db (no credentials needed)
-.venv/bin/python -m kalshi_bot.data.collector backfill --days 120
-.venv/bin/python -m kalshi_bot.data.external.forecast_backfill --days 120
-.venv/bin/python -m kalshi_bot.data.external.calibrate_weather
-
-# 2. backtest a strategy over the collected history
-.venv/bin/python -m kalshi_bot.backtest.runner --strategy theta_harvest \
-    --series KXCPI KXCPIYOY KXFED KXPAYROLLS KXU3
-
-# 3. paper-trade against live prices (simulated fills, no orders sent anywhere)
-.venv/bin/python -m kalshi_bot.execution.engine --mode paper \
-    --strategies theta_harvest --series KXCPI KXFED
-
-# 4. dashboard at http://localhost:8420
-.venv/bin/python -m kalshi_bot.ui.server --port 8420
-
-# read-only scanner, places nothing
-.venv/bin/python -m scripts.scan_structural_arb
+.venv/bin/python -m kalshi_bot.ui.server --host 0.0.0.0 --port 8420
 ```
 
-Tests: `.venv/bin/python -m pytest`
+Run automated tests:
 
-## Code layout
-
-```
-kalshi_bot/
-  api/client.py         Kalshi REST client; RSA-PSS request signing
-  config.py             Settings (pydantic-settings); picks demo vs prod creds
-  data/
-    store.py            SQLite schema + connect(); series, markets, candles, trades
-    collector.py        Backfill and incremental market/candle collection
-    orderbook_recorder.py  L2 snapshot recorder
-    external/           Non-Kalshi inputs: weather forecasts, Deribit, sportsbooks
-  strategies/
-    base.py             Strategy ABC + MarketState / Signal / Context
-    __init__.py         STRATEGIES registry — source of truth for runner + engine
-    <name>.py           One module per strategy
-  backtest/
-    engine.py           Replays stored history through a strategy
-    fees.py             Kalshi taker/maker fee model
-    risk.py             Bootstrap risk profiling (drawdown, ruin, CVaR)
-    runner.py           CLI: --strategy / --series
-  execution/
-    engine.py           The live loop (see below)
-    paper.py            Simulated fills against the real book, local cash
-    live.py             Real orders; refuses prod host without both gates set
-    risk.py             Pre-trade checks + quarter-Kelly sizing
-    settle.py           Settles resolved positions, credits cash
-    state.py            bot_signals / bot_fills / bot_positions / bot_equity /
-                        bot_status / bot_settlements tables
-  ui/server.py          FastAPI dashboard + kill switch
-scripts/                One-off research and scanner CLIs
-tests/                  pytest suite
+```bash
+.venv/bin/python -m pytest -q
 ```
 
-## How it works
+## Risk controls and learning
 
-**Strategy interface** (`strategies/base.py`). A strategy implements one
-method:
+- Starting balance: $1,000.
+- Protected reserve: 20% of current equity.
+- Maximum per-trade exposure: 3% of funds after the protected reserve.
+- Maximum combined open exposure: 10% of funds after the reserve. Resting paper orders count toward caps.
+- Daily loss stop: 10% of current paper equity, checked against daily P/L and reset on the next UTC day.
+- Fees are included in simulated fills and fee-aware exit estimates.
+- Open positions, paper cash movements, resting orders, trailing-profit peaks, settlements, outcomes, and combo history persist in SQLite and recover after restart.
+- Adaptive learning only reduces risk after enough recorded outcomes; it never raises the configured risk caps.
+- Live 1-minute quote candles are retained for 20 minutes. Cross-market candle analysis is an experimental paper signal, not a validated forecast.
 
-```python
-def generate_signals(self, state: MarketState, ctx: Context) -> list[Signal]
-```
+## Sportsbook references and combo simulator
 
-`MarketState` is a point-in-time view of a single market — prices in dollars
-(0–1, YES side), plus `mid`, `spread`, and `hours_to_close()`. `Context` gives
-access to external data (forecasts, sportsbook lines) and current positions. A
-`Signal` names a ticker, side (`yes`/`no`), contract count, and a `fair_value`
-probability estimate; the caller sizes and filters on `fair_value - price` net
-of fees. `limit_price=None` means take the market.
+Sportsbook references use The Odds API v4 when `ODDS_API_KEY` is configured.
+The engine sends public odds GET requests only, tracks usage in SQLite, and
+defaults to a 15-credit UTC-day limit (450 credits in a 30-day month). Its
+current free plan is limited to 25 requests/day, NBA and MLB, and moneylines.
+Current published paid tiers are $29/month for broader sports with moneylines,
+spreads and totals, and $99/month for player props and expanded coverage.
+Those plans are not purchased or enabled automatically. An unset key disables
+sportsbook snapshots, not the paper bot.
 
-The same interface is driven by both the backtester and the live engine, so a
-strategy runs unchanged across backtest, paper, demo, and live.
+## Public reference feeds and source status
 
-**Execution cycle** (`execution/engine.py`, default 60s):
+The engine polls public, read-only Coinbase, Kraken, Binance.US, and Polymarket
+endpoints. Crypto spot candles are persisted and cross-venue aggregation is
+only exposed when at least two exchanges provide fresh observations. These
+feeds are contextual references; they do not submit orders or create trade
+probabilities by themselves. `/api/data-sources` reports the last actual
+connection checks and whether optional credentials are configured.
 
-1. Settle resolved positions and credit cash (paper only — demo/live reconcile
-   from the exchange).
-2. Refresh open markets for the configured series.
-3. Build a `MarketState` per market from the live orderbook, skipping empty books.
-4. Check resting orders from previous cycles.
-5. Mark equity and refresh daily P&L, *before* gating new trades.
-6. Run enabled strategies → risk-check each signal → route approved ones to the
-   executor → persist signals, fills, positions, and equity.
+The Odds API remains the sportsbook reference source, with automatic refresh
+on a 15-minute cadence and a persisted credit budget. If it is unconfigured,
+rate-limited, stale, or does not return the exact event, selection, line and
+two-book consensus, the bot leaves the sportsbook probability unavailable.
+There is no complete free backup for multi-book spreads, alternative lines,
+totals and player props. The optional `SPORTSDATAIO_API_KEY` is reported as
+configured status only; its injury and lineup feeds are not yet wired into
+signal recalculation. Its 30-day trial returns scrambled data and is unsuitable
+for predictions. Real-time injuries, lineups, and multi-book coverage require
+a separately licensed data subscription with quote-based pricing. No API
+subscription is purchased or required to run the paper bot.
 
-**Executors.** `PaperExecutor` simulates fills against the real book and tracks
-cash locally. `LiveExecutor` sends real orders and refuses the production host
-unless `TRADING_MODE=live` *and* `LIVE_TRADING_ACK=yes`.
+Injuries, confirmed lineups, availability/minutes restrictions, fatigue and
+blowout risk are not inferred from price movement. Those factors remain
+unavailable without an authorized, real data feed. The bot will not fill
+missing values with estimated odds, probabilities or payouts. Alternative
+lines and player props are requested only when supported by the configured
+odds provider and are matched on the actual market line; unmatched markets
+stay unmatched.
 
-**Storage.** Everything is one SQLite file, `data/kalshi.db` (gitignored).
-Market history lives in `series`, `markets`, `candles`, `trades`,
-`external_signals`; bot activity in the `bot_*` tables.
+The market matcher fails closed: both teams must be named in the Kalshi
+contract, the provider event must be unique, market type and exact numeric line
+must match, and at least two bookmakers must quote that line. It removes each
+book's overround and takes the median probability across books. The feed
+supports moneylines, spreads, totals, and alternate lines when those markets
+are available for that league. It does not interpolate missing alternate
+lines or invent probabilities. Unmatched or ambiguous contracts have no
+reference. Snapshots older than 15 minutes cannot be used for new combos.
 
-### Adding a strategy
+Dashboard endpoints:
 
-Add a module under `kalshi_bot/strategies/` subclassing `Strategy`, then
-register it in the `STRATEGIES` dict in `strategies/__init__.py`. The
-backtest runner and execution engine both resolve strategies by that key, so
-no other wiring is needed.
+- `GET /api/sports/references` — fresh matched references and API usage.
+- `GET /api/data-sources` — last provider connection checks and optional key status.
+- `GET /api/sports/combos/listed` — observed public Kalshi combo listings.
+- `GET /api/sports/combos/performance` — recorded results by strategy and leg count.
+- `POST /api/sports/combos/simulate` — calculate an exact 2–25 leg combo.
+- `POST /api/sports/combos/compare` — compare leg counts using 25,000 simulated trials and recorded outcomes.
 
-## Safety rails
+The simulator uses the product of sourced marginal probabilities as an
+independence baseline. It uses an empirical same-event correlation estimate
+only when at least 30 historical matching leg pairs are recorded. Monte Carlo
+comparisons are explicitly labeled as independent Bernoulli simulations.
+Combo outcomes are observed from read-only Kalshi market results and stored
+for reporting and cautious learning. Learning waits for 10 completed runs,
+uses up to the latest 50, and only reduces simulated stake sizing.
 
-- `TRADING_MODE` ∈ `demo` | `paper` | `live`; live orders additionally require
-  `LIVE_TRADING_ACK=yes`. The live executor refuses the production host
-  otherwise.
-- Hard caps from `.env`: per-market, total exposure, and daily loss.
-- Kill switch: dashboard toggle or `bot_status.kill_switch`, honored every
-  cycle. The engine keeps heart-beating while stopped so the UI sees it alive.
-- Quarter-Kelly sizing, capped by the per-market limit.
-- Every strategy must earn its way up the ladder — backtest (positive after
-  taker fees, ≥90 days) → paper → demo → live. Each promotion is manual.
+Combos above 25 legs are accepted only when the read-only Kalshi multivariate
+event feed has recently shown that exact listing; local calculations are
+capped at 100 legs. Potential Kalshi payout, fees, and EV require a current
+public listed combo ask or a user-entered scenario price. Without a quote,
+those fields remain unavailable. A sportsbook parlay payout remains
+unavailable because the stored per-leg consensus is not a same-book parlay
+quote. No combo RFQ is requested and no combo order is placed. The simulator
+is an analysis API, not an automated combo trading strategy.
 
-## Research notes
+Coverage depends on the sportsbook feed's current league, bookmaker, team-name,
+and line availability. Unsupported aliases, ambiguous games, stale quotes,
+and lines without two books are intentionally skipped. No strategy guarantees
+profit.
 
-Several strategies in the registry are retained deliberately after being
-rejected in the backtester; they document what does not work and why, and the
-scanners ship read-only. Full design notes, fee math, calibration studies, and
-per-strategy verdicts live in `docs/superpowers/specs/` and
-`docs/superpowers/plans/`. Bootstrap risk profiles are in `data/risk_profiles/`.
+## Railway
+
+The repository includes `railway.json` and a Dockerfile that runs the paper
+engine continuously with automatic restart after process failure. Use one
+replica because the SQLite account is local to one process.
+
+Attach a Railway volume to the bot service at `/app/data`. The database path is
+`/app/data/kalshi.db`; set `KALSHI_DB_PATH=/app/data/kalshi.db` if you change
+the mount path. New reference, credit-use, combo-listing, combo-history, and
+learning tables are created additively at startup and persist on the same
+volume. The existing Docker image and restart policy use this storage path.
+
+The **Kalshi Bot Tests** workflow runs on pushes to `paper-upgrade`.
