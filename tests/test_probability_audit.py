@@ -61,3 +61,56 @@ def test_insufficient_history_never_promotes(tmp_path):
     assert report["promotion"] == "not_promoted"
     assert conn.total_changes == 0
     conn.close()
+
+def test_expanded_audit_uses_settled_experiments_from_all_engines_without_leakage(tmp_path):
+    conn = database(tmp_path / "expanded.sqlite")
+    conn.execute("""CREATE TABLE bot_competition_experiments (
+        id INTEGER PRIMARY KEY, engine TEXT, ticker TEXT, event_ticker TEXT,
+        strategy TEXT, side TEXT, raw_fair_value_yes REAL, learned_fair_value_yes REAL,
+        entry_fill_price REAL, entry_fee REAL, entry_slippage REAL, market_result TEXT,
+        hold_net REAL, quick_exit_net REAL, trailing_exit_net REAL, loss_exit_net REAL,
+        created_at TEXT, resolved_at TEXT, entry_context_json TEXT,
+        status TEXT, filtered_reason TEXT)""")
+    base = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    row_id = 1
+    for i in range(100):
+        opened = base + dt.timedelta(days=i)
+        side = "yes" if i % 2 == 0 else "no"
+        result = side if i % 4 != 0 else ("no" if side == "yes" else "yes")
+        raw_yes = 0.65
+        learned_yes = 0.60
+        price = 0.25
+        hold = (1.0 - price - 0.01 - 0.01) if result == side else (-price - 0.01 - 0.01)
+        context = '{"candle_bullish_score":0.8,"momentum_3":0.02}'
+        # Same event is observed by Original and a retired engine. It must
+        # remain in one chronological fold and count once in model training.
+        for engine in ("original_champion", "adaptive_intelligence"):
+            conn.execute(
+                "INSERT INTO bot_competition_experiments VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (row_id, engine, f"T{i}", f"E{i}", "cross_market_candles", side,
+                 raw_yes, learned_yes, price, 0.01, 0.01, result, hold,
+                 hold - 0.20, hold - 0.10, hold - 0.15,
+                 opened.isoformat(), (opened + dt.timedelta(hours=1)).isoformat(),
+                 context, "settled", "eligible"),
+            )
+            row_id += 1
+    before = conn.total_changes
+
+    report = analyze_original_probability_history(conn, limit=2500)
+
+    paired = report["cross_engine_probability_validation"]
+    assert conn.total_changes == before
+    assert paired["eligible_shadow_rows"] == 200
+    assert paired["distinct_events"] == 100
+    assert paired["training_events"] == 70
+    assert paired["holdout_events"] == 30
+    assert paired["holdout_event_min"] > paired["training_event_max"]
+    assert paired["paired_holdout_events"] == 30
+    assert paired["paired_holdout_rows"] == 60
+    assert paired["current_learned_strategy_brier"] is not None
+    assert paired["price_band_candidate_brier"] is not None
+    assert report["exit_policy_comparison"]["distinct_events"] == 100
+    assert report["exit_policy_comparison"]["holdout_events"] == 30
+    assert report["exit_policy_comparison"]["eligible_settled_shadow_rows"] == 200
+    assert report["promotion"] == "not_promoted"
+    conn.close()
