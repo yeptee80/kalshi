@@ -69,6 +69,7 @@ class TailSeller(Strategy):
         category = (state.meta.get("category")
                     or state.meta.get("market_category")
                     or state.meta.get("market_category_name")
+                    or state.meta.get("_paper_category")
                     or "")
         category_key = " ".join(str(category).casefold().replace("_", " ").split())
         calibrated_horizon = CALIBRATED_MAX_HOURS.get(category_key)
