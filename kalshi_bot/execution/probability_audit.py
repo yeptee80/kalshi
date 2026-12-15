@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from datetime import datetime, timezone
 from collections import Counter, defaultdict
 
 DEFAULT_LIMIT = 2500
@@ -32,6 +33,17 @@ def _number(value, default=None):
         return default
     return number if math.isfinite(number) else default
 
+
+def _timestamp(value):
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 def _context(raw):
     try:
