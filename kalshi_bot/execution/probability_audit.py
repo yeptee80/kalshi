@@ -384,7 +384,8 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
              "candidate_brier": round(sum(val["candidate_brier"])/len(val["candidate_brier"]),6)}
             for (side, index), val in sorted(band_summary.items())
         ]
-        report["candle_context"] = dict(candle.most_common(30))
+        if paired:
+            report["candle_context"] = dict(candle.most_common(30))
 
     # Actual net profitability: chronological event holdout, by engine/strategy.
     profit_groups = defaultdict(list)
