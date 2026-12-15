@@ -2620,7 +2620,7 @@ def test_original_checkpoint_tail_replay_pairs_chronological_events_after_costs(
             "entry_slippage,visible_contracts,event_ticker,hold_net,market_result,"
             "status,created_at,resolved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             ("original_champion",ticker,"no",strategy,
-             int(observed.timestamp())//300,.012,.012,.07,.08,.01,.01,10,
+             int(observed.timestamp())//300,.012,.012,.93,.94,.01,.01,10,
              event,net,"no","settled",observed.isoformat(),resolved.isoformat()),
         )
 
@@ -2630,6 +2630,11 @@ def test_original_checkpoint_tail_replay_pairs_chronological_events_after_costs(
         record("tail_seller", i, observed, 0.12)
     record("tail_seller_checkpoint_shadow", 100, start + dt.timedelta(days=30), 0.1)
     record("tail_seller", 101, start + dt.timedelta(days=31), 0.1)
+    # Same bucket, but a different observation more than the strict five-second
+    # quote-match window must not count as the identical opportunity.
+    late_pair = start + dt.timedelta(days=32)
+    record("tail_seller_checkpoint_shadow", 150, late_pair, 0.1)
+    record("tail_seller", 150, late_pair + dt.timedelta(seconds=10), 0.1)
 
     future = now + dt.timedelta(days=1)
     record("tail_seller_checkpoint_shadow", 200, future, 0.5)
@@ -2646,4 +2651,12 @@ def test_original_checkpoint_tail_replay_pairs_chronological_events_after_costs(
     assert report["current_holdout_net_after_costs_and_extra_cent"] == 0.66
     assert report["positive_independent_holdout"] is True
     assert report["promotion"].startswith("none")
+    sizes = report["position_size_validation"]
+    assert sizes["checkpoint_25_contracts"]["holdout"]["contracts"] == 150
+    assert sizes["checkpoint_with_10_dollar_cap"]["holdout"]["contracts"] == 60
+    assert sizes["current_with_10_dollar_cap"]["holdout"]["contracts"] == 60
+    assert sizes["checkpoint_25_contracts"]["positive_independent_validation"] is True
+    assert sizes["checkpoint_with_10_dollar_cap"]["positive_independent_validation"] is True
+    exits = report["exit_policy_validation"]
+    assert exits["dynamic_stop"]["positive_independent_improvement"] is False
     conn.close()
