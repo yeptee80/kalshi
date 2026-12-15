@@ -435,6 +435,10 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         if len(values) >= 2:
             split = min(len(values)-1, max(1, split))
         train, test = values[:split], values[split:]
+        test_start = _timestamp(test[0]["created"]) if test else None
+        train = [r for r in train if test_start is not None
+                 and _timestamp(r["resolved"]) is not None
+                 and _timestamp(r["resolved"]) < test_start]
         train_net = sum(float(r["hold"] or 0) for r in train)
         test_net = sum(float(r["hold"] or 0) for r in test)
         profitability.append({
@@ -471,6 +475,12 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         exit_split = min(len(ordered_exit_events)-1,max(1,exit_split))
     exit_train_events = set(ordered_exit_events[:exit_split])
     exit_test_events = set(ordered_exit_events[exit_split:])
+    exit_test_start = min((_timestamp(exits_by_event[e]) for e in exit_test_events
+                           if _timestamp(exits_by_event[e]) is not None), default=None)
+    exit_train_rows = [r for r in exit_rows if r["event"] in exit_train_events
+                       and exit_test_start is not None
+                       and _timestamp(r["resolved"]) is not None
+                       and _timestamp(r["resolved"]) < exit_test_start]
     policies = {"quick": "quick", "trailing": "trailing", "loss": "loss"}
     policy_nets = {}
     for name, field in policies.items():
