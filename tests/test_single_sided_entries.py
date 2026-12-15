@@ -24,7 +24,8 @@ def market(ticker: str, bid: float | None, ask: float | None, *,
 
 
 def test_historical_tail_seller_accepts_bid_only_no_entry_quote():
-    candidate = market("KXTAIL-TEST", 0.05, None, close_hours=1)
+    candidate = market("KXTAIL-TEST", 0.05, None, close_hours=1,
+                       category="Politics")
     signals = TailSeller().generate_signals(candidate, Context())
     assert len(signals) == 1
     assert signals[0].side == "no"
