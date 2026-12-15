@@ -64,6 +64,7 @@ def test_insufficient_history_never_promotes(tmp_path):
 
 def test_expanded_audit_uses_settled_experiments_from_all_engines_without_leakage(tmp_path):
     conn = database(tmp_path / "expanded.sqlite")
+    conn.execute("DROP TABLE bot_competition_experiments")
     conn.execute("""CREATE TABLE bot_competition_experiments (
         id INTEGER PRIMARY KEY, engine TEXT, ticker TEXT, event_ticker TEXT,
         strategy TEXT, side TEXT, raw_fair_value_yes REAL, learned_fair_value_yes REAL,
