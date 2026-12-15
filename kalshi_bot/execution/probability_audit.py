@@ -291,14 +291,20 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         # weight to the model.
         bins = defaultdict(dict)
         unique_train = {}
+        holdout_start = min(event_time[e] for e in holdout_events)
         for obs in observations + trade_observations:
-            if obs["event"] not in train_events:
+            resolved_time = _timestamp(obs["resolved"])
+            if (obs["event"] not in train_events or resolved_time is None
+                    or resolved_time >= holdout_start):
                 continue
             key = (obs["event"], obs["side"], _band(obs["price"]))
             unique_train.setdefault(key, obs["label"])
         for (event, side, band), label in unique_train.items():
             bins[(side, band)][event] = label
-
+        report["cross_engine_probability_validation"]["training_label_event_band_rows"] = len(unique_train)
+        report["cross_engine_probability_validation"]["training_events_with_resolved_labels"] = len({
+            event for event, side, band in unique_train
+        })
         shadow_holdout = [o for o in observations if o["event"] in holdout_events]
         paired = []
         summaries = defaultdict(lambda: {
