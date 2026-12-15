@@ -105,6 +105,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         "probability_comparison": {},
         "entry_bands": [],
         "candle_context": {},
+        "candle_pattern_validation": [],
         "exit_policy_comparison": {},
         "cross_engine_probability_validation": {},
         "strategy_profitability_validation": [],
@@ -355,6 +356,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
             "events": set(), "yes": 0, "no": 0,
         })
         candle = Counter()
+        pattern_groups = defaultdict(dict)
         band_summary = defaultdict(lambda: {
             "events": set(), "wins": 0, "net": 0.0, "fees": 0.0,
             "raw_brier": [], "current_brier": [], "candidate_brier": [],
