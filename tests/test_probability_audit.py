@@ -95,6 +95,9 @@ def test_expanded_audit_uses_settled_experiments_from_all_engines_without_leakag
                  context, "settled", "eligible"),
             )
             row_id += 1
+    future_resolution = (base + dt.timedelta(days=99)).isoformat()
+    conn.execute("UPDATE bot_competition_experiments SET resolved_at=? WHERE ticker='T0'",
+                 (future_resolution,))
     before = conn.total_changes
 
     report = analyze_original_probability_history(conn, limit=2500)
@@ -106,6 +109,7 @@ def test_expanded_audit_uses_settled_experiments_from_all_engines_without_leakag
     assert paired["training_events"] == 70
     assert paired["holdout_events"] == 30
     assert paired["holdout_event_min"] > paired["training_event_max"]
+    assert paired["training_events_with_resolved_labels"] == 69
     assert paired["paired_holdout_events"] == 30
     assert paired["paired_holdout_rows"] == 60
     assert paired["current_learned_strategy_brier"] is not None
