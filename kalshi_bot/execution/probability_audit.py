@@ -488,12 +488,13 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         hold_total = 0.0
         triggers = 0
         scored = 0
-        for row in exit_rows:
+        evaluation_rows = exit_train_rows + [r for r in exit_rows if r["event"] in exit_test_events]
+        for row in evaluation_rows:
             value = row[field]
             if value is not None:
                 triggers += 1
             net = row["hold"] if value is None else value
-            if row["event"] in exit_train_events:
+            if row in exit_train_rows:
                 train_total += float(net)
             elif row["event"] in exit_test_events:
                 hold_total += float(net)
@@ -501,7 +502,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         policy_nets[name] = {"training_net": round(train_total,4),
                              "holdout_net": round(hold_total,4),
                              "paired_holdout_rows": scored, "recorded_exit_triggers": triggers}
-    hold_train = sum(float(r["hold"] or 0) for r in exit_rows if r["event"] in exit_train_events)
+    hold_train = sum(float(r["hold"] or 0) for r in exit_train_rows)
     hold_test = sum(float(r["hold"] or 0) for r in exit_rows if r["event"] in exit_test_events)
     trained_policy = max(policy_nets, key=lambda name: policy_nets[name]["training_net"])
     improvement = policy_nets[trained_policy]["holdout_net"] - hold_test
@@ -511,7 +512,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
     report["exit_policy_comparison"] = {
         "eligible_settled_shadow_rows": len(exit_rows),
         "distinct_events": len(ordered_exit_events),
-        "training_events": len(exit_train_events),
+        "training_events": len({r["event"] for r in exit_train_rows}),
         "holdout_events": len(exit_test_events),
         "hold_to_settlement": {"training_net": round(hold_train,4),
                                "holdout_net": round(hold_test,4)},
