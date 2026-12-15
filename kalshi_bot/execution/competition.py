@@ -32,6 +32,7 @@ from kalshi_bot.execution.util import Book, market_accepts_entries, market_close
 from kalshi_bot.strategies import STRATEGIES
 from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
 from kalshi_bot.strategies.cross_market_candles import CrossMarketCandles
+from kalshi_bot.strategies.tail_seller import TailSellerCheckpointShadow
 
 log = logging.getLogger("kalshi_bot.competition")
 ENGINES = (
@@ -862,6 +863,9 @@ class CompetitionArena:
             "options_rv", "politics_favorite",
             "long_horizon_carry", "theta_harvest", "tail_seller",
         ) if name in STRATEGIES)
+        # Exact checkpoint entry rules remain shadow-only so fresh quotes can
+        # be compared without allowing this historical variant to trade.
+        original.append(TailSellerCheckpointShadow())
         technical = copy.deepcopy(filtered["technical_quant"])
         technical.extend(STRATEGIES[name]() for name in (
             "cross_market_candles", "cumulative_momentum", "expiry_convergence",
@@ -1305,6 +1309,94 @@ class CompetitionArena:
                 "holdout_events": len(holdout), "train_net": round(train_net, 4),
                 "holdout_net": round(holdout_net, 4), "positive_holdout": valid,
                 "validation_scope": "original_only_after_latest_loss"}
+
+    def _original_tail_seller_shadow_replay(self) -> dict:
+        """Paired, event-deduplicated holdout for checkpoint vs current Tail Seller.
+
+        Each signal is shadow-only. Pair on the same ticker and five-minute
+        observation bucket, then keep the first matched observation per event.
+        Training labels must resolve before the holdout starts; reported net
+        stresses each recorded net by one additional cent.
+        """
+        limit = 2500
+
+        def recent(strategy: str) -> list[dict]:
+            rows = self.conn.execute(
+                "SELECT ticker,COALESCE(NULLIF(event_ticker,''),ticker),time_bucket,"
+                "julianday(created_at),julianday(resolved_at),hold_net,status,market_result "
+                "FROM bot_competition_experiments WHERE engine=? AND strategy=? "
+                "ORDER BY created_at DESC,id DESC LIMIT ?",
+                (ORIGINAL_PROTECTED_BENCHMARK, strategy, limit),
+            ).fetchall()
+            return [{
+                "ticker": str(row[0]), "event": str(row[1]), "bucket": int(row[2]),
+                "observed": float(row[3]) if row[3] is not None else None,
+                "resolved": float(row[4]) if row[4] is not None else None,
+                "net": float(row[5]) if row[5] is not None else None,
+                "status": str(row[6]), "result": str(row[7] or ""),
+            } for row in rows]
+
+        checkpoint = recent("tail_seller_checkpoint_shadow")
+        current = recent("tail_seller")
+        checkpoint_by_key = {(row["ticker"], row["bucket"]): row for row in checkpoint}
+        current_by_key = {(row["ticker"], row["bucket"]): row for row in current}
+        paired = []
+        now_jd = self.conn.execute("SELECT julianday('now')").fetchone()[0]
+        for key in checkpoint_by_key.keys() & current_by_key.keys():
+            old = checkpoint_by_key[key]
+            new = current_by_key[key]
+            if (old["observed"] is None or new["observed"] is None
+                    or old["resolved"] is None or new["resolved"] is None
+                    or old["net"] is None or new["net"] is None
+                    or old["result"] not in {"yes", "no"}
+                    or new["result"] != old["result"]
+                    or old["status"] != "settled" or new["status"] != "settled"
+                    or old["resolved"] > now_jd or new["resolved"] > now_jd
+                    or old["observed"] >= old["resolved"]
+                    or new["observed"] >= new["resolved"]):
+                continue
+            paired.append({
+                "event": old["event"], "ticker": old["ticker"],
+                "observed": min(old["observed"], new["observed"]),
+                "resolved": max(old["resolved"], new["resolved"]),
+                "checkpoint_net": old["net"], "current_net": new["net"],
+            })
+        # One observation per event; choose by observation time and ticker,
+        # never by eventual outcome or realized P/L.
+        event_rows = {}
+        for row in sorted(paired, key=lambda item: (item["observed"], item["event"], item["ticker"])):
+            event_rows.setdefault(row["event"], row)
+        sample = sorted(event_rows.values(), key=lambda item: (item["observed"], item["event"]))
+        split = len(sample) * 7 // 10
+        holdout = sample[split:]
+        holdout_start = holdout[0]["observed"] if holdout else None
+        train = [row for row in sample[:split]
+                 if holdout_start is not None and row["resolved"] < holdout_start]
+        checkpoint_train = sum(row["checkpoint_net"] - 0.01 for row in train)
+        current_train = sum(row["current_net"] - 0.01 for row in train)
+        checkpoint_holdout = sum(row["checkpoint_net"] - 0.01 for row in holdout)
+        current_holdout = sum(row["current_net"] - 0.01 for row in holdout)
+        validated = (len(train) >= 14 and len(holdout) >= 6
+                     and checkpoint_train > 0 and current_train > 0
+                     and checkpoint_holdout > 0 and current_holdout > 0)
+        return {
+            "scope": "Original only; paired ticker and five-minute bucket; one event",
+            "checkpoint_opportunities": len(checkpoint),
+            "current_opportunities": len(current),
+            "checkpoint_only_opportunities": len(checkpoint_by_key.keys() - current_by_key.keys()),
+            "current_only_opportunities": len(current_by_key.keys() - checkpoint_by_key.keys()),
+            "paired_distinct_events": len(sample),
+            "train_events": len(train),
+            "holdout_events": len(holdout),
+            "checkpoint_train_net_after_costs_and_extra_cent": round(checkpoint_train, 4),
+            "current_train_net_after_costs_and_extra_cent": round(current_train, 4),
+            "checkpoint_holdout_net_after_costs_and_extra_cent": round(checkpoint_holdout, 4),
+            "current_holdout_net_after_costs_and_extra_cent": round(current_holdout, 4),
+            "current_minus_checkpoint_holdout": round(current_holdout-checkpoint_holdout, 4),
+            "positive_independent_holdout": validated,
+            "promotion": "none; historical variant remains shadow-only",
+            "rows_per_variant_max": limit,
+        }
 
     @staticmethod
     def _shared_market_feed(states: list[MarketState], books: dict[str, Book]) -> dict:
@@ -2366,6 +2458,7 @@ class CompetitionArena:
                 "adaptive_matched_exit_comparison": paired_exits.get("adaptive_intelligence", {}),
                 "paired_exit_comparison_by_engine": paired_exits,
                 "entry_timing_comparison_by_engine": entry_timing,
+                "original_checkpoint_tail_replay": self._original_tail_seller_shadow_replay(),
                 "technical_quant_learning": technical_memory or {},
                 "adaptive_exit_activation": "disabled; comparison is shadow-only"}
 
