@@ -4,6 +4,7 @@ import datetime as dt
 
 import pytest
 
+from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.strategies.base import Context, MarketState
 from kalshi_bot.strategies.tail_seller import TailSeller
 
@@ -57,7 +58,7 @@ def test_tail_seller_bounds_worst_case_loss_without_dropping_qualified_entry(yes
     signal = TailSeller().generate_signals(state, Context())[0]
     no_price = 1.0 - yes_bid
     worst_case_stake_and_fee = (
-        no_price + __import__("kalshi_bot.backtest.fees", fromlist=["taker_fee"]).taker_fee(no_price, 1)
+        no_price + taker_fee(no_price, 1)
     ) * signal.contracts
 
     assert signal.side == "no"
