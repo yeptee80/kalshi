@@ -6,7 +6,7 @@ import pytest
 
 from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.strategies.base import Context, MarketState
-from kalshi_bot.strategies.tail_seller import TailSeller
+from kalshi_bot.strategies.tail_seller import TailSeller, TailSellerCheckpointShadow
 
 
 def market(category: str | None, hours: float = 0.5) -> MarketState:
@@ -64,3 +64,17 @@ def test_tail_seller_bounds_worst_case_loss_without_dropping_qualified_entry(yes
     assert signal.side == "no"
     assert 1 <= signal.contracts <= 25
     assert worst_case_stake_and_fee <= 10.0
+
+
+def test_checkpoint_tail_seller_shadow_preserves_two_sided_25_contract_rules():
+    state = market("Financials", 0.5)
+    signal = TailSellerCheckpointShadow().generate_signals(state, Context())[0]
+
+    assert signal.strategy == "tail_seller_checkpoint_shadow"
+    assert signal.side == "no"
+    assert signal.contracts == 25
+    assert signal.fair_value == 0.012
+    assert TailSeller().generate_signals(state, Context()) == []
+
+    state.yes_ask = None
+    assert TailSellerCheckpointShadow().generate_signals(state, Context()) == []

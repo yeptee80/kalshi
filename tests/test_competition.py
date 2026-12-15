@@ -2579,3 +2579,71 @@ def test_original_recovery_selects_side_before_outcome_and_never_replaces_pendin
     observe(21,"no",observed+dt.timedelta(minutes=10),price=.3,fair=.2)
     assert arena._original_loss_recovery_holdout(strategy)["distinct_events"] == 20
     conn.close()
+
+
+def test_checkpoint_tail_seller_is_only_in_original_shadow_set():
+    active = CompetitionArena.strategy_sets([])
+    assert all(
+        strategy.name != "tail_seller_checkpoint_shadow"
+        for strategies in active.values()
+        for strategy in strategies
+    )
+
+    shadow = CompetitionArena.experimental_strategy_sets(active)
+    assert any(
+        strategy.name == "tail_seller_checkpoint_shadow"
+        for strategy in shadow["original_champion"]
+    )
+    assert all(
+        strategy.name != "tail_seller_checkpoint_shadow"
+        for engine, strategies in shadow.items() if engine != "original_champion"
+        for strategy in strategies
+    )
+
+
+def test_original_checkpoint_tail_replay_pairs_chronological_events_after_costs(tmp_path):
+    import datetime as dt
+
+    conn = state.connect(tmp_path / "checkpoint-tail-replay.db")
+    arena = CompetitionArena(conn)
+    now = dt.datetime.now(dt.UTC)
+    start = now - dt.timedelta(days=60)
+
+    def record(strategy, index, observed, net):
+        ticker = f"KXTAIL-{index}"
+        event = f"TAIL-EVENT-{index}"
+        resolved = observed + dt.timedelta(hours=1)
+        conn.execute(
+            "INSERT INTO bot_competition_experiments "
+            "(engine,ticker,side,strategy,time_bucket,raw_fair_value_yes,"
+            "learned_fair_value_yes,entry_quote,entry_fill_price,entry_fee,"
+            "entry_slippage,visible_contracts,event_ticker,hold_net,market_result,"
+            "status,created_at,resolved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("original_champion",ticker,"no",strategy,
+             int(observed.timestamp())//300,.012,.012,.07,.08,.01,.01,10,
+             event,net,"no","settled",observed.isoformat(),resolved.isoformat()),
+        )
+
+    for i in range(20):
+        observed = start + dt.timedelta(days=i)
+        record("tail_seller_checkpoint_shadow", i, observed, 0.10)
+        record("tail_seller", i, observed, 0.12)
+    record("tail_seller_checkpoint_shadow", 100, start + dt.timedelta(days=30), 0.1)
+    record("tail_seller", 101, start + dt.timedelta(days=31), 0.1)
+
+    future = now + dt.timedelta(days=1)
+    record("tail_seller_checkpoint_shadow", 200, future, 0.5)
+    record("tail_seller", 200, future, 0.5)
+    conn.commit()
+
+    report = arena._original_tail_seller_shadow_replay()
+    assert report["checkpoint_only_opportunities"] == 1
+    assert report["current_only_opportunities"] == 1
+    assert report["paired_distinct_events"] == 20
+    assert report["train_events"] == 14
+    assert report["holdout_events"] == 6
+    assert report["checkpoint_holdout_net_after_costs_and_extra_cent"] == 0.54
+    assert report["current_holdout_net_after_costs_and_extra_cent"] == 0.66
+    assert report["positive_independent_holdout"] is True
+    assert report["promotion"].startswith("none")
+    conn.close()
