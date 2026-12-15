@@ -22,6 +22,7 @@ from collections import Counter
 from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.execution.decision_review import _visible_fill, review_candidate
 from kalshi_bot.execution.intelligence import predict_yes
+from kalshi_bot.execution.probability_audit import analyze_original_probability_history
 from kalshi_bot.execution.technical_memory import (
     MIN_SHADOW_EDGE as TECHNICAL_MEMORY_MIN_EDGE,
     TechnicalQuantMemory,
@@ -3632,7 +3633,14 @@ class CompetitionArena:
                 missed_profitable = {"resolved_winning_rejections": None,
                                      "positive_entry_edge_sum": None,
                                      "label": "market outcome table unavailable"}
+            probability_research = {}
+            if engine == ORIGINAL_PROTECTED_BENCHMARK:
+                probability_research = analyze_original_probability_history(self.conn)
+                log.info("ORIGINAL PROBABILITY RESEARCH %s", json.dumps(
+                    probability_research, sort_keys=True, separators=(",", ":"),
+                ))
             report[engine] = {
+                "probability_research": probability_research,
                 "equity": round(equity, 4), "realized_net": round(float(account[1]), 4),
                 "unrealized_net_estimate": round(equity - float(account[0]) - float(account[1]), 4),
                 "fees_paid": round(float(account[2]), 4), "open_exposure": round(reported_exposure, 4),
