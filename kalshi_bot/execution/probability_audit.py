@@ -169,6 +169,9 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
 
     # The legacy shadow table has no engine column. Include its verified settled
     # outcomes as explicitly unattributed evidence; never assign them to Original.
+    experiment_event_by_ticker = {}
+    for obs in observations:
+        experiment_event_by_ticker.setdefault(obs["ticker"], obs["event"])
     unattributed_shadow_rows = []
     try:
         unattributed_shadow_rows = conn.execute(
@@ -195,7 +198,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         trailing = _number(row[8])
         observations.append({
             "id": int(row[0]), "engine": "unattributed_shadow", "ticker": str(row[2]),
-            "event": str(row[2]), "strategy": str(row[1]), "side": side,
+            "event": experiment_event_by_ticker.get(str(row[2]), str(row[2])), "strategy": str(row[1]), "side": side,
             "price": price, "raw": fair_yes if side == "yes" else 1.0 - fair_yes,
             "current": fair_yes if side == "yes" else 1.0 - fair_yes,
             "outcome": outcome, "label": float(outcome == side),
