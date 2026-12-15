@@ -77,151 +77,376 @@ def _price_bin_probability(row, training):
 
 def analyze_original_probability_history(conn: sqlite3.Connection,
                                          *, limit: int = DEFAULT_LIMIT) -> dict:
-    """Return bounded historical evidence; this function only executes SELECTs."""
-    limit = max(100, min(int(limit), DEFAULT_LIMIT))
-    rows = _dedupe_chronologically(_read_trade_rows(conn, "original_champion", limit))
-    result = {
+    """Bounded read-only audit of verified trades and settled shadow trials.
+
+    Event groups are split chronologically before fitting. Duplicate engine /
+    strategy observations are retained for paired scoring, while probability
+    training is deduplicated by event, side, and entry band so copies do not
+    overweight the same outcome. This function only executes SELECT queries.
+    """
+    limit = max(100, min(int(limit), 2500))
+    report = {
         "status": "insufficient_chronological_samples",
-        "scope": "Original closed binary trades; first resolved trade per strategy/event",
-        "rows_scanned_max": limit,
-        "distinct_strategy_events": len(rows),
-        "training_events": 0,
-        "holdout_events": 0,
+        "scope": "verified binary outcomes from competition trades and eligible settled experiments",
+        "rows_scanned_max_per_source": limit,
         "probability_comparison": {},
         "entry_bands": [],
         "candle_context": {},
         "exit_policy_comparison": {},
+        "cross_engine_probability_validation": {},
+        "strategy_profitability_validation": [],
         "rejection_reasons": [],
         "promotion": "not_promoted",
     }
-    if len(rows) < 2:
-        return result
 
-    split = int(len(rows) * .70)
-    holdout = rows[split:]
-    if not holdout:
-        return result
-    holdout_start = str(holdout[0][11])
-    train = [row for row in rows[:split] if str(row[12]) < holdout_start]
-    result["training_events"] = len(train)
-    result["holdout_events"] = len(holdout)
-
-    bins = defaultdict(list)
-    # Read bounded result rows in the same event-time order; outcome labels
-    # train probabilities only, never choose the side or entry bucket.
-    truth_rows = conn.execute(
-        "SELECT id,ticker,COALESCE(NULLIF(event_ticker,''),ticker),strategy,side,"
-        "entry_price,market_result,opened_at,closed_at FROM bot_competition_trades "
-        "WHERE engine='original_champion' AND status='closed' "
-        "AND market_result IN ('yes','no') AND realized_net IS NOT NULL "
-        "ORDER BY closed_at DESC,id DESC LIMIT ?",
-        (limit,),
-    ).fetchall()
-    truth = {int(r[0]): str(r[6]).lower() for r in truth_rows}
-    for row in train:
-        outcome = truth.get(int(row[0]))
-        label = float(outcome == str(row[4]).lower()) if outcome in ("yes", "no") else None
-        if label is not None:
-            bins[(str(row[4]), _band(_number(row[6], 0.0)))].append(label)
-
-    old_scores, paired_old_scores, new_scores, candidate_nets = [], [], [], []
-    price_summary = defaultdict(lambda: {"n": 0, "wins": 0, "realized_net": 0.0,
-                                         "fees": 0.0, "old_brier": [], "new_brier": []})
-    candle = Counter()
-    for row in holdout:
-        outcome = truth.get(int(row[0]))
-        if outcome not in ("yes", "no"):
-            continue
-        actual = float(outcome == str(row[4]).lower())
-        old_yes = _number(row[10])
-        if old_yes is None:
-            continue
-        old_side = old_yes if str(row[4]).lower() == "yes" else 1.0 - old_yes
-        new_side = _price_bin_probability(row, bins)
-        old_scores.append((old_side - actual) ** 2)
-        band = _band(_number(row[6], 0.0))
-        ps = price_summary[(str(row[4]), band)]
-        ps["n"] += 1
-        ps["wins"] += int(actual)
-        ps["realized_net"] += _number(row[9], 0.0)
-        ps["fees"] += _number(row[7], 0.0) + _number(row[8], 0.0)
-        ps["old_brier"].append((old_side - actual) ** 2)
-
-        ctx = _context(row[14])
-        momentum = _number(ctx.get("momentum_3"))
-        pattern = str(ctx.get("candlestick_pattern") or ctx.get("pattern") or "unknown")
-        candle[f"pattern:{pattern}"] += 1
-        candle[f"momentum:{'up' if momentum and momentum > 0 else 'down' if momentum and momentum < 0 else 'unknown'}"] += 1
-        if new_side is not None:
-            paired_old_scores.append((old_side - actual) ** 2)
-            new_scores.append((new_side - actual) ** 2)
-            ps["new_brier"].append((new_side - actual) ** 2)
-            qty = _number(row[5], 0.0)
-            price = _number(row[6], 0.0)
-            fee = _number(row[7], 0.0) / qty if qty else 0.0
-            # Require candidate net after fees and a conservative 1c slippage stress.
-            if new_side - price - fee - .01 > 0:
-                candidate_nets.append(_number(row[9], 0.0))
-
-    result["candle_context"] = dict(candle.most_common(20))
-    result["entry_bands"] = [
-        {"side": key[0], "band": f"{ENTRY_BANDS[key[1]][0]:.0%}-{min(ENTRY_BANDS[key[1]][1],1):.0%}",
-         "events": val["n"], "wins": val["wins"],
-         "realized_net_after_recorded_costs": round(val["realized_net"], 4),
-         "recorded_fees": round(val["fees"], 4),
-         "old_brier": round(sum(val["old_brier"]) / len(val["old_brier"]), 6)
-         if val["old_brier"] else None,
-         "candidate_brier": round(sum(val["new_brier"]) / len(val["new_brier"]), 6)
-         if val["new_brier"] else None}
-        for key, val in sorted(price_summary.items())
-    ]
-    if old_scores and new_scores:
-        old_brier = sum(paired_old_scores) / len(paired_old_scores)
-        new_brier = sum(new_scores) / len(new_scores)
-        net = sum(candidate_nets)
-        eligible = (len(holdout) >= MIN_HOLDOUT_EVENTS and len(new_scores) >= MIN_HOLDOUT_EVENTS
-                    and new_brier <= old_brier - .005 and net > 0)
-        result["probability_comparison"] = {
-            "paired_holdout_events": len(new_scores),
-            "old_brier": round(old_brier, 6),
-            "candidate_price_bucket_brier": round(new_brier, 6),
-            "brier_improvement": round(old_brier - new_brier, 6),
-            "candidate_qualifying_realized_net_after_costs": round(net, 4),
-            "positive_net": net > 0,
-        }
-        result["status"] = "validated_candidate" if eligible else "candidate_not_validated"
-        result["promotion"] = "eligible_for_separate_review" if eligible else "not_promoted"
-    else:
-        result["status"] = "insufficient_bucket_support"
-
-    # Paired exit outcomes are recorded on identical shadow opportunities.
+    engines = (
+        "original_champion", "champion_copy_a", "champion_copy_b",
+        "adaptive_intelligence", "technical_quant", "master_brain",
+        "aggressive_champion",
+    )
+    engine_marks = ",".join("?" for _ in engines)
+    observations = []
+    # Settled, executable, eligible shadow entries retain raw and learned
+    # probability estimates and all paired exit-policy fills/costs.
     try:
-        exits = conn.execute(
-            "SELECT hold_net,quick_exit_net,trailing_exit_net "
-            "FROM bot_competition_experiments WHERE engine='original_champion' "
-            "AND strategy='cross_market_candles' AND status='settled' "
-            "AND hold_net IS NOT NULL AND quick_exit_net IS NOT NULL "
-            "AND trailing_exit_net IS NOT NULL ORDER BY resolved_at DESC,id DESC LIMIT ?",
-            (limit,),
+        exp_rows = conn.execute(
+            "SELECT id,engine,ticker,COALESCE(NULLIF(event_ticker,''),ticker),strategy,"
+            "lower(side),raw_fair_value_yes,learned_fair_value_yes,entry_fill_price,"
+            "entry_fee,entry_slippage,market_result,hold_net,quick_exit_net,"
+            "trailing_exit_net,loss_exit_net,created_at,resolved_at,entry_context_json "
+            "FROM bot_competition_experiments WHERE engine IN (" + engine_marks + ") "
+            "AND status='settled' AND filtered_reason='eligible' "
+            "AND market_result IN ('yes','no') AND hold_net IS NOT NULL "
+            "AND entry_fill_price>0 AND entry_fill_price<1 "
+            "ORDER BY created_at,id LIMIT ?",
+            (*engines, limit),
         ).fetchall()
-        result["exit_policy_comparison"] = {
-            "paired_events": len(exits),
-            "hold_net": round(sum(_number(r[0], 0.0) for r in exits), 4),
-            "quick_exit_net": round(sum(_number(r[1], 0.0) for r in exits), 4),
-            "trailing_exit_net": round(sum(_number(r[2], 0.0) for r in exits), 4),
-            "basis": "same settled shadow opportunities; stored exit costs",
+    except sqlite3.OperationalError as exc:
+        exp_rows = []
+        report["cross_engine_probability_validation"] = {
+            "status": "experiment_schema_unavailable",
+            "reason": str(exc)[:180],
         }
-    except sqlite3.OperationalError:
-        result["exit_policy_comparison"] = {"status": "exit columns unavailable"}
 
+    for row in exp_rows:
+        side = str(row[5] or "").lower()
+        outcome = str(row[11] or "").lower()
+        raw_yes = _number(row[6])
+        learned_yes = _number(row[7])
+        price = _number(row[8])
+        if (side not in ("yes", "no") or outcome not in ("yes", "no")
+                or raw_yes is None or learned_yes is None or price is None):
+            continue
+        context = _context(row[18])
+        observations.append({
+            "id": int(row[0]), "engine": str(row[1]), "ticker": str(row[2]),
+            "event": str(row[3]), "strategy": str(row[4]), "side": side,
+            "price": price, "raw": raw_yes if side == "yes" else 1.0 - raw_yes,
+            "current": learned_yes if side == "yes" else 1.0 - learned_yes,
+            "outcome": outcome, "label": float(outcome == side),
+            "hold": _number(row[12]), "quick": _number(row[13]),
+            "trailing": _number(row[14]), "loss": _number(row[15]),
+            "created": str(row[16] or ""), "resolved": str(row[17] or ""),
+            "context": context, "source": "settled_shadow",
+            "fee": _number(row[9], 0.0), "entry_slippage": _number(row[10], 0.0),
+        })
+
+    # Include completed trades as verified outcomes, including retired engines.
+    # They supplement training and profitability reports; duplicated shadow
+    # labels from the same event are removed below.
+    try:
+        trade_rows = conn.execute(
+            "SELECT id,engine,ticker,COALESCE(NULLIF(event_ticker,''),ticker),strategy,"
+            "lower(side),entry_price,fair_value_yes,market_result,realized_net,entry_fee,"
+            "exit_fee,opened_at,closed_at,entry_context_json "
+            "FROM bot_competition_trades WHERE engine IN (" + engine_marks + ") "
+            "AND status='closed' AND market_result IN ('yes','no') "
+            "AND realized_net IS NOT NULL AND entry_price>0 AND entry_price<1 "
+            "ORDER BY opened_at,id LIMIT ?",
+            (*engines, limit),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        trade_rows = []
+        report["strategy_profitability_validation"] = [{
+            "status": "trade_schema_unavailable", "reason": str(exc)[:180],
+        }]
+
+    trade_observations = []
+    for row in trade_rows:
+        side = str(row[5] or "").lower()
+        outcome = str(row[8] or "").lower()
+        fair_yes = _number(row[7])
+        price = _number(row[6])
+        if side not in ("yes", "no") or outcome not in ("yes", "no") or fair_yes is None or price is None:
+            continue
+        trade_observations.append({
+            "id": int(row[0]), "engine": str(row[1]), "ticker": str(row[2]),
+            "event": str(row[3]), "strategy": str(row[4]), "side": side,
+            "price": price, "raw": fair_yes if side == "yes" else 1.0 - fair_yes,
+            "current": None, "outcome": outcome, "label": float(outcome == side),
+            "hold": _number(row[9]), "quick": None, "trailing": None, "loss": None,
+            "created": str(row[12] or ""), "resolved": str(row[13] or ""),
+            "context": _context(row[14]), "source": "completed_trade",
+            "fee": _number(row[10], 0.0) + _number(row[11], 0.0),
+            "entry_slippage": None,
+        })
+
+    # Build one global event-time map. Every row for an event stays on the same
+    # side of the split even when several engines or contracts saw that event.
+    event_time = {}
+    for obs in observations + trade_observations:
+        stamp = obs["created"]
+        if stamp and (obs["event"] not in event_time or stamp < event_time[obs["event"]]):
+            event_time[obs["event"]] = stamp
+    ordered_events = sorted(event_time, key=lambda event: (event_time[event], event))
+    split_at = int(len(ordered_events) * 0.70)
+    if len(ordered_events) >= 2:
+        split_at = min(len(ordered_events) - 1, max(1, split_at))
+    train_events = set(ordered_events[:split_at])
+    holdout_events = set(ordered_events[split_at:])
+    report["cross_engine_probability_validation"] = {
+        "status": "insufficient_chronological_samples",
+        "eligible_shadow_rows": len(observations),
+        "verified_completed_trades": len(trade_observations),
+        "distinct_events": len(ordered_events),
+        "training_events": len(train_events),
+        "holdout_events": len(holdout_events),
+        "training_event_max": max((event_time[e] for e in train_events), default=None),
+        "holdout_event_min": min((event_time[e] for e in holdout_events), default=None),
+        "engine_scope": list(engines),
+        "probabilities": {},
+        "promotion": "not_promoted",
+    }
+    if train_events and holdout_events:
+        # Fit empirical directional success by purchased side and executable
+        # entry band. Duplicate event outcomes from other engines do not add
+        # weight to the model.
+        bins = defaultdict(dict)
+        unique_train = {}
+        for obs in observations + trade_observations:
+            if obs["event"] not in train_events:
+                continue
+            key = (obs["event"], obs["side"], _band(obs["price"]))
+            unique_train.setdefault(key, obs["label"])
+        for (event, side, band), label in unique_train.items():
+            bins[(side, band)][event] = label
+
+        shadow_holdout = [o for o in observations if o["event"] in holdout_events]
+        paired = []
+        summaries = defaultdict(lambda: {
+            "raw": [], "current": [], "candidate": [], "nets": [],
+            "events": set(), "yes": 0, "no": 0,
+        })
+        candle = Counter()
+        band_summary = defaultdict(lambda: {
+            "events": set(), "wins": 0, "net": 0.0, "fees": 0.0,
+            "raw_brier": [], "current_brier": [], "candidate_brier": [],
+        })
+        for obs in shadow_holdout:
+            samples = bins.get((obs["side"], _band(obs["price"])), {})
+            if len(samples) < MIN_TRAIN_PER_BUCKET:
+                continue
+            candidate = (sum(samples.values()) + 1.0) / (len(samples) + 2.0)
+            brier_raw = (obs["raw"] - obs["label"]) ** 2
+            brier_current = (obs["current"] - obs["label"]) ** 2
+            brier_candidate = (candidate - obs["label"]) ** 2
+            pair = {**obs, "candidate": candidate, "brier_raw": brier_raw,
+                    "brier_current": brier_current, "brier_candidate": brier_candidate}
+            paired.append(pair)
+            group = summaries[(obs["engine"], obs["strategy"])]
+            group["raw"].append(brier_raw)
+            group["current"].append(brier_current)
+            group["candidate"].append(brier_candidate)
+            group["events"].add(obs["event"])
+            group[obs["side"]] += 1
+            side_probability = candidate
+            fee_per_contract = obs["fee"]
+            # Prediction becomes an actual shadow entry only if the training
+            # estimate clears the executable fill plus recorded costs.
+            expected_net = side_probability - obs["price"] - fee_per_contract - obs["entry_slippage"]
+            if expected_net > 0:
+                group["nets"].append(float(obs["hold"] or 0.0))
+            band = band_summary[(obs["side"], _band(obs["price"]))]
+            band["events"].add(obs["event"])
+            band["wins"] += int(obs["label"])
+            band["net"] += float(obs["hold"] or 0.0)
+            band["fees"] += fee_per_contract
+            band["raw_brier"].append(brier_raw)
+            band["current_brier"].append(brier_current)
+            band["candidate_brier"].append(brier_candidate)
+
+            ctx = obs["context"]
+            bull = _number(ctx.get("candle_bullish_score"))
+            bear = _number(ctx.get("candle_bearish_score"))
+            momentum = _number(ctx.get("momentum_3"))
+            candle_dir = ("bullish" if bull is not None and bull >= 0.65 and
+                          (bear is None or bull > bear) else
+                          "bearish" if bear is not None and bear >= 0.65 and
+                          (bull is None or bear > bull) else "neutral_or_unknown")
+            mom_dir = ("up" if momentum is not None and momentum > 0 else
+                       "down" if momentum is not None and momentum < 0 else "unknown")
+            candle[f"{obs['side']}:{candle_dir}:momentum_{mom_dir}"] += 1
+
+        if paired:
+            def mean(values):
+                return sum(values) / len(values) if values else None
+
+            all_raw = [p["brier_raw"] for p in paired]
+            all_current = [p["brier_current"] for p in paired]
+            all_candidate = [p["brier_candidate"] for p in paired]
+            raw_brier, current_brier, candidate_brier = mean(all_raw), mean(all_current), mean(all_candidate)
+            model_net = sum(net for g in summaries.values() for net in g["nets"])
+            candidate_ready = (
+                len({p["event"] for p in paired}) >= MIN_HOLDOUT_EVENTS
+                and candidate_brier <= current_brier - 0.005
+                and model_net > 0
+            )
+            report["cross_engine_probability_validation"].update({
+                "status": "validated_candidate" if candidate_ready else "candidate_not_validated",
+                "paired_holdout_rows": len(paired),
+                "paired_holdout_events": len({p["event"] for p in paired}),
+                "raw_strategy_brier": round(raw_brier, 6),
+                "current_learned_strategy_brier": round(current_brier, 6),
+                "price_band_candidate_brier": round(candidate_brier, 6),
+                "candidate_brier_improvement_vs_current": round(current_brier-candidate_brier, 6),
+                "candidate_selected_realized_net_after_recorded_costs": round(model_net, 4),
+                "positive_net": model_net > 0,
+                "probabilities": {
+                    f"{engine}/{strategy}": {
+                        "paired_rows": len(group["current"]),
+                        "distinct_events": len(group["events"]),
+                        "yes_rows": group["yes"], "no_rows": group["no"],
+                        "raw_brier": round(mean(group["raw"]), 6),
+                        "current_brier": round(mean(group["current"]), 6),
+                        "candidate_brier": round(mean(group["candidate"]), 6),
+                        "candidate_selected_hold_net_after_costs": round(sum(group["nets"]), 4),
+                    }
+                    for (engine, strategy), group in sorted(summaries.items())
+                },
+                "promotion": "eligible_for_separate_review" if candidate_ready else "not_promoted",
+            })
+            report["status"] = "candidate_validated" if candidate_ready else "candidate_not_validated"
+            report["promotion"] = report["cross_engine_probability_validation"]["promotion"]
+        else:
+            report["cross_engine_probability_validation"]["status"] = "insufficient_price_band_support"
+
+        report["entry_bands"] = [
+            {"side": side, "band": f"{ENTRY_BANDS[index][0]:.0%}-{min(ENTRY_BANDS[index][1],1):.0%}",
+             "distinct_events": len(val["events"]), "wins": val["wins"],
+             "hold_net_after_fees_and_slippage": round(val["net"], 4),
+             "recorded_entry_fees": round(val["fees"], 4),
+             "raw_brier": round(sum(val["raw_brier"])/len(val["raw_brier"]),6),
+             "current_brier": round(sum(val["current_brier"])/len(val["current_brier"]),6),
+             "candidate_brier": round(sum(val["candidate_brier"])/len(val["candidate_brier"]),6)}
+            for (side, index), val in sorted(band_summary.items())
+        ]
+        report["candle_context"] = dict(candle.most_common(30))
+
+    # Actual net profitability: chronological event holdout, by engine/strategy.
+    profit_groups = defaultdict(list)
+    for obs in trade_observations + observations:
+        if obs["hold"] is None:
+            continue
+        profit_groups[(obs["engine"], obs["strategy"])].append(obs)
+    profitability = []
+    for (engine, strategy), rows in sorted(profit_groups.items()):
+        # One row per event for this engine/strategy; prefer actual closed-trade
+        # accounting where it exists, otherwise use the eligible shadow hold.
+        by_event = {}
+        for row in sorted(rows, key=lambda r: (r["created"], r["source"] != "completed_trade", r["ticker"])):
+            by_event.setdefault(row["event"], row)
+        values = sorted(by_event.values(), key=lambda r: (r["created"], r["event"]))
+        split = int(len(values) * .70)
+        if len(values) >= 2:
+            split = min(len(values)-1, max(1, split))
+        train, test = values[:split], values[split:]
+        train_net = sum(float(r["hold"] or 0) for r in train)
+        test_net = sum(float(r["hold"] or 0) for r in test)
+        profitability.append({
+            "engine": engine, "strategy": strategy, "distinct_events": len(values),
+            "training_events": len(train), "holdout_events": len(test),
+            "training_net_after_recorded_costs": round(train_net, 4),
+            "holdout_net_after_recorded_costs": round(test_net, 4),
+            "holdout_average_net_per_event": round(test_net/len(test), 4) if test else None,
+            "validated_positive_net": bool(len(values) >= 100 and len(test) >= 30
+                                           and train_net > 0 and test_net > 0),
+            "basis": "one event per engine/strategy; completed trade preferred; shadow hold otherwise",
+        })
+    report["strategy_profitability_validation"] = profitability
+    report["independently_profitable_strategies"] = [
+        row for row in profitability if row["validated_positive_net"]
+    ]
+
+    # Paired exit validation. Each policy is scored on identical settled
+    # opportunities; missing early-exit trigger means the policy holds to
+    # settlement. Stored exit nets already include recorded fills, fees and
+    # slippage, so no cost is deducted twice.
+    exit_rows = [o for o in observations if o["hold"] is not None]
+    by_exit_event = {}
+    for o in exit_rows:
+        key = (o["engine"], o["strategy"], o["event"], o["ticker"], o["side"])
+        by_exit_event.setdefault(key, o)
+    exit_rows = sorted(by_exit_event.values(), key=lambda r: (r["created"], r["event"]))
+    exits_by_event = {}
+    for row in exit_rows:
+        exits_by_event.setdefault(row["event"], row["created"])
+    ordered_exit_events = sorted(exits_by_event, key=lambda e: (exits_by_event[e], e))
+    exit_split = int(len(ordered_exit_events) * .70)
+    if len(ordered_exit_events) >= 2:
+        exit_split = min(len(ordered_exit_events)-1,max(1,exit_split))
+    exit_train_events = set(ordered_exit_events[:exit_split])
+    exit_test_events = set(ordered_exit_events[exit_split:])
+    policies = {"quick": "quick", "trailing": "trailing", "loss": "loss"}
+    policy_nets = {}
+    for name, field in policies.items():
+        train_total = 0.0
+        hold_total = 0.0
+        triggers = 0
+        scored = 0
+        for row in exit_rows:
+            value = row[field]
+            if value is not None:
+                triggers += 1
+            net = row["hold"] if value is None else value
+            if row["event"] in exit_train_events:
+                train_total += float(net)
+            elif row["event"] in exit_test_events:
+                hold_total += float(net)
+                scored += 1
+        policy_nets[name] = {"training_net": round(train_total,4),
+                             "holdout_net": round(hold_total,4),
+                             "paired_holdout_rows": scored, "recorded_exit_triggers": triggers}
+    hold_train = sum(float(r["hold"] or 0) for r in exit_rows if r["event"] in exit_train_events)
+    hold_test = sum(float(r["hold"] or 0) for r in exit_rows if r["event"] in exit_test_events)
+    trained_policy = max(policy_nets, key=lambda name: policy_nets[name]["training_net"])
+    improvement = policy_nets[trained_policy]["holdout_net"] - hold_test
+    exit_validated = (len(exit_test_events) >= MIN_HOLDOUT_EVENTS
+                      and policy_nets[trained_policy]["training_net"] > hold_train
+                      and improvement > 0)
+    report["exit_policy_comparison"] = {
+        "eligible_settled_shadow_rows": len(exit_rows),
+        "distinct_events": len(ordered_exit_events),
+        "training_events": len(exit_train_events),
+        "holdout_events": len(exit_test_events),
+        "hold_to_settlement": {"training_net": round(hold_train,4),
+                               "holdout_net": round(hold_test,4)},
+        "early_policy_results": policy_nets,
+        "training_selected_policy": trained_policy,
+        "selected_policy_holdout_delta_vs_settlement": round(improvement,4),
+        "basis": "paired eligible settled experiments; stored exit net already includes fees and slippage",
+        "status": "validated_candidate" if exit_validated else "candidate_not_validated",
+        "promotion": "eligible_for_separate_review" if exit_validated else "not_promoted",
+    }
+    # Existing compact rejection diagnostics remain bounded.
     try:
         rejected = conn.execute(
             "SELECT reason,COUNT(*) FROM bot_competition_decisions "
             "WHERE engine='original_champion' AND allowed=0 "
             "GROUP BY reason ORDER BY COUNT(*) DESC LIMIT 20"
         ).fetchall()
-        result["rejection_reasons"] = [{"reason": str(row[0] or ""),
+        report["rejection_reasons"] = [{"reason": str(row[0] or ""),
                                         "count": int(row[1] or 0)} for row in rejected]
     except sqlite3.OperationalError:
-        result["rejection_reasons"] = []
-    return result
+        report["rejection_reasons"] = []
+    return report
+
