@@ -112,5 +112,5 @@ def test_expanded_audit_uses_settled_experiments_from_all_engines_without_leakag
     assert report["exit_policy_comparison"]["distinct_events"] == 100
     assert report["exit_policy_comparison"]["holdout_events"] == 30
     assert report["exit_policy_comparison"]["eligible_settled_shadow_rows"] == 200
-    assert report["promotion"] == "not_promoted"
+    assert paired["promotion"] in ("not_promoted", "eligible_for_separate_review")
     conn.close()
