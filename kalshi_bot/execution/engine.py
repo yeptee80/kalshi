@@ -154,6 +154,56 @@ def _original_market_priority(market: Mapping) -> int:
     return 3
 
 
+def _original_candle_lane(markets: list[dict], attempted: dict[str, float],
+                          sampled: dict[str, float], clock: float,
+                          slots: int) -> list[dict]:
+    """Reserve a bounded part of the existing batch for crypto minute history.
+
+    Successfully sampled contracts become due after a minute; failed attempts
+    retain the normal retry delay. This schedules observations, not entries.
+    """
+    due = []
+    for market in markets:
+        ticker = str(market.get("ticker") or "")
+        if not ticker or _original_market_priority(market) != 0:
+            continue
+        last_attempt = attempted.get(ticker, -1e9)
+        last_sample = sampled.get(ticker, -1e9)
+        retry = (60.0 if last_sample >= last_attempt
+                 else ORIGINAL_COVERAGE_FAILED_ATTEMPT_RETRY_SECONDS)
+        if clock - last_attempt >= retry:
+            due.append(market)
+    due.sort(key=lambda m: (attempted.get(str(m["ticker"]), -1e9),
+                            str(m["ticker"])))
+    return due[:min(4, max(0, slots))]
+
+
+def _record_original_fast_candle(conn, market: dict, book: Book, observed_ts: int,
+                                 *, reused: bool, throttled: bool) -> bool:
+    """Only fresh executable two-sided snapshots produce new minute bars."""
+    if reused or throttled or _original_market_priority(market) != 0:
+        return False
+    bid, ask = book.best_bid, book.best_ask
+    if bid is None or ask is None or not 0 <= bid <= ask <= 1:
+        return False
+    state.record_live_candle(conn, market, observed_ts, bid, ask)
+    return True
+
+
+def _original_fast_scan_model(conn, model: object) -> dict:
+    """Use the same persisted validation gate as the regular paper cycle."""
+    if not isinstance(model, dict):
+        return {}
+    try:
+        report = json.loads(state.get_status(
+            conn, "adaptive_market_model_training", "{}") or "{}")
+    except (TypeError, ValueError):
+        report = {}
+    if not model_is_live_eligible(model, report):
+        return {**model, "live_eligible": False}
+    return model
+
+
 def _copy_b_market_number(value, default: float = 0.0) -> float:
     """Parse optional numeric catalog fields without letting bad metadata abort Copy B."""
     if isinstance(value, bool):
@@ -429,6 +479,7 @@ class ExecutionEngine:
         self._original_coverage_last_started: float | None = None
         self._original_coverage_reviewed: dict[str, float] = {}
         self._original_coverage_attempted: dict[str, float] = {}
+        self._original_candle_sampled: dict[str, float] = {}
         self._copy_b_rotation_offset = 0
         self._copy_b_last_scan_started: float | None = None
         self._copy_b_shared_quotes: dict[str, tuple[Book, float]] = {}
@@ -1415,6 +1466,8 @@ class ExecutionEngine:
             active_model = json.loads(model_raw)
         except (TypeError, ValueError):
             active_model = {}
+        if original:
+            active_model = _original_fast_scan_model(self.conn, active_model)
         open_tickers = {str(row[0]) for row in self.conn.execute(
             "SELECT DISTINCT ticker FROM bot_competition_trades "
             "WHERE engine=? AND status='open'", (engine_name,),
@@ -1457,6 +1510,7 @@ class ExecutionEngine:
         # through the financial catalog without moving the benchmark cursor.
         required = [by_ticker.pop(ticker) for ticker in sorted(open_tickers) if ticker in by_ticker]
         remaining = list(by_ticker.values())
+        candle_lane = []
         if original:
             # Rotate by Original's own attempts, not Copy B's or shared scan ages.
             # Retry empty books later rather than letting them starve other markets.
@@ -1465,6 +1519,15 @@ class ExecutionEngine:
                 t: at for t, at in self._original_coverage_attempted.items()
                 if clock - at < ORIGINAL_COVERAGE_REPORT_WINDOW_SECONDS
             }
+            self._original_candle_sampled = {
+                t: at for t, at in self._original_candle_sampled.items()
+                if clock - at < ORIGINAL_COVERAGE_REPORT_WINDOW_SECONDS
+            }
+            if not self.storage_monitor.collection_throttled:
+                candle_lane = _original_candle_lane(
+                    remaining, self._original_coverage_attempted,
+                    self._original_candle_sampled, clock, market_limit,
+                )
             remaining = [m for m in remaining
                          if clock - self._original_recently_reviewed.get(str(m.get("ticker")), -1e9)
                          >= ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS
@@ -1491,9 +1554,13 @@ class ExecutionEngine:
             else:
                 self._copy_b_rotation_offset = rotation_offset
         candidate_slots = max(0, market_limit - len(required))
-        markets = required + remaining[:candidate_slots]
+        lane_tickers = {str(m.get('ticker')) for m in candle_lane}
+        remaining = [m for m in remaining if str(m.get('ticker')) not in lane_tickers]
+        markets = required + candle_lane + remaining[:max(0, candidate_slots-len(candle_lane))]
         if original:
             metrics["markets_selected"] = len(markets)
+            metrics["last_scan_candle_lane_selected"] = len(candle_lane)
+            metrics["last_scan_candles_recorded"] = 0
             metrics["last_selected_tickers"] = [str(m.get("ticker") or "") for m in markets]
             metrics["last_selected_priority_groups"] = [
                 _original_market_priority(m) for m in markets
@@ -1568,6 +1635,11 @@ class ExecutionEngine:
                 fresh_one_sided_quote_books += 1
 
             market = copy.deepcopy(market)
+            if original and _record_original_fast_candle(
+                    self.conn, market, book, int(time.time()), reused=reused,
+                    throttled=self.storage_monitor.collection_throttled):
+                self._original_candle_sampled[ticker] = time.monotonic()
+                metrics["last_scan_candles_recorded"] += 1
             recent_candles = state.recent_live_candles(
                 self.conn, int(now.timestamp()) - 4 * 3600, ticker=ticker,
             ).get(ticker, [])
