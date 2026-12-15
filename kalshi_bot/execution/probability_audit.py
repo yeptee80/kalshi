@@ -165,6 +165,48 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
             "fee": _number(row[9], 0.0), "entry_slippage": _number(row[10], 0.0),
         })
 
+
+    # The legacy shadow table has no engine column. Include its verified settled
+    # outcomes as explicitly unattributed evidence; never assign them to Original.
+    unattributed_shadow_rows = []
+    try:
+        unattributed_shadow_rows = conn.execute(
+            "SELECT id,strategy,ticker,side,fair_value,entry_price,entry_fee,quick_exit_pnl,"
+            "trailing_exit_pnl,market_result,hold_pnl,created_at,settled_at,market_context_json "
+            "FROM bot_shadow_trades WHERE status='settled' AND market_result IN ('yes','no') "
+            "AND hold_pnl IS NOT NULL AND entry_price>0 AND entry_price<1 "
+            "ORDER BY id DESC LIMIT ?", (limit,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        unattributed_shadow_rows = []
+    report["unattributed_settled_shadow_rows"] = len(unattributed_shadow_rows)
+    for row in unattributed_shadow_rows:
+        side = str(row[3] or "").lower()
+        outcome = str(row[9] or "").lower()
+        fair_yes = _number(row[4])
+        price = _number(row[5])
+        if side not in ("yes", "no") or outcome not in ("yes", "no") or fair_yes is None or price is None:
+            continue
+        context = _context(row[13])
+        features = context.get("features") if isinstance(context.get("features"), dict) else {}
+        context = {**context, **features}
+        quick = _number(row[7])
+        trailing = _number(row[8])
+        observations.append({
+            "id": int(row[0]), "engine": "unattributed_shadow", "ticker": str(row[2]),
+            "event": str(row[2]), "strategy": str(row[1]), "side": side,
+            "price": price, "raw": fair_yes if side == "yes" else 1.0 - fair_yes,
+            "current": fair_yes if side == "yes" else 1.0 - fair_yes,
+            "outcome": outcome, "label": float(outcome == side),
+            "hold": float(row[10]) - 0.01,
+            "quick": quick - 0.02 if quick is not None else None,
+            "trailing": trailing - 0.02 if trailing is not None else None,
+            "loss": None, "created": str(row[11] or ""),
+            "resolved": str(row[12] or ""), "context": context,
+            "source": "unattributed_shadow", "fee": _number(row[6], 0.0),
+            "entry_slippage": 0.01,
+        })
+
     # Include completed trades as verified outcomes, including retired engines.
     # They supplement training and profitability reports; duplicated shadow
     # labels from the same event are removed below.
@@ -274,7 +316,8 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
     holdout_events = set(ordered_events[split_at:])
     report["cross_engine_probability_validation"] = {
         "status": "insufficient_chronological_samples",
-        "eligible_shadow_rows": len(observations),
+        "eligible_shadow_rows": sum(o["source"] == "settled_shadow" for o in observations),
+        "unattributed_settled_shadow_rows": len(unattributed_shadow_rows),
         "verified_completed_trades": len(trade_observations),
         "distinct_events": len(ordered_events),
         "training_events": len(train_events),
