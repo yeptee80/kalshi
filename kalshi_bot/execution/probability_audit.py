@@ -11,7 +11,7 @@ import math
 import sqlite3
 from collections import Counter, defaultdict
 
-DEFAULT_LIMIT = 500
+DEFAULT_LIMIT = 2500
 MIN_TRAIN_PER_BUCKET = 8
 MIN_HOLDOUT_EVENTS = 30
 ENTRY_BANDS = ((0.0, .10), (.10, .30), (.30, .50), (.50, .70),
@@ -89,6 +89,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         "status": "insufficient_chronological_samples",
         "scope": "verified binary outcomes from competition trades and eligible settled experiments",
         "rows_scanned_max_per_source": limit,
+        "possible_truncation": {"settled_shadow": False, "completed_trades": False},
         "probability_comparison": {},
         "entry_bands": [],
         "candle_context": {},
@@ -128,6 +129,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
             "reason": str(exc)[:180],
         }
 
+    report["possible_truncation"]["settled_shadow"] = len(exp_rows) >= limit
     for row in exp_rows:
         side = str(row[5] or "").lower()
         outcome = str(row[11] or "").lower()
@@ -172,6 +174,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         }]
 
     trade_observations = []
+    report["possible_truncation"]["completed_trades"] = len(trade_rows) >= limit
     for row in trade_rows:
         side = str(row[5] or "").lower()
         outcome = str(row[8] or "").lower()
@@ -398,7 +401,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         # One row per event for this engine/strategy; prefer actual closed-trade
         # accounting where it exists, otherwise use the eligible shadow hold.
         by_event = {}
-        for row in sorted(rows, key=lambda r: (r["created"], r["source"] != "completed_trade", r["ticker"])):
+        for row in sorted(rows, key=lambda r: (r["source"] != "completed_trade", r["created"], r["ticker"])):
             by_event.setdefault(row["event"], row)
         values = sorted(by_event.values(), key=lambda r: (r["created"], r["event"]))
         split = int(len(values) * .70)
