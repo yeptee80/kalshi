@@ -92,7 +92,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         "candle_context": {},
         "exit_policy_comparison": {},
         "rejection_reasons": [],
-        "promotion": "not_promoted; report is read-only research",
+        "promotion": "not_promoted",
     }
     if len(rows) < 2:
         return result
