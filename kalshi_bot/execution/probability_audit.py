@@ -252,6 +252,13 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
             "entry_slippage": None,
         })
 
+    # One observation per source/engine/strategy/event/contract/side; event
+    # copies across engines remain for strategy-specific paired diagnostics.
+    unique_observations = {}
+    for obs in sorted(observations, key=lambda o: (o["created"], o["engine"], o["strategy"], o["ticker"], o["side"])):
+        key = (obs["source"], obs["engine"], obs["strategy"], obs["event"], obs["ticker"], obs["side"])
+        unique_observations.setdefault(key, obs)
+    observations = list(unique_observations.values())
     # Keep the PR #29 Original-only fields while the expanded audit adds all engines.
     original_rows = [o for o in trade_observations if o["engine"] == "original_champion"]
     original_events = {}
