@@ -489,7 +489,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
     try:
         rejected = conn.execute(
             "SELECT reason,COUNT(*) FROM (SELECT reason FROM bot_competition_decisions "
-            "WHERE engine='original_champion' AND allowed=0 ORDER BY id DESC LIMIT ?) "
+            "WHERE engine='original_champion' AND allowed=0 ORDER BY rowid DESC LIMIT ?) "
             "GROUP BY reason ORDER BY COUNT(*) DESC LIMIT 20",
             (limit,),
         ).fetchall()
