@@ -863,9 +863,6 @@ class CompetitionArena:
             "options_rv", "politics_favorite",
             "long_horizon_carry", "theta_harvest", "tail_seller",
         ) if name in STRATEGIES)
-        # Exact checkpoint entry rules remain shadow-only so fresh quotes can
-        # be compared without allowing this historical variant to trade.
-        original.append(TailSellerCheckpointShadow())
         technical = copy.deepcopy(filtered["technical_quant"])
         technical.extend(STRATEGIES[name]() for name in (
             "cross_market_candles", "cumulative_momentum", "expiry_convergence",
@@ -883,6 +880,9 @@ class CompetitionArena:
             # independently; they never count as its validation trades.
             "master_brain": copy.deepcopy(filtered.get("master_brain", [])),
         }
+        # Only Original evaluates the checkpoint comparator. Keep it out of
+        # retired bots and every funded strategy set.
+        result["original_champion"].append(TailSellerCheckpointShadow())
         for engine, strategies in result.items():
             seen = set()
             result[engine] = [strategy for strategy in strategies
@@ -1377,8 +1377,7 @@ class CompetitionArena:
         checkpoint_holdout = sum(row["checkpoint_net"] - 0.01 for row in holdout)
         current_holdout = sum(row["current_net"] - 0.01 for row in holdout)
         validated = (len(train) >= 14 and len(holdout) >= 6
-                     and checkpoint_train > 0 and current_train > 0
-                     and checkpoint_holdout > 0 and current_holdout > 0)
+                     and current_train > 0 and current_holdout > 0)
         return {
             "scope": "Original only; paired ticker and five-minute bucket; one event",
             "checkpoint_opportunities": len(checkpoint),
