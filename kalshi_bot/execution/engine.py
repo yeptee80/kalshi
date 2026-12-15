@@ -2716,6 +2716,10 @@ class ExecutionEngine:
                 card["validated_strategies"] = len(
                     competition_report.get("master_validated_strategies", [])
                 )
+            if engine_name == "original_champion":
+                card["checkpoint_tail_replay"] = competition_report.get(
+                    "unfiltered_shadow", {},
+                ).get("original_checkpoint_tail_replay", {})
             log.info("PAPER BOT SUMMARY %s %s", engine_name,
                      json.dumps(card, sort_keys=True, separators=(",", ":")))
         log.info(
