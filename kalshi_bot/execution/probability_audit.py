@@ -118,7 +118,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
             "AND status='settled' AND filtered_reason='eligible' "
             "AND market_result IN ('yes','no') AND hold_net IS NOT NULL "
             "AND entry_fill_price>0 AND entry_fill_price<1 "
-            "ORDER BY created_at,id LIMIT ?",
+            "ORDER BY created_at DESC,id DESC LIMIT ?",
             (*engines, limit),
         ).fetchall()
     except sqlite3.OperationalError as exc:
@@ -191,6 +191,50 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
             "entry_slippage": None,
         })
 
+    # Keep the PR #29 Original-only fields while the expanded audit adds all engines.
+    original_rows = [o for o in trade_observations if o["engine"] == "original_champion"]
+    original_events = {}
+    for obs in original_rows:
+        key = (obs["strategy"], obs["event"])
+        old = original_events.get(key)
+        if old is None or (obs["created"], obs["id"]) < (old["created"], old["id"]):
+            original_events[key] = obs
+    legacy_rows = sorted(original_events.values(), key=lambda o: (o["created"], o["event"], o["id"]))
+    legacy_split = int(len(legacy_rows) * 0.70)
+    if len(legacy_rows) >= 2:
+        legacy_split = min(len(legacy_rows)-1, max(1, legacy_split))
+    legacy_train, legacy_test = legacy_rows[:legacy_split], legacy_rows[legacy_split:]
+    report["distinct_strategy_events"] = len(legacy_rows)
+    report["training_events"] = len(legacy_train)
+    report["holdout_events"] = len(legacy_test)
+    legacy_bins = defaultdict(list)
+    for obs in legacy_train:
+        legacy_bins[(obs["side"], _band(obs["price"]))].append(obs["label"])
+    legacy_old, legacy_new = [], []
+    legacy_candle = Counter()
+    for obs in legacy_test:
+        actual = obs["label"]
+        legacy_old.append((obs["raw"] - actual) ** 2)
+        candidate_samples = legacy_bins.get((obs["side"], _band(obs["price"])), [])
+        if len(candidate_samples) >= MIN_TRAIN_PER_BUCKET:
+            candidate = (sum(candidate_samples) + 1.0) / (len(candidate_samples) + 2.0)
+            legacy_new.append((candidate - actual) ** 2)
+        pattern = obs["context"].get("candlestick_pattern") or obs["context"].get("pattern") or "unknown"
+        legacy_candle["pattern:" + str(pattern)] += 1
+        momentum = _number(obs["context"].get("momentum_3"))
+        direction = "up" if momentum and momentum > 0 else "down" if momentum and momentum < 0 else "unknown"
+        legacy_candle["momentum:" + direction] += 1
+    report["candle_context"] = dict(legacy_candle.most_common(20))
+    report["probability_comparison"] = {
+        "paired_holdout_events": len(legacy_new),
+        "old_brier": round(sum(legacy_old)/len(legacy_old), 6) if legacy_old else None,
+        "candidate_price_bucket_brier": round(sum(legacy_new)/len(legacy_new), 6) if legacy_new else None,
+        "candidate_qualifying_realized_net_after_costs": 0.0,
+        "positive_net": False,
+        "basis": "Original closed trades; event-deduplicated chronological holdout",
+    }
+    if len(legacy_rows) < 2:
+        report["status"] = "insufficient_chronological_samples"
     # Build one global event-time map. Every row for an event stays on the same
     # side of the split even when several engines or contracts saw that event.
     event_time = {}
@@ -263,7 +307,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
             fee_per_contract = obs["fee"]
             # Prediction becomes an actual shadow entry only if the training
             # estimate clears the executable fill plus recorded costs.
-            expected_net = side_probability - obs["price"] - fee_per_contract - obs["entry_slippage"]
+            expected_net = side_probability - obs["price"] - fee_per_contract
             if expected_net > 0:
                 group["nets"].append(float(obs["hold"] or 0.0))
             band = band_summary[(obs["side"], _band(obs["price"]))]
