@@ -1411,9 +1411,16 @@ class CompetitionArena:
 
         def capped_quantity(row: dict) -> int:
             fill = row.get("fill")
-            if fill is None or not 0.0 < fill < 1.0:
+            quote = row.get("quote")
+            if (fill is None or quote is None
+                    or not 0.0 < fill < 1.0 or not 0.0 < quote < 1.0):
                 return 0
-            for quantity in range(max_contracts, 0, -1):
+            # Match PR #32's per-contract worst-case sizing rule, then also
+            # enforce the aggregate fee-aware budget at the observed stressed fill.
+            unit_risk = float(quote) + taker_fee(float(quote), 1)
+            signal_cap = (min(max_contracts, int(dollar_cap / unit_risk))
+                          if unit_risk > 0 else 0)
+            for quantity in range(signal_cap, 0, -1):
                 if fill * quantity + taker_fee(fill, quantity) <= dollar_cap + 1e-9:
                     return quantity
             return 0
