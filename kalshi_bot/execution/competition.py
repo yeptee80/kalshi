@@ -1311,19 +1311,25 @@ class CompetitionArena:
                 "validation_scope": "original_only_after_latest_loss"}
 
     def _original_tail_seller_shadow_replay(self) -> dict:
-        """Paired, event-deduplicated holdout for checkpoint vs current Tail Seller.
+        """Compare checkpoint/current entries and risk policies on the same event quotes.
 
-        Each signal is shadow-only. Pair on the same ticker and five-minute
-        observation bucket, then keep the first matched observation per event.
-        Training labels must resolve before the holdout starts; reported net
-        stresses each recorded net by one additional cent.
+        Pair only same-ticker, same-side observations in the same five-minute
+        bucket that were recorded within five seconds at the same executable
+        fill. Outcomes must be officially settled and resolved by now. Keep one
+        observation per event, split chronologically, and exclude training
+        labels that resolve after the holdout begins. Position-size replay
+        recomputes quantity-dependent fees for the $10 and 25-contract lots.
         """
         limit = 2500
+        max_contracts = 25
+        dollar_cap = 10.0
+        pairing_tolerance_days = 5.0 / 86400.0
 
         def recent(strategy: str) -> list[dict]:
             rows = self.conn.execute(
                 "SELECT ticker,COALESCE(NULLIF(event_ticker,''),ticker),time_bucket,"
-                "julianday(created_at),julianday(resolved_at),hold_net,status,market_result "
+                "julianday(created_at),julianday(resolved_at),hold_net,status,market_result,"
+                "side,entry_quote,entry_fill_price,entry_fee,entry_slippage,exit_variants_json "
                 "FROM bot_competition_experiments WHERE engine=? AND strategy=? "
                 "ORDER BY created_at DESC,id DESC LIMIT ?",
                 (ORIGINAL_PROTECTED_BENCHMARK, strategy, limit),
@@ -1332,22 +1338,49 @@ class CompetitionArena:
                 "ticker": str(row[0]), "event": str(row[1]), "bucket": int(row[2]),
                 "observed": float(row[3]) if row[3] is not None else None,
                 "resolved": float(row[4]) if row[4] is not None else None,
-                "net": float(row[5]) if row[5] is not None else None,
+                "unit_net": float(row[5]) if row[5] is not None else None,
                 "status": str(row[6]), "result": str(row[7] or ""),
+                "side": str(row[8] or ""), "quote": float(row[9]) if row[9] is not None else None,
+                "fill": float(row[10]) if row[10] is not None else None,
+                "entry_fee": float(row[11] or 0.0), "entry_slippage": float(row[12] or 0.0),
+                "exit_variants": str(row[13] or "{}"),
             } for row in rows]
 
         checkpoint = recent("tail_seller_checkpoint_shadow")
         current = recent("tail_seller")
-        checkpoint_by_key = {(row["ticker"], row["bucket"]): row for row in checkpoint}
-        current_by_key = {(row["ticker"], row["bucket"]): row for row in current}
-        paired = []
         now_jd = self.conn.execute("SELECT julianday('now')").fetchone()[0]
-        for key in checkpoint_by_key.keys() & current_by_key.keys():
-            old = checkpoint_by_key[key]
-            new = current_by_key[key]
-            if (old["observed"] is None or new["observed"] is None
-                    or old["resolved"] is None or new["resolved"] is None
-                    or old["net"] is None or new["net"] is None
+
+        # Count fresh executable opportunities separately from settled pairs so
+        # the report shows collection progress before outcomes mature.
+        checkpoint_keys = {(r["ticker"], r["bucket"]) for r in checkpoint}
+        current_keys = {(r["ticker"], r["bucket"]) for r in current}
+        current_by_bucket: dict[tuple[str, int], list[tuple[int, dict]]] = {}
+        for index, row in enumerate(current):
+            current_by_bucket.setdefault((row["ticker"], row["bucket"]), []).append((index, row))
+        used_current: set[int] = set()
+        paired = []
+        for old in checkpoint:
+            key = (old["ticker"], old["bucket"])
+            candidates = current_by_bucket.get(key, ())
+            if old["observed"] is None or old["side"] not in {"yes", "no"}:
+                continue
+            best = None
+            for index, new in candidates:
+                if index in used_current or new["observed"] is None:
+                    continue
+                gap = abs(old["observed"] - new["observed"])
+                if gap > pairing_tolerance_days or new["side"] != old["side"]:
+                    continue
+                if old["fill"] is None or new["fill"] is None or abs(old["fill"] - new["fill"]) > 1e-6:
+                    continue
+                if gap < (best[0] if best is not None else float("inf")):
+                    best = (gap, index, new)
+            if best is None:
+                continue
+            _, index, new = best
+            used_current.add(index)
+            if (old["resolved"] is None or new["resolved"] is None
+                    or old["unit_net"] is None or new["unit_net"] is None
                     or old["result"] not in {"yes", "no"}
                     or new["result"] != old["result"]
                     or old["status"] != "settled" or new["status"] != "settled"
@@ -1356,13 +1389,16 @@ class CompetitionArena:
                     or new["observed"] >= new["resolved"]):
                 continue
             paired.append({
-                "event": old["event"], "ticker": old["ticker"],
+                "event": old["event"], "ticker": old["ticker"], "side": old["side"],
+                "result": old["result"],
                 "observed": min(old["observed"], new["observed"]),
                 "resolved": max(old["resolved"], new["resolved"]),
-                "checkpoint_net": old["net"], "current_net": new["net"],
+                "checkpoint": old, "current": new,
+                "checkpoint_net": old["unit_net"] - 0.01,
+                "current_net": new["unit_net"] - 0.01,
             })
-        # One observation per event; choose by observation time and ticker,
-        # never by eventual outcome or realized P/L.
+
+        # One observation per event, selected by observation time only.
         event_rows = {}
         for row in sorted(paired, key=lambda item: (item["observed"], item["event"], item["ticker"])):
             event_rows.setdefault(row["event"], row)
@@ -1372,18 +1408,107 @@ class CompetitionArena:
         holdout_start = holdout[0]["observed"] if holdout else None
         train = [row for row in sample[:split]
                  if holdout_start is not None and row["resolved"] < holdout_start]
-        checkpoint_train = sum(row["checkpoint_net"] - 0.01 for row in train)
-        current_train = sum(row["current_net"] - 0.01 for row in train)
-        checkpoint_holdout = sum(row["checkpoint_net"] - 0.01 for row in holdout)
-        current_holdout = sum(row["current_net"] - 0.01 for row in holdout)
-        validated = (len(train) >= 14 and len(holdout) >= 6
-                     and current_train > 0 and current_holdout > 0)
+
+        def capped_quantity(row: dict) -> int:
+            fill = row.get("fill")
+            if fill is None or not 0.0 < fill < 1.0:
+                return 0
+            for quantity in range(max_contracts, 0, -1):
+                if fill * quantity + taker_fee(fill, quantity) <= dollar_cap + 1e-9:
+                    return quantity
+            return 0
+
+        def sized_net(row: dict, which: str, quantity: int) -> float:
+            source = row[which]
+            fill = source.get("fill")
+            if fill is None or quantity < 1:
+                return 0.0
+            payout = float(row["side"] == row["result"])
+            # fill already includes recorded entry slippage; add the same extra
+            # one-cent stress used by the checkpoint replay for each contract.
+            return (payout - float(fill) - 0.01) * quantity - taker_fee(float(fill), quantity)
+
+        def position_validation(name: str, size_fn) -> dict:
+            def measure(group):
+                net = sum(size_fn(row) for row in group)
+                contracts = sum(size_fn(row, quantity_only=True) for row in group)
+                return {"events": len(group), "contracts": contracts,
+                        "net_after_fees_and_extra_slippage": round(net, 4)}
+            training = measure(train)
+            test = measure(holdout)
+            passed = (len(train) >= 14 and len(holdout) >= 6
+                      and training["net_after_fees_and_extra_slippage"] > 0
+                      and test["net_after_fees_and_extra_slippage"] > 0)
+            return {"training": training, "holdout": test,
+                    "positive_independent_validation": passed}
+
+        def checkpoint_25(row, quantity_only=False):
+            quantity = max_contracts
+            return quantity if quantity_only else sized_net(row, "checkpoint", quantity)
+
+        def checkpoint_10(row, quantity_only=False):
+            quantity = capped_quantity(row["checkpoint"])
+            return quantity if quantity_only else sized_net(row, "checkpoint", quantity)
+
+        def current_10(row, quantity_only=False):
+            quantity = capped_quantity(row["current"])
+            return quantity if quantity_only else sized_net(row, "current", quantity)
+
+        position_size_validation = {
+            "checkpoint_25_contracts": position_validation("checkpoint_25", checkpoint_25),
+            "checkpoint_with_10_dollar_cap": position_validation("checkpoint_10", checkpoint_10),
+            "current_with_10_dollar_cap": position_validation("current_10", current_10),
+        }
+
+        def exit_validation(policy: str) -> dict:
+            def measure(group):
+                baseline = candidate = 0.0
+                changed = 0
+                for row in group:
+                    hold_net = row["current_net"]
+                    try:
+                        variants = json.loads(row["current"]["exit_variants"])
+                    except (TypeError, ValueError):
+                        variants = {}
+                    variant = variants.get(policy)
+                    if isinstance(variant, dict) and variant.get("net") is not None:
+                        candidate += float(variant["net"]) - 0.01
+                        changed += 1
+                    else:
+                        candidate += hold_net
+                    baseline += hold_net
+                return {"events": len(group), "triggered_events": changed,
+                        "hold_net": round(baseline, 4),
+                        "policy_net_after_fees_and_extra_slippage": round(candidate, 4),
+                        "delta_vs_settlement": round(candidate - baseline, 4)}
+            training = measure(train)
+            test = measure(holdout)
+            passed = (len(train) >= 14 and len(holdout) >= 6
+                      and training["triggered_events"] > 0
+                      and test["triggered_events"] > 0
+                      and training["delta_vs_settlement"] > 0
+                      and test["delta_vs_settlement"] > 0)
+            return {"training": training, "holdout": test,
+                    "positive_independent_improvement": passed}
+
+        exit_policy_validation = {
+            policy: exit_validation(policy)
+            for policy in ("dynamic_stop", "signal_invalidation", "adaptive_trailing")
+        }
+
+        checkpoint_train = sum(row["checkpoint_net"] for row in train)
+        current_train = sum(row["current_net"] for row in train)
+        checkpoint_holdout = sum(row["checkpoint_net"] for row in holdout)
+        current_holdout = sum(row["current_net"] for row in holdout)
+        current_valid = position_size_validation["current_with_10_dollar_cap"][
+            "positive_independent_validation"
+        ]
         return {
-            "scope": "Original only; paired ticker and five-minute bucket; one event",
+            "scope": "Original only; same ticker, side, five-minute bucket, <=5s and identical executable fill; one event",
             "checkpoint_opportunities": len(checkpoint),
             "current_opportunities": len(current),
-            "checkpoint_only_opportunities": len(checkpoint_by_key.keys() - current_by_key.keys()),
-            "current_only_opportunities": len(current_by_key.keys() - checkpoint_by_key.keys()),
+            "checkpoint_only_opportunities": len(checkpoint_keys - current_keys),
+            "current_only_opportunities": len(current_keys - checkpoint_keys),
             "paired_distinct_events": len(sample),
             "train_events": len(train),
             "holdout_events": len(holdout),
@@ -1392,8 +1517,10 @@ class CompetitionArena:
             "checkpoint_holdout_net_after_costs_and_extra_cent": round(checkpoint_holdout, 4),
             "current_holdout_net_after_costs_and_extra_cent": round(current_holdout, 4),
             "current_minus_checkpoint_holdout": round(current_holdout-checkpoint_holdout, 4),
-            "positive_independent_holdout": validated,
-            "promotion": "none; historical variant remains shadow-only",
+            "position_size_validation": position_size_validation,
+            "exit_policy_validation": exit_policy_validation,
+            "positive_independent_holdout": current_valid,
+            "promotion": "none; checkpoint and current variants remain shadow-only",
             "rows_per_variant_max": limit,
         }
 
