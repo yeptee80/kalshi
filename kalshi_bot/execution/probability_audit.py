@@ -107,17 +107,8 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
     result["holdout_events"] = len(holdout)
 
     bins = defaultdict(list)
-    for row in train:
-        try:
-            wins = float(str(row[4]).lower() == str(row[3]).lower())  # corrected below
-        except Exception:
-            wins = 0.0
-        # Directional truth is the official result in column 15 when selected.
-        bins[(str(row[4]), _band(_number(row[6], 0.0)))].append(wins)
-
-    # Recompute labels with result joined through the explicit official result.
-    # Read bounded result rows in the same event-time order; no outcome is used
-    # to choose the side or candidate bucket.
+    # Read bounded result rows in the same event-time order; outcome labels
+    # train probabilities only, never choose the side or entry bucket.
     truth_rows = conn.execute(
         "SELECT id,ticker,COALESCE(NULLIF(event_ticker,''),ticker),strategy,side,"
         "entry_price,market_result,opened_at,closed_at FROM bot_competition_trades "
@@ -126,16 +117,14 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         "ORDER BY closed_at DESC,id DESC LIMIT ?",
         (limit,),
     ).fetchall()
-    truth = {(int(r[0]), str(r[6]).lower()) for r in truth_rows}
-    # Rebuild training buckets using the exact trade id's official outcome.
-    bins.clear()
+    truth = {int(r[0]): str(r[6]).lower() for r in truth_rows}
     for row in train:
-        label = next((float(outcome == str(row[4]).lower()) for trade_id, outcome in truth
-                      if trade_id == int(row[0])), None)
+        outcome = truth.get(int(row[0]))
+        label = float(outcome == str(row[4]).lower()) if outcome in ("yes", "no") else None
         if label is not None:
             bins[(str(row[4]), _band(_number(row[6], 0.0)))].append(label)
 
-    old_scores, new_scores, candidate_nets = [], [], []
+    old_scores, paired_old_scores, new_scores, candidate_nets = [], [], [], []
     price_summary = defaultdict(lambda: {"n": 0, "wins": 0, "realized_net": 0.0,
                                          "fees": 0.0, "old_brier": [], "new_brier": []})
     candle = Counter()
@@ -164,6 +153,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         candle[f"pattern:{pattern}"] += 1
         candle[f"momentum:{'up' if momentum and momentum > 0 else 'down' if momentum and momentum < 0 else 'unknown'}"] += 1
         if new_side is not None:
+            paired_old_scores.append((old_side - actual) ** 2)
             new_scores.append((new_side - actual) ** 2)
             ps["new_brier"].append((new_side - actual) ** 2)
             qty = _number(row[5], 0.0)
@@ -186,7 +176,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
         for key, val in sorted(price_summary.items())
     ]
     if old_scores and new_scores:
-        old_brier = sum(old_scores) / len(old_scores)
+        old_brier = sum(paired_old_scores) / len(paired_old_scores)
         new_brier = sum(new_scores) / len(new_scores)
         net = sum(candidate_nets)
         eligible = (len(holdout) >= MIN_HOLDOUT_EVENTS and len(new_scores) >= MIN_HOLDOUT_EVENTS
@@ -207,18 +197,18 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
     # Paired exit outcomes are recorded on identical shadow opportunities.
     try:
         exits = conn.execute(
-            "SELECT COUNT(*),SUM(hold_net),SUM(quick_exit_net),SUM(trailing_exit_net) "
+            "SELECT hold_net,quick_exit_net,trailing_exit_net "
             "FROM bot_competition_experiments WHERE engine='original_champion' "
             "AND strategy='cross_market_candles' AND status='settled' "
             "AND hold_net IS NOT NULL AND quick_exit_net IS NOT NULL "
-            "AND trailing_exit_net IS NOT NULL ORDER BY resolved_at DESC LIMIT ?",
+            "AND trailing_exit_net IS NOT NULL ORDER BY resolved_at DESC,id DESC LIMIT ?",
             (limit,),
-        ).fetchone()
+        ).fetchall()
         result["exit_policy_comparison"] = {
-            "paired_events": int(exits[0] or 0),
-            "hold_net": round(_number(exits[1], 0.0), 4),
-            "quick_exit_net": round(_number(exits[2], 0.0), 4),
-            "trailing_exit_net": round(_number(exits[3], 0.0), 4),
+            "paired_events": len(exits),
+            "hold_net": round(sum(_number(r[0], 0.0) for r in exits), 4),
+            "quick_exit_net": round(sum(_number(r[1], 0.0) for r in exits), 4),
+            "trailing_exit_net": round(sum(_number(r[2], 0.0) for r in exits), 4),
             "basis": "same settled shadow opportunities; stored exit costs",
         }
     except sqlite3.OperationalError:
