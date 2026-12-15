@@ -129,7 +129,7 @@ def analyze_original_probability_history(conn: sqlite3.Connection,
                                          "fees": 0.0, "old_brier": [], "new_brier": []})
     candle = Counter()
     for row in holdout:
-        outcome = next((v for trade_id, v in truth if trade_id == int(row[0])), None)
+        outcome = truth.get(int(row[0]))
         if outcome not in ("yes", "no"):
             continue
         actual = float(outcome == str(row[4]).lower())
