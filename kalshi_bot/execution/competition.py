@@ -62,6 +62,7 @@ AGGRESSIVE_CHAMPION_DAILY_LOSS_DOLLARS = 100.0
 STARTING_CASH = 1000.0
 RESERVE_FRACTION = 0.20
 TRADE_CAP_FRACTION = 0.03
+ORIGINAL_POSITION_CAP_DOLLARS = 10.0
 OPEN_CAP_FRACTION = 0.10
 DAILY_LOSS_FRACTION = 0.10
 TRAIL_ACTIVATION_NET_DOLLARS = 0.20
@@ -1322,14 +1323,14 @@ class CompetitionArena:
         """
         limit = 2500
         max_contracts = 25
-        dollar_cap = 10.0
+        dollar_cap = ORIGINAL_POSITION_CAP_DOLLARS
         pairing_tolerance_days = 5.0 / 86400.0
 
         def recent(strategy: str) -> list[dict]:
             rows = self.conn.execute(
                 "SELECT ticker,COALESCE(NULLIF(event_ticker,''),ticker),time_bucket,"
                 "julianday(created_at),julianday(resolved_at),hold_net,status,market_result,"
-                "side,entry_quote,entry_fill_price,entry_fee,entry_slippage,exit_variants_json "
+                "side,entry_quote,entry_fill_price,entry_fee,entry_slippage,exit_variants_json,visible_contracts "
                 "FROM bot_competition_experiments WHERE engine=? AND strategy=? "
                 "ORDER BY created_at DESC,id DESC LIMIT ?",
                 (ORIGINAL_PROTECTED_BENCHMARK, strategy, limit),
@@ -1344,6 +1345,7 @@ class CompetitionArena:
                 "fill": float(row[10]) if row[10] is not None else None,
                 "entry_fee": float(row[11] or 0.0), "entry_slippage": float(row[12] or 0.0),
                 "exit_variants": str(row[13] or "{}"),
+                "visible": max(0, int(float(row[14] or 0))),
             } for row in rows]
 
         checkpoint = recent("tail_seller_checkpoint_shadow")
@@ -1369,9 +1371,13 @@ class CompetitionArena:
                 if index in used_current or new["observed"] is None:
                     continue
                 gap = abs(old["observed"] - new["observed"])
-                if gap > pairing_tolerance_days or new["side"] != old["side"]:
+                if (gap > pairing_tolerance_days or new["side"] != old["side"]
+                        or new["event"] != old["event"]):
                     continue
-                if old["fill"] is None or new["fill"] is None or abs(old["fill"] - new["fill"]) > 1e-6:
+                if (old["fill"] is None or new["fill"] is None
+                        or not 0 < old["fill"] < 1 or not 0 < new["fill"] < 1
+                        or old["visible"] < 1 or new["visible"] < 1
+                        or abs(old["fill"] - new["fill"]) > 1e-6):
                     continue
                 if gap < (best[0] if best is not None else float("inf")):
                     best = (gap, index, new)
@@ -1379,30 +1385,38 @@ class CompetitionArena:
                 continue
             _, index, new = best
             used_current.add(index)
+            # Select executable matched opportunities before looking at labels.
+            # Otherwise a later settled observation can replace an earlier
+            # unresolved opportunity and bias event-level validation.
+            if max(old["observed"], new["observed"]) > now_jd:
+                continue
+            paired.append({
+                "event": old["event"], "ticker": old["ticker"], "side": old["side"],
+                "result": old["result"],
+                "observed": max(old["observed"], new["observed"]),
+                "checkpoint": old, "current": new,
+            })
+
+        event_rows = {}
+        for row in sorted(paired, key=lambda item: (item["observed"], item["event"], item["ticker"])):
+            event_rows.setdefault(row["event"], row)
+        sample = []
+        for row in event_rows.values():
+            old, new = row["checkpoint"], row["current"]
             if (old["resolved"] is None or new["resolved"] is None
                     or old["unit_net"] is None or new["unit_net"] is None
                     or old["result"] not in {"yes", "no"}
                     or new["result"] != old["result"]
                     or old["status"] != "settled" or new["status"] != "settled"
-                    or old["resolved"] > now_jd or new["resolved"] > now_jd
-                    or old["observed"] >= old["resolved"]
-                    or new["observed"] >= new["resolved"]):
+                    or max(old["resolved"], new["resolved"]) > now_jd
+                    or row["observed"] >= min(old["resolved"], new["resolved"])):
                 continue
-            paired.append({
-                "event": old["event"], "ticker": old["ticker"], "side": old["side"],
-                "result": old["result"],
-                "observed": min(old["observed"], new["observed"]),
+            sample.append({
+                **row,
                 "resolved": max(old["resolved"], new["resolved"]),
-                "checkpoint": old, "current": new,
                 "checkpoint_net": old["unit_net"] - 0.01,
                 "current_net": new["unit_net"] - 0.01,
             })
-
-        # One observation per event, selected by observation time only.
-        event_rows = {}
-        for row in sorted(paired, key=lambda item: (item["observed"], item["event"], item["ticker"])):
-            event_rows.setdefault(row["event"], row)
-        sample = sorted(event_rows.values(), key=lambda item: (item["observed"], item["event"]))
         split = len(sample) * 7 // 10
         holdout = sample[split:]
         holdout_start = holdout[0]["observed"] if holdout else None
@@ -1420,7 +1434,7 @@ class CompetitionArena:
             unit_risk = float(quote) + taker_fee(float(quote), 1)
             signal_cap = (min(max_contracts, int(dollar_cap / unit_risk))
                           if unit_risk > 0 else 0)
-            for quantity in range(signal_cap, 0, -1):
+            for quantity in range(min(signal_cap, row["visible"]), 0, -1):
                 if fill * quantity + taker_fee(fill, quantity) <= dollar_cap + 1e-9:
                     return quantity
             return 0
@@ -1450,7 +1464,7 @@ class CompetitionArena:
                     "positive_independent_validation": passed}
 
         def checkpoint_25(row, quantity_only=False):
-            quantity = max_contracts
+            quantity = min(max_contracts, row["checkpoint"]["visible"])
             return quantity if quantity_only else sized_net(row, "checkpoint", quantity)
 
         def checkpoint_10(row, quantity_only=False):
@@ -1517,6 +1531,7 @@ class CompetitionArena:
             "checkpoint_only_opportunities": len(checkpoint_keys - current_keys),
             "current_only_opportunities": len(current_keys - checkpoint_keys),
             "paired_distinct_events": len(sample),
+            "unresolved_or_invalid_first_pairs": len(event_rows) - len(sample),
             "train_events": len(train),
             "holdout_events": len(holdout),
             "checkpoint_train_net_after_costs_and_extra_cent": round(checkpoint_train, 4),
@@ -3366,6 +3381,8 @@ class CompetitionArena:
                         aggregate_limit = available * OPEN_CAP_FRACTION
                         sizing_budget = min(available * TRADE_CAP_FRACTION,
                                             max(0.0, aggregate_limit - open_exposure), cash)
+                    if engine == ORIGINAL_PROTECTED_BENCHMARK:
+                        sizing_budget = min(sizing_budget, ORIGINAL_POSITION_CAP_DOLLARS)
                     # Best price alone gives an upper bound; the actual
                     # rounded order fee and weighted fill are checked below.
                     max_affordable = (int(sizing_budget / max(executable_price, 1e-9))
@@ -3520,6 +3537,8 @@ class CompetitionArena:
                         max_cost = min(available * TRADE_CAP_FRACTION,
                                        aggregate_limit - open_exposure,
                                        cash, aggregate_limit)
+                    if engine == ORIGINAL_PROTECTED_BENCHMARK:
+                        max_cost = min(max_cost, ORIGINAL_POSITION_CAP_DOLLARS)
                     # Use integral contract counts to make the competition's
                     # cash ledger exact and avoid assuming fractional fills.
                     contracts = min(int(max(0, planned_contracts)),
@@ -3580,7 +3599,9 @@ class CompetitionArena:
                 if allowed:
                     fee = taker_fee(price, contracts)
                     cost = price * contracts + fee
-                    if cost > cash + 1e-8:
+                    if engine == ORIGINAL_PROTECTED_BENCHMARK and cost > ORIGINAL_POSITION_CAP_DOLLARS + 1e-9:
+                        reason, allowed = "original_position_cap_recheck_failed", False
+                    elif cost > cash + 1e-8:
                         reason, allowed = "competition_cash_recheck_failed", False
                     else:
                         self.conn.execute(

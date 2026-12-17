@@ -2609,7 +2609,7 @@ def test_original_checkpoint_tail_replay_pairs_chronological_events_after_costs(
     now = dt.datetime.now(dt.UTC)
     start = now - dt.timedelta(days=60)
 
-    def record(strategy, index, observed, net):
+    def record(strategy, index, observed, net, visible=25):
         ticker = f"KXTAIL-{index}"
         event = f"TAIL-EVENT-{index}"
         resolved = observed + dt.timedelta(hours=1)
@@ -2620,14 +2620,14 @@ def test_original_checkpoint_tail_replay_pairs_chronological_events_after_costs(
             "entry_slippage,visible_contracts,event_ticker,hold_net,market_result,"
             "status,created_at,resolved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             ("original_champion",ticker,"no",strategy,
-             int(observed.timestamp())//300,.012,.012,.93,.94,.01,.01,10,
+             int(observed.timestamp())//300,.012,.012,.93,.94,.01,.01,visible,
              event,net,"no","settled",observed.isoformat(),resolved.isoformat()),
         )
 
     for i in range(20):
         observed = start + dt.timedelta(days=i)
-        record("tail_seller_checkpoint_shadow", i, observed, 0.10)
-        record("tail_seller", i, observed, 0.12)
+        record("tail_seller_checkpoint_shadow", i, observed, 0.10, visible=3 if i == 19 else 25)
+        record("tail_seller", i, observed, 0.12, visible=3 if i == 19 else 25)
     record("tail_seller_checkpoint_shadow", 100, start + dt.timedelta(days=30), 0.1)
     record("tail_seller", 101, start + dt.timedelta(days=31), 0.1)
     # Same bucket, but a different observation more than the strict five-second
@@ -2639,12 +2639,27 @@ def test_original_checkpoint_tail_replay_pairs_chronological_events_after_costs(
     future = now + dt.timedelta(days=1)
     record("tail_seller_checkpoint_shadow", 200, future, 0.5)
     record("tail_seller", 200, future, 0.5)
+    # Earlier executable observations from this event are unresolved, so
+    # later settled rows must not replace them in the validation sample.
+    for strategy in ("tail_seller_checkpoint_shadow", "tail_seller"):
+        record(strategy, 300, start - dt.timedelta(days=2), 0.1)
+        conn.execute(
+            "UPDATE bot_competition_experiments SET status='pending',hold_net=NULL,"
+            "resolved_at=NULL,market_result='' WHERE strategy=? AND ticker='KXTAIL-300'",
+            (strategy,),
+        )
+        record(strategy, 301, start - dt.timedelta(days=1), 0.1)
+        conn.execute(
+            "UPDATE bot_competition_experiments SET event_ticker='TAIL-EVENT-300' "
+            "WHERE strategy=? AND ticker='KXTAIL-301'", (strategy,),
+        )
     conn.commit()
 
     report = arena._original_tail_seller_shadow_replay()
     assert report["checkpoint_only_opportunities"] == 1
     assert report["current_only_opportunities"] == 1
     assert report["paired_distinct_events"] == 20
+    assert report["unresolved_or_invalid_first_pairs"] == 1
     assert report["train_events"] == 14
     assert report["holdout_events"] == 6
     assert report["checkpoint_holdout_net_after_costs_and_extra_cent"] == 0.54
@@ -2652,11 +2667,30 @@ def test_original_checkpoint_tail_replay_pairs_chronological_events_after_costs(
     assert report["positive_independent_holdout"] is True
     assert report["promotion"].startswith("none")
     sizes = report["position_size_validation"]
-    assert sizes["checkpoint_25_contracts"]["holdout"]["contracts"] == 150
-    assert sizes["checkpoint_with_10_dollar_cap"]["holdout"]["contracts"] == 60
-    assert sizes["current_with_10_dollar_cap"]["holdout"]["contracts"] == 60
+    assert sizes["checkpoint_25_contracts"]["holdout"]["contracts"] == 128
+    assert sizes["checkpoint_with_10_dollar_cap"]["holdout"]["contracts"] == 53
+    assert sizes["current_with_10_dollar_cap"]["holdout"]["contracts"] == 53
     assert sizes["checkpoint_25_contracts"]["positive_independent_validation"] is True
     assert sizes["checkpoint_with_10_dollar_cap"]["positive_independent_validation"] is True
     exits = report["exit_policy_validation"]
     assert exits["dynamic_stop"]["positive_independent_improvement"] is False
+    conn.close()
+
+
+def test_original_global_position_cap_applies_to_other_strategies_at_weighted_fill(tmp_path):
+    conn = state.connect(tmp_path / "original-global-cap.db")
+    arena = CompetitionArena(conn)
+    candidate = market()
+    book = Book(bids=[(0.35, 100)], asks=[(0.36, 1), (0.40, 100)])
+    arena.run([candidate], {candidate.ticker: book}, Context(), [LargePaperEntry()], {},
+              engine_names=("original_champion",), include_audits=False)
+    contracts, price, fee = conn.execute(
+        "SELECT contracts,entry_price,entry_fee FROM bot_competition_trades "
+        "WHERE engine='original_champion' AND strategy='test_large_paper_entry'"
+    ).fetchone()
+    assert contracts > 10  # not just a one-contract fallback
+    assert contracts * price + fee <= 10.0
+    assert conn.execute(
+        "SELECT cash FROM bot_competition_accounts WHERE engine='original_champion'"
+    ).fetchone()[0] == pytest.approx(1000 - contracts * price - fee)
     conn.close()
