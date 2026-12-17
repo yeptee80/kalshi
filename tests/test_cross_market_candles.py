@@ -205,3 +205,43 @@ def test_one_sided_candle_momentum_enters_only_the_quoted_direction():
     no_signals = CrossMarketCandles().generate_signals(no_only, context)
     assert len(no_signals) == 1
     assert no_signals[0].side == "no"
+
+
+def test_mid_price_momentum_research_is_shadow_only_not_a_forced_trade(tmp_path):
+    from kalshi_bot.execution.competition import CompetitionArena
+    from kalshi_bot.execution import state
+    from kalshi_bot.execution.util import Book
+    from kalshi_bot.strategies.cross_market_candles import CrossMarketCandleEarlyResearch
+
+    now = dt.datetime.now(dt.UTC)
+    minute = int(now.timestamp()) // 60 * 60
+    ticker, sibling = "KXBTC15M-26DEC060700-00", "KXETH15M-26DEC060700-00"
+    def bars(series, event, prices):
+        return [{"end_ts": minute + offset, "close": price, "series_ticker": series,
+                 "event_ticker": event} for offset, price in prices]
+    ctx = Context(market_candles={
+        ticker: bars("KXBTC15M", "BTC", [(-300,.50),(-180,.55),(-60,.61)]),
+        sibling: bars("KXETH15M", "ETH", [(-300,.50),(-180,.51),(-60,.54)]),
+    })
+    candidate = MarketState(ticker=ticker, ts=now, yes_bid=.59, yes_ask=.60, last=.60,
+                            meta={"event_ticker": "BTC", "series_ticker": "KXBTC15M",
+                                  "_paper_category": "Crypto", "_paper_market_type": "15_minute",
+                                  "close_time": (now + dt.timedelta(minutes=10)).isoformat()})
+    original = CrossMarketCandles()
+    original.exact_lookback = True
+    assert original.generate_signals(candidate, ctx) == []
+    research = CrossMarketCandleEarlyResearch()
+    assert research.generate_signals(candidate, ctx)[0].side == "yes"
+    active = CompetitionArena.strategy_sets([research])
+    assert all(s.name != research.name for strategies in active.values() for s in strategies)
+    shadow = CompetitionArena.experimental_strategy_sets(active)
+    assert any(s.name == research.name for s in shadow["original_champion"])
+    assert all(s.name != research.name for engine, strategies in shadow.items()
+               if engine != "original_champion" for s in strategies)
+    conn = state.connect(tmp_path / "mid-research.db")
+    arena = CompetitionArena(conn, active_engines=("original_champion",))
+    arena.run([candidate], {ticker: Book(bids=[(.59,100)], asks=[(.60,100)])}, ctx,
+              [research], None, engine_names=("original_champion",), include_audits=False)
+    assert conn.execute("SELECT COUNT(*) FROM bot_competition_trades WHERE strategy=?", (research.name,)).fetchone()[0] == 0
+    assert conn.execute("SELECT side FROM bot_competition_experiments WHERE strategy=?", (research.name,)).fetchall()[0][0] == "yes"
+    conn.close()

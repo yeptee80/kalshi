@@ -2609,7 +2609,7 @@ def test_original_checkpoint_tail_replay_pairs_chronological_events_after_costs(
     now = dt.datetime.now(dt.UTC)
     start = now - dt.timedelta(days=60)
 
-    def record(strategy, index, observed, net, visible=25):
+    def record(strategy, index, observed, net, visible=25, side="no"):
         ticker = f"KXTAIL-{index}"
         event = f"TAIL-EVENT-{index}"
         resolved = observed + dt.timedelta(hours=1)
@@ -2619,7 +2619,7 @@ def test_original_checkpoint_tail_replay_pairs_chronological_events_after_costs(
             "learned_fair_value_yes,entry_quote,entry_fill_price,entry_fee,"
             "entry_slippage,visible_contracts,event_ticker,hold_net,market_result,"
             "status,created_at,resolved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            ("original_champion",ticker,"no",strategy,
+            ("original_champion",ticker,side,strategy,
              int(observed.timestamp())//300,.012,.012,.93,.94,.01,.01,visible,
              event,net,"no","settled",observed.isoformat(),resolved.isoformat()),
         )
@@ -2653,6 +2653,9 @@ def test_original_checkpoint_tail_replay_pairs_chronological_events_after_costs(
             "UPDATE bot_competition_experiments SET event_ticker='TAIL-EVENT-300' "
             "WHERE strategy=? AND ticker='KXTAIL-301'", (strategy,),
         )
+    # Alternate-side learning is not an actual Tail Seller entry.
+    for strategy in ("tail_seller_checkpoint_shadow", "tail_seller"):
+        record(strategy, 400, start + dt.timedelta(days=35), 0.5, side="yes")
     conn.commit()
 
     report = arena._original_tail_seller_shadow_replay()
@@ -2672,6 +2675,10 @@ def test_original_checkpoint_tail_replay_pairs_chronological_events_after_costs(
     assert sizes["current_with_10_dollar_cap"]["holdout"]["contracts"] == 53
     assert sizes["checkpoint_25_contracts"]["positive_independent_validation"] is True
     assert sizes["checkpoint_with_10_dollar_cap"]["positive_independent_validation"] is True
+    independent = report["independent_entry_validation"]
+    assert independent["checkpoint_with_10_dollar_cap"]["first_executable_events"] == 23
+    assert independent["current_with_10_dollar_cap"]["first_executable_events"] == 23
+    assert independent["union_distinct_events"] == 24
     exits = report["exit_policy_validation"]
     assert exits["dynamic_stop"]["positive_independent_improvement"] is False
     conn.close()

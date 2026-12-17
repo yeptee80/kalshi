@@ -13,6 +13,7 @@ from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
 
 class CrossMarketCandles(Strategy):
     name = "cross_market_candles"
+    collect_pre_fee_candidates = False
 
     def __init__(
         self,
@@ -180,7 +181,7 @@ class CrossMarketCandles(Strategy):
                 return []
             fair_yes = min(0.99, max(mid + 0.03, state.yes_ask + 0.015))
             edge = fair_yes - state.yes_ask - taker_fee(state.yes_ask, 1)
-            if edge + 1e-9 >= self.min_net_edge:
+            if self.collect_pre_fee_candidates or edge + 1e-9 >= self.min_net_edge:
                 return [Signal(
                     ticker=state.ticker, side="yes", contracts=self.contracts,
                     fair_value=fair_yes,
@@ -201,7 +202,7 @@ class CrossMarketCandles(Strategy):
             no_price = 1.0 - state.yes_bid
             fair_yes = max(0.01, min(mid - 0.03, state.yes_bid - 0.015))
             edge = (1.0 - fair_yes) - no_price - taker_fee(no_price, 1)
-            if edge + 1e-9 >= self.min_net_edge:
+            if self.collect_pre_fee_candidates or edge + 1e-9 >= self.min_net_edge:
                 return [Signal(
                     ticker=state.ticker, side="no", contracts=self.contracts,
                     fair_value=fair_yes,
@@ -210,3 +211,26 @@ class CrossMarketCandles(Strategy):
                     strategy=self.name,
                 )]
         return []
+
+
+class CrossMarketCandleEarlyResearch(CrossMarketCandles):
+    """Original-only pre-fee directional observations, NEVER funded entries.
+
+    Collect labels for earlier 50–80c setups that the existing heuristic
+    cannot clear after fees. The fair estimate remains the unchanged heuristic;
+    collecting an observation is NOT validation, sizing, or order permission.
+    """
+    name = "cross_market_candle_early_research"
+    collect_pre_fee_candidates = True
+    single_sided_shadow_signal = True
+
+    def __init__(self):
+        super().__init__()
+        self.exact_lookback = True
+
+    def generate_signals(self, state: MarketState, ctx: Context) -> list[Signal]:
+        candidates = super().generate_signals(state, ctx)
+        return [signal for signal in candidates
+                if (price := (state.yes_ask if signal.side == "yes" else
+                              1.0 - state.yes_bid if state.yes_bid is not None else None))
+                is not None and 0.50 <= price <= 0.80]
