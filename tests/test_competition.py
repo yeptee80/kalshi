@@ -2082,7 +2082,7 @@ def test_competition_entry_books_the_depth_weighted_fill(tmp_path):
     conn = state.connect(tmp_path / "weighted-entry.db")
     arena = CompetitionArena(conn)
     candidate = market()
-    books = {candidate.ticker: Book(bids=[(0.35, 100)], asks=[(0.36, 1), (0.40, 20)])}
+    books = {candidate.ticker: Book(bids=[(0.35, 100)], asks=[(0.36, 1), (0.37, 20)])}
 
     arena.run([candidate], books, Context(), [PositiveEdge()], {},
               engine_names=("original_champion",), include_audits=False)
@@ -2091,7 +2091,7 @@ def test_competition_entry_books_the_depth_weighted_fill(tmp_path):
         "SELECT contracts,entry_price,entry_fee FROM bot_competition_trades"
     ).fetchone()
     assert contracts == 10
-    assert price == pytest.approx((0.36 + 9 * 0.40) / 10)
+    assert price == pytest.approx((0.36 + 9 * 0.37) / 10)
     assert conn.execute(
         "SELECT cash FROM bot_competition_accounts WHERE engine='original_champion'"
     ).fetchone()[0] == pytest.approx(1000 - contracts * price - fee)
@@ -2688,7 +2688,7 @@ def test_original_global_position_cap_applies_to_other_strategies_at_weighted_fi
     conn = state.connect(tmp_path / "original-global-cap.db")
     arena = CompetitionArena(conn)
     candidate = market()
-    book = Book(bids=[(0.35, 100)], asks=[(0.36, 1), (0.40, 100)])
+    book = Book(bids=[(0.35, 100)], asks=[(0.36, 1), (0.37, 100)])
     arena.run([candidate], {candidate.ticker: book}, Context(), [LargePaperEntry()], {},
               engine_names=("original_champion",), include_audits=False)
     contracts, price, fee = conn.execute(
@@ -2700,4 +2700,112 @@ def test_original_global_position_cap_applies_to_other_strategies_at_weighted_fi
     assert conn.execute(
         "SELECT cash FROM bot_competition_accounts WHERE engine='original_champion'"
     ).fetchone()[0] == pytest.approx(1000 - contracts * price - fee)
+    conn.close()
+
+
+def test_original_official_settlement_does_not_require_a_book(tmp_path):
+    conn = state.connect(tmp_path / "official-no-book.db")
+    arena = CompetitionArena(conn, active_engines=("original_champion",))
+    candidate = market()
+    book = Book(bids=[(.35,100)], asks=[(.36,100)])
+    arena.run([candidate], {candidate.ticker:book}, Context(), [PositiveEdge()], None,
+              engine_names=("original_champion",), include_audits=False)
+    trade = conn.execute("SELECT contracts,entry_price,entry_fee FROM bot_competition_trades").fetchone()
+    assert trade is not None
+    candidate.meta["result"] = "yes"
+    candidate.meta["status"] = "settled"
+    report = arena.run([candidate], {}, Context(), [PositiveEdge()], None,
+                       engine_names=("original_champion",), include_audits=False)
+    assert conn.execute("SELECT COUNT(*) FROM bot_competition_trades WHERE status='closed'").fetchone()[0] == 1
+    status, net, exit_fee = conn.execute("SELECT status,realized_net,exit_fee FROM bot_competition_trades").fetchone()
+    assert status == "closed"
+    assert net == pytest.approx(trade[0]*(1-trade[1])-trade[2])
+    assert exit_fee == 0
+    assert conn.execute("SELECT cash FROM bot_competition_accounts WHERE engine='original_champion'").fetchone()[0] == pytest.approx(1000+net)
+    conn.close()
+
+
+def test_original_does_not_reenter_on_the_same_cycle_as_a_defensive_close(tmp_path):
+    conn = state.connect(tmp_path / "no-reentry.db")
+    arena = CompetitionArena(conn, active_engines=("original_champion",))
+    candidate = market()
+    first = Book(bids=[(.35,100)], asks=[(.36,100)])
+    arena.run([candidate], {candidate.ticker:first}, Context(), [PositiveEdge()], None,
+              engine_names=("original_champion",), include_audits=False)
+    assert conn.execute("SELECT COUNT(*) FROM bot_competition_trades").fetchone()[0] == 1
+    candidate.yes_bid, candidate.yes_ask = .20, .21
+    candidate.last = .20
+    candidate.ts += dt.timedelta(minutes=5)
+    adverse = Book(bids=[(.20,100)], asks=[(.21,100)])
+    report = arena.run([candidate], {candidate.ticker:adverse}, Context(), [PositiveEdge()], None,
+                       engine_names=("original_champion",), include_audits=False)
+    assert conn.execute("SELECT COUNT(*) FROM bot_competition_trades WHERE status='closed'").fetchone()[0] == 1
+    assert report["engines"]["original_champion"]["entries"] == 0
+    assert report["engines"]["original_champion"]["reason_counts"]["original_position_closed_this_cycle"] >= 1
+    assert conn.execute("SELECT COUNT(*) FROM bot_competition_trades").fetchone()[0] == 1
+    conn.close()
+
+
+def test_original_calibration_cannot_activate_a_less_bad_but_negative_holdout(tmp_path):
+    conn = state.connect(tmp_path / "negative-adaptive-holdout.db")
+    arena = CompetitionArena(conn)
+    base = dt.datetime.now(dt.UTC)-dt.timedelta(days=60)
+    for i in range(40):
+        observed = base+dt.timedelta(days=i)
+        price = .75 if 28 <= i < 34 else .55
+        conn.execute(
+            "INSERT INTO bot_competition_experiments "
+            "(engine,ticker,side,strategy,event_ticker,time_bucket,raw_fair_value_yes,"
+            "learned_fair_value_yes,entry_fill_price,entry_fee,visible_contracts,hold_net,"
+            "market_result,status,created_at,resolved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("original_champion",f"TEST-{i}","yes","test_calibration",f"EVENT-{i}",i,.8,.8,price,.01,10,
+             -price-.01,"no","settled",observed.isoformat(),(observed+dt.timedelta(hours=1)).isoformat()))
+    conn.commit()
+    p, status = arena._unified_shadow_calibration("test_calibration","NEW",.8)
+    assert status["holdout_brier_gain"] > .005
+    assert status["updated_holdout_net"] > status["frozen_holdout_net"]
+    assert status["updated_holdout_net"] < 0
+    assert not status["active"]
+    assert p == .8
+    conn.close()
+
+
+def test_original_non_tail_weighted_entry_already_at_stop_is_rejected(tmp_path):
+    conn = state.connect(tmp_path / "weighted-immediate-stop.db")
+    arena = CompetitionArena(conn, active_engines=("original_champion",))
+    candidate = market()
+    book = Book(bids=[(.35,100)], asks=[(.36,1),(.40,20)])
+    arena.run([candidate], {candidate.ticker:book}, Context(), [PositiveEdge()], None,
+              engine_names=("original_champion",), include_audits=False)
+    assert conn.execute("SELECT COUNT(*) FROM bot_competition_trades").fetchone()[0] == 0
+    assert conn.execute("SELECT reason FROM bot_competition_decisions WHERE strategy='test_positive_edge' AND side='yes'").fetchone()[0] == "original_entry_already_at_dynamic_stop"
+    assert conn.execute("SELECT cash FROM bot_competition_accounts WHERE engine='original_champion'").fetchone()[0] == 1000
+    conn.close()
+
+
+def test_recovery_and_pooled_learning_deduplicate_correlated_crypto_windows(tmp_path):
+    conn = state.connect(tmp_path / "dedup-crypto-window.db")
+    arena = CompetitionArena(conn)
+    strategy = "cross_market_candles"
+    start = dt.datetime.now(dt.UTC) - dt.timedelta(days=3)
+    conn.execute(
+        "INSERT INTO bot_competition_trades (engine,ticker,side,contracts,entry_price,entry_fee,"
+        "realized_net,strategy,fair_value_yes,opened_at,closed_at,status) VALUES "
+        "('original_champion','LOSS','yes',1,.5,.01,-.51,?,.6,?,?,'closed')",
+        (strategy,(start-dt.timedelta(hours=2)).isoformat(),(start-dt.timedelta(hours=1)).isoformat()))
+    for i in range(20):
+        now = start+dt.timedelta(minutes=15*i)
+        window = f"26DEC{now.strftime('%d%H%M')}"
+        for series in ("KXBTC15M","KXETH15M","KXZEC15M"):
+            event = f"{series}-{window}"
+            conn.execute(
+                "INSERT INTO bot_competition_experiments "
+                "(engine,ticker,side,strategy,event_ticker,time_bucket,raw_fair_value_yes,"
+                "learned_fair_value_yes,entry_fill_price,entry_fee,visible_contracts,hold_net,"
+                "market_result,status,created_at,resolved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("original_champion",f"{event}-00","yes",strategy,event,i,.8,.8,.5,.01,10,.49,
+                 "yes","settled",now.isoformat(),(now+dt.timedelta(minutes=1)).isoformat()))
+    conn.commit()
+    assert arena._original_loss_recovery_holdout(strategy)["distinct_events"] == 20
+    assert arena._unified_shadow_calibration(strategy,"NEW",.8)[1]["samples"] == 20
     conn.close()
