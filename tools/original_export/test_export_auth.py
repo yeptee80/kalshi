@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from export_oidc import AUDIENCE, ISSUER, authorize, export_expectations
 from export_server import handler_factory
 from secure_export import verify
+from fetch_export import copy_encrypted, endpoint
 
 
 def main():
@@ -52,6 +53,25 @@ def main():
             status, body = request(token)
             assert status == 200 and b"synthetic only" not in body
             verify(io.BytesIO(body), recipient)
+            downloaded = io.BytesIO()
+            copy_encrypted(io.BytesIO(body), downloaded, len(body))
+            verify(io.BytesIO(downloaded.getvalue()), recipient)
+            for stream, limit in ((body[:-1], len(body)), (body + b"x", len(body) + 1),
+                                  (body, len(body) - 1)):
+                try:
+                    copy_encrypted(io.BytesIO(stream), io.BytesIO(), limit)
+                except (ValueError, OSError):
+                    continue
+                raise AssertionError("invalid transfer accepted")
+            assert endpoint("https://example-production.up.railway.app/export")
+            for url in ("http://example.up.railway.app/export",
+                        "https://example.up.railway.app.evil.test/export",
+                        "https://example.up.railway.app/export?token=secret"):
+                try:
+                    endpoint(url)
+                except ValueError:
+                    continue
+                raise AssertionError("invalid endpoint accepted")
             assert request(token)[0] == 409
         finally:
             server.shutdown()
