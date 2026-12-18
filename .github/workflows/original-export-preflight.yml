@@ -1,0 +1,20 @@
+name: Original export synthetic preflight
+on:
+  push:
+    branches: [diagnostic/railway-connectivity-dec18]
+    paths:
+      - 'tools/original_export/**'
+      - '.github/workflows/original-export-preflight.yml'
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Check encryption with synthetic data
+        run: |
+          python3 -m venv /tmp/original-export-venv
+          /tmp/original-export-venv/bin/python -m pip install --quiet cryptography==46.0.3
+          /tmp/original-export-venv/bin/python tools/original_export/secure_export.py self-test

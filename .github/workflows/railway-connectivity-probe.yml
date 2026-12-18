@@ -1,7 +1,6 @@
 name: Railway connectivity probe
 on:
-  push:
-    branches: [diagnostic/railway-connectivity-dec18]
+  workflow_dispatch:
 permissions: {}
 jobs:
   probe:
