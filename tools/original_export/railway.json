@@ -1,7 +1,7 @@
 {
   "build": {"builder": "DOCKERFILE", "dockerfilePath": "Dockerfile"},
   "deploy": {
-    "startCommand": "python -c \"import time; time.sleep(600)\"",
+    "startCommand": "python /app/export_server.py",
     "restartPolicyType": "NEVER"
   }
 }

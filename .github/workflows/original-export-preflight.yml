@@ -11,10 +11,18 @@ jobs:
   synthetic:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Check encryption with synthetic data
+        with:
+          persist-credentials: false
+      - name: Check encryption and authentication with synthetic data
         run: |
           python3 -m venv /tmp/original-export-venv
-          /tmp/original-export-venv/bin/python -m pip install --quiet cryptography==46.0.3
+          /tmp/original-export-venv/bin/python -m pip install --quiet cryptography==46.0.3 PyJWT==2.13.0
           /tmp/original-export-venv/bin/python tools/original_export/secure_export.py self-test
+          /tmp/original-export-venv/bin/python tools/original_export/test_export_auth.py
+      - name: Verify ephemeral GitHub identity
+        run: /tmp/original-export-venv/bin/python tools/original_export/oidc_smoke.py

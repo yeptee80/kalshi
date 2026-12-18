@@ -1,0 +1,29 @@
+name: Original encrypted database export
+on:
+  push:
+    branches: [diagnostic/railway-connectivity-dec18]
+    paths:
+      - 'tools/original_export/export-request.json'
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Retrieve encrypted export
+        run: |
+          python3 -m venv /tmp/original-export-venv
+          /tmp/original-export-venv/bin/python -m pip install --quiet cryptography==46.0.3 PyJWT==2.13.0
+          /tmp/original-export-venv/bin/python tools/original_export/fetch_export.py
+      - name: Upload ciphertext only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: original-encrypted-database
+          path: ${{ runner.temp }}/original.enc
+          if-no-files-found: error
+          retention-days: 1
