@@ -1,0 +1,35 @@
+name: Railway connectivity probe
+on:
+  push:
+    branches: [diagnostic/railway-connectivity-dec18]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check public network endpoints only
+        run: |
+          python3 - <<'PY'
+          import http.client
+          import socket
+
+          for host, path in [
+              ("backboard.railway.com", "/graphql/v2"),
+              ("t3.storageapi.dev", "/"),
+              ("github.com", "/"),
+          ]:
+              try:
+                  connection = http.client.HTTPSConnection(host, timeout=10)
+                  connection.request("HEAD", path)
+                  response = connection.getresponse()
+                  print(f"{host}: TLS connected, HTTP {response.status}")
+                  connection.close()
+              except Exception as exc:
+                  print(f"{host}: {type(exc).__name__}")
+          try:
+              with socket.create_connection(("ssh.railway.com", 22), timeout=10):
+                  print("ssh.railway.com:22: TCP connected (no SSH session)")
+          except OSError as exc:
+              print(f"ssh.railway.com:22: {type(exc).__name__}")
+          PY
