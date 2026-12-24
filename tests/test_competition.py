@@ -2082,7 +2082,7 @@ def test_competition_entry_books_the_depth_weighted_fill(tmp_path):
     conn = state.connect(tmp_path / "weighted-entry.db")
     arena = CompetitionArena(conn)
     candidate = market()
-    books = {candidate.ticker: Book(bids=[(0.35, 100)], asks=[(0.36, 1), (0.40, 20)])}
+    books = {candidate.ticker: Book(bids=[(0.35, 100)], asks=[(0.36, 1), (0.37, 20)])}
 
     arena.run([candidate], books, Context(), [PositiveEdge()], {},
               engine_names=("original_champion",), include_audits=False)
@@ -2091,7 +2091,7 @@ def test_competition_entry_books_the_depth_weighted_fill(tmp_path):
         "SELECT contracts,entry_price,entry_fee FROM bot_competition_trades"
     ).fetchone()
     assert contracts == 10
-    assert price == pytest.approx((0.36 + 9 * 0.40) / 10)
+    assert price == pytest.approx((0.36 + 9 * 0.37) / 10)
     assert conn.execute(
         "SELECT cash FROM bot_competition_accounts WHERE engine='original_champion'"
     ).fetchone()[0] == pytest.approx(1000 - contracts * price - fee)
