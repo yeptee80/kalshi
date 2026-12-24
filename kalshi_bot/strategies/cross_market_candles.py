@@ -11,8 +11,21 @@ from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
 
 
+# Directional binary price contracts are comparable over the same interval.
+# Multi-outcome "which crypto leads" events are not price-direction siblings.
+DIRECTIONAL_CRYPTO_15M_SERIES = frozenset(
+    f"KX{symbol}15M" for symbol in ("BTC", "ETH", "SOL", "ZEC", "XRP", "DOGE", "ADA", "BNB", "HYPE", "NEAR")
+)
+
+
+def directional_crypto_series(market: dict, ticker: str) -> str | None:
+    series = str(market.get("series_ticker") or ticker.split("-", 1)[0]).upper()
+    return series if series in DIRECTIONAL_CRYPTO_15M_SERIES else None
+
+
 class CrossMarketCandles(Strategy):
     name = "cross_market_candles"
+    collect_pre_fee_candidates = False
 
     def __init__(
         self,
@@ -90,6 +103,14 @@ class CrossMarketCandles(Strategy):
             return None
         return parts[1]
 
+    def _comparison_window(self, market: dict, ticker: str) -> str | None:
+        # Original uses exact completed-bar windows; only comparable direct
+        # price contracts can contribute to its cross-asset direction evidence.
+        # Retain the legacy comparison behavior for the retired copies.
+        if self.exact_lookback and directional_crypto_series(market, ticker) is None:
+            return None
+        return self._crypto_window(market, ticker)
+
     @staticmethod
     def _technical_veto(features: dict, side: str) -> str | None:
         """Veto only clear countertrend, exhaustion, or volatility conflicts."""
@@ -135,7 +156,7 @@ class CrossMarketCandles(Strategy):
             return []
 
         event = state.meta.get("event_ticker") or ""
-        crypto_window = self._crypto_window(state.meta, state.ticker)
+        crypto_window = self._comparison_window(state.meta, state.ticker)
         if not event and crypto_window is None:
             return []
         now_ts = int(state.ts.timestamp()) // 60 * 60
@@ -152,7 +173,7 @@ class CrossMarketCandles(Strategy):
             sibling_market = rows[-1]
             same_crypto_window = (
                 crypto_window is not None
-                and self._crypto_window(sibling_market, ticker) == crypto_window
+                and self._comparison_window(sibling_market, ticker) == crypto_window
             )
             if not (same_event or same_crypto_window):
                 continue
@@ -180,7 +201,7 @@ class CrossMarketCandles(Strategy):
                 return []
             fair_yes = min(0.99, max(mid + 0.03, state.yes_ask + 0.015))
             edge = fair_yes - state.yes_ask - taker_fee(state.yes_ask, 1)
-            if edge + 1e-9 >= self.min_net_edge:
+            if self.collect_pre_fee_candidates or edge + 1e-9 >= self.min_net_edge:
                 return [Signal(
                     ticker=state.ticker, side="yes", contracts=self.contracts,
                     fair_value=fair_yes,
@@ -201,7 +222,7 @@ class CrossMarketCandles(Strategy):
             no_price = 1.0 - state.yes_bid
             fair_yes = max(0.01, min(mid - 0.03, state.yes_bid - 0.015))
             edge = (1.0 - fair_yes) - no_price - taker_fee(no_price, 1)
-            if edge + 1e-9 >= self.min_net_edge:
+            if self.collect_pre_fee_candidates or edge + 1e-9 >= self.min_net_edge:
                 return [Signal(
                     ticker=state.ticker, side="no", contracts=self.contracts,
                     fair_value=fair_yes,
@@ -210,3 +231,25 @@ class CrossMarketCandles(Strategy):
                     strategy=self.name,
                 )]
         return []
+
+
+class CrossMarketCandleEarlyResearch(CrossMarketCandles):
+    """Original-only 50–80c pre-fee observations, never funded entries.
+
+    These are hypothetical directional examples, not a validated strategy.
+    Existing experiment execution and outcome verification remain mandatory.
+    """
+    name = "cross_market_candle_early_research"
+    collect_pre_fee_candidates = True
+    single_sided_shadow_signal = True
+
+    def __init__(self):
+        super().__init__()
+        self.exact_lookback = True
+
+    def generate_signals(self, market: MarketState, ctx: Context) -> list[Signal]:
+        candidates = super().generate_signals(market, ctx)
+        return [signal for signal in candidates
+                if (price := (market.yes_ask if signal.side == "yes" else
+                              1.0 - market.yes_bid if market.yes_bid is not None else None))
+                is not None and 0.50 <= price <= 0.80]

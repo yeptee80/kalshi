@@ -66,6 +66,7 @@ from kalshi_bot.execution.util import (
 from kalshi_bot.strategies import STRATEGIES
 from kalshi_bot.strategies.base import Context, MarketState, Strategy
 from kalshi_bot.strategies.candle_analysis import analyze_candles
+from kalshi_bot.strategies.cross_market_candles import directional_crypto_series
 from kalshi_bot.strategies.sports_combo import settle_simulated_combos
 
 log = logging.getLogger("kalshi_bot.engine")
@@ -165,7 +166,8 @@ def _original_candle_lane(markets: list[dict], attempted: dict[str, float],
     due = []
     for market in markets:
         ticker = str(market.get("ticker") or "")
-        if not ticker or _original_market_priority(market) != 0:
+        if (not ticker or _original_market_priority(market) != 0
+                or directional_crypto_series(market, ticker) is None):
             continue
         last_attempt = attempted.get(ticker, -1e9)
         last_sample = sampled.get(ticker, -1e9)
@@ -175,7 +177,22 @@ def _original_candle_lane(markets: list[dict], attempted: dict[str, float],
             due.append(market)
     due.sort(key=lambda m: (attempted.get(str(m["ticker"]), -1e9),
                             str(m["ticker"])))
-    return due[:min(4, max(0, slots))]
+    # Keep BTC and ETH paired when due, before rotating other assets.
+    # Multi-outcome leader contracts remain in ordinary coverage, but cannot
+    # consume the scarce minute-history lane. Never add requests or bypass
+    # retry limits: these are reservations inside the same four-slot ceiling.
+    limit = min(4, max(0, slots))
+    core = []
+    for series in ("KXBTC15M", "KXETH15M"):
+        first = next((m for m in due if directional_crypto_series(
+            m, str(m["ticker"])) == series), None)
+        if first is not None:
+            core.append(first)
+    core.sort(key=lambda m: (attempted.get(str(m["ticker"]), -1e9), str(m["ticker"])))
+    chosen = core[:limit]
+    chosen_tickers = {str(m["ticker"]) for m in chosen}
+    chosen.extend(m for m in due if str(m["ticker"]) not in chosen_tickers)
+    return chosen[:limit]
 
 
 def _record_original_fast_candle(conn, market: dict, book: Book, observed_ts: int,
