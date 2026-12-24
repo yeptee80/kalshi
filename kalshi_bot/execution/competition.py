@@ -31,7 +31,7 @@ from kalshi_bot.execution.technical_memory import (
 from kalshi_bot.execution.util import Book, market_accepts_entries, market_close_time, now_iso, parse_market_datetime
 from kalshi_bot.strategies import STRATEGIES
 from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
-from kalshi_bot.strategies.cross_market_candles import CrossMarketCandles
+from kalshi_bot.strategies.cross_market_candles import CrossMarketCandles, CrossMarketCandleEarlyResearch
 from kalshi_bot.strategies.tail_seller import TailSellerCheckpointShadow
 
 log = logging.getLogger("kalshi_bot.competition")
@@ -819,7 +819,8 @@ class CompetitionArena:
         # entries. A losing Technical Quant strategy can be paused by itself
         # without silencing the alternative generators.
         original = distinct(
-                [copy.deepcopy(item) for item in champion] + instantiate((
+                [copy.deepcopy(item) for item in champion
+                 if item.name != CrossMarketCandleEarlyResearch.name] + instantiate((
                     "cross_market_candles", "perception_gap", "long_horizon_carry", "tail_seller",
                     "politics_favorite", "cumulative_momentum",
                 ))
@@ -883,7 +884,7 @@ class CompetitionArena:
         }
         # Only Original evaluates the checkpoint comparator. Keep it out of
         # retired bots and every funded strategy set.
-        result["original_champion"].append(TailSellerCheckpointShadow())
+        result["original_champion"].extend((TailSellerCheckpointShadow(), CrossMarketCandleEarlyResearch()))
         for engine, strategies in result.items():
             seen = set()
             result[engine] = [strategy for strategy in strategies
