@@ -62,6 +62,7 @@ AGGRESSIVE_CHAMPION_DAILY_LOSS_DOLLARS = 100.0
 STARTING_CASH = 1000.0
 RESERVE_FRACTION = 0.20
 TRADE_CAP_FRACTION = 0.03
+ORIGINAL_POSITION_CAP_DOLLARS = 10.0
 OPEN_CAP_FRACTION = 0.10
 DAILY_LOSS_FRACTION = 0.10
 TRAIL_ACTIVATION_NET_DOLLARS = 0.20
@@ -1143,7 +1144,7 @@ class CompetitionArena:
         status.update(frozen_holdout_brier=frozen, updated_holdout_brier=updated,
                       holdout_brier_gain=frozen-updated,
                       frozen_holdout_net=base_net, updated_holdout_net=adaptive_net)
-        if frozen-updated <= 0.005 or adaptive_net <= base_net:
+        if frozen-updated <= 0.005 or adaptive_net <= base_net or adaptive_net <= 0:
             status["candidate_status"] = "rejected_holdout_accuracy_or_net_not_improved"
             return probability, status
         status.update(active=True, correction=correction,
@@ -1696,13 +1697,21 @@ class CompetitionArena:
             params += (ticker_filter,)
         rows = self.conn.execute(sql, params).fetchall()
         closed = 0
+        closed_positions: set[tuple[str, str]] = set()
         observed_at = dt.datetime.now(dt.UTC)
         for row in rows:
             (trade_id, engine, ticker, side, contracts, entry, entry_fee, peak, activated,
              fair_yes, hold_count, hold_reasons_json, entry_context_json, close_time) = row
             market = by_ticker.get(ticker)
             book = books.get(ticker)
-            if book is None:
+            result = str(market.meta.get("result") or "").lower() if market else ""
+            scalar_value = _official_scalar_value(market.meta) if result == "scalar" and market else None
+            official_result = result in ("yes", "no", "void") or (
+                result == "scalar" and scalar_value is not None
+                and str(market.meta.get("status") or "").lower()
+                in {"settled", "finalized", "determined", "resolved", "closed"}
+            )
+            if book is None and not official_result:
                 reasons = json.loads(hold_reasons_json or "{}")
                 reasons["missing_market_quote"] = int(reasons.get("missing_market_quote", 0)) + 1
                 self.conn.execute(
@@ -1713,20 +1722,14 @@ class CompetitionArena:
                      trade_id),
                 )
                 continue
-            result = str(market.meta.get("result") or "").lower() if market else ""
-            exit_price = _exit_price(book, side)
+            exit_price = _exit_price(book, side) if book is not None else None
             close_reason = ""
             exit_fee = 0.0
             hold_reason = ""
             next_peak = float(peak)
             expiry = parse_market_datetime(close_time)
             net_per = None
-            scalar_value = _official_scalar_value(market.meta) if result == "scalar" and market else None
-            if result in ("yes", "no", "void") or (
-                result == "scalar" and scalar_value is not None
-                and str(market.meta.get("status") or "").lower()
-                in {"settled", "finalized", "determined", "resolved", "closed"}
-            ):
+            if official_result:
                 exit_price = (0.5 if result == "void" else
                               (scalar_value if side == "yes" else 1.0 - scalar_value)
                               if result == "scalar" else
@@ -1862,8 +1865,9 @@ class CompetitionArena:
                 (float(exit_price) * float(contracts) - exit_fee, net, exit_fee, now_iso(), engine),
             )
             closed += 1
+            closed_positions.add((str(engine), str(ticker)))
         self.conn.commit()
-        return {"closed": closed, "open_mark_pnl": dict(pnl)}
+        return {"closed": closed, "open_mark_pnl": dict(pnl), "closed_positions": sorted(closed_positions)}
 
     def _equity(self, engine: str, books: dict[str, Book]) -> tuple[float, float, float]:
         row = self.conn.execute(
@@ -3366,6 +3370,8 @@ class CompetitionArena:
                         aggregate_limit = available * OPEN_CAP_FRACTION
                         sizing_budget = min(available * TRADE_CAP_FRACTION,
                                             max(0.0, aggregate_limit - open_exposure), cash)
+                    if engine == ORIGINAL_PROTECTED_BENCHMARK:
+                        sizing_budget = min(sizing_budget, ORIGINAL_POSITION_CAP_DOLLARS)
                     # Best price alone gives an upper bound; the actual
                     # rounded order fee and weighted fill are checked below.
                     max_affordable = (int(sizing_budget / max(executable_price, 1e-9))
@@ -3481,6 +3487,9 @@ class CompetitionArena:
                     reason = ";".join(review.get("failure_modes") or ["entry_review_rejected"])
                 elif price is None:
                     reason = "no_executable_entry_quote"
+                elif (engine == ORIGINAL_PROTECTED_BENCHMARK
+                      and (engine, market.ticker) in closed.get("closed_positions", ())):
+                    reason = "original_position_closed_this_cycle"
                 elif market.ticker in selected:
                     reason = "alternate_side_not_selected"
                 elif self.conn.execute(
@@ -3520,6 +3529,8 @@ class CompetitionArena:
                         max_cost = min(available * TRADE_CAP_FRACTION,
                                        aggregate_limit - open_exposure,
                                        cash, aggregate_limit)
+                    if engine == ORIGINAL_PROTECTED_BENCHMARK:
+                        max_cost = min(max_cost, ORIGINAL_POSITION_CAP_DOLLARS)
                     # Use integral contract counts to make the competition's
                     # cash ledger exact and avoid assuming fractional fills.
                     contracts = min(int(max(0, planned_contracts)),
@@ -3551,10 +3562,17 @@ class CompetitionArena:
                     elif not review["allowed"]:
                         reason = ";".join(review["failure_modes"] or ["entry_review_rejected"])
                 if (reason == "eligible" and engine == ORIGINAL_PROTECTED_BENCHMARK
-                        and sig.strategy == "tail_seller" and contracts == 1 and price is not None
+                        and contracts >= 1 and price is not None
                         and _original_entry_already_at_stop(market, book, sig.side, fair, price, contracts)):
                     reason = "original_entry_already_at_dynamic_stop"
                 allowed = reason == "eligible" and contracts > 0
+                if allowed:
+                    fee = taker_fee(price, contracts)
+                    cost = price * contracts + fee
+                    if engine == ORIGINAL_PROTECTED_BENCHMARK and cost > ORIGINAL_POSITION_CAP_DOLLARS + 1e-9:
+                        reason, allowed = "original_position_cap_recheck_failed", False
+                    elif cost > cash + 1e-8:
+                        reason, allowed = "competition_cash_recheck_failed", False
                 candidate_decisions[(market.ticker, sig.side, sig.strategy)] = {
                     "allowed": bool(allowed), "reason": reason,
                 }
@@ -3572,43 +3590,38 @@ class CompetitionArena:
                      now_iso(), review.get("conservative_side_probability"),
                      review.get("executable_entry_price"), review.get("expected_net_per_contract"),
                      review.get("fee_per_contract"), review.get("slippage_buffer_per_contract"),
-                     int(max(0, planned_contracts)), (
+                     int(contracts if allowed else 0), (
                          book.best_ask - book.best_bid
                          if book.best_bid is not None and book.best_ask is not None else None
                      )),
                 )
                 if allowed:
-                    fee = taker_fee(price, contracts)
-                    cost = price * contracts + fee
-                    if cost > cash + 1e-8:
-                        reason, allowed = "competition_cash_recheck_failed", False
-                    else:
-                        self.conn.execute(
-                            "INSERT INTO bot_competition_trades"
-                            "(engine,ticker,contract_name,side,contracts,entry_price,entry_fee,strategy,category,"
-                            "duration_bucket,event_ticker,fair_value_yes,entry_market_yes,close_time,opened_at,status,"
-                            "entry_reason,entry_context_json) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?)",
-                            (engine, market.ticker,
-                             str(market.meta.get("title") or market.meta.get("subtitle") or market.ticker)[:160],
-                             sig.side, contracts, price, fee, sig.strategy,
-                             _market_category(market),
-                             _duration(market), str(market.meta.get("event_ticker") or ""), fair,
-                             (book.best_bid + book.best_ask) / 2
-                             if book.best_bid is not None and book.best_ask is not None else None,
-                             market_close_time(market.meta),
-                             now_iso(), str(sig.reason or "unspecified_strategy_signal")[:240],
-                             json.dumps({**_shadow_exit_context(market, book, sig.side, fair, price),
-                                         "strategy": sig.strategy,
-                                         "conservative_net_edge": review.get("conservative_net_per_contract")},
-                                        sort_keys=True, separators=(",", ":"))),
-                        )
-                        self.conn.execute(
-                            "UPDATE bot_competition_accounts SET cash=cash-?,fees_paid=fees_paid+?,updated_at=? "
-                            "WHERE engine=?", (cost, fee, now_iso(), engine),
-                        )
-                        summary[engine]["entries"] += 1
-                        selected.add(market.ticker)
+                    self.conn.execute(
+                        "INSERT INTO bot_competition_trades"
+                        "(engine,ticker,contract_name,side,contracts,entry_price,entry_fee,strategy,category,"
+                        "duration_bucket,event_ticker,fair_value_yes,entry_market_yes,close_time,opened_at,status,"
+                        "entry_reason,entry_context_json) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?)",
+                        (engine, market.ticker,
+                         str(market.meta.get("title") or market.meta.get("subtitle") or market.ticker)[:160],
+                         sig.side, contracts, price, fee, sig.strategy,
+                         _market_category(market),
+                         _duration(market), str(market.meta.get("event_ticker") or ""), fair,
+                         (book.best_bid + book.best_ask) / 2
+                         if book.best_bid is not None and book.best_ask is not None else None,
+                         market_close_time(market.meta),
+                         now_iso(), str(sig.reason or "unspecified_strategy_signal")[:240],
+                         json.dumps({**_shadow_exit_context(market, book, sig.side, fair, price),
+                                     "strategy": sig.strategy,
+                                     "conservative_net_edge": review.get("conservative_net_per_contract")},
+                                    sort_keys=True, separators=(",", ":"))),
+                    )
+                    self.conn.execute(
+                        "UPDATE bot_competition_accounts SET cash=cash-?,fees_paid=fees_paid+?,updated_at=? "
+                        "WHERE engine=?", (cost, fee, now_iso(), engine),
+                    )
+                    summary[engine]["entries"] += 1
+                    selected.add(market.ticker)
                 if not allowed:
                     summary[engine]["rejected"] += 1
                     summary[engine]["reason_counts"][reason] += 1
