@@ -102,6 +102,7 @@ ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS = 120.0
 ORIGINAL_SUPPLEMENTAL_MARKET_LIMIT = 12
 ORIGINAL_COVERAGE_SCAN_INTERVAL_SECONDS = 30.0
 ORIGINAL_COVERAGE_BATCH_SIZE = 10
+ORIGINAL_COVERAGE_QUOTE_CONCURRENCY = 4
 ORIGINAL_COVERAGE_BATCHES_PER_SCAN = 4
 ORIGINAL_COVERAGE_REPORT_WINDOW_SECONDS = 300.0
 ORIGINAL_COVERAGE_FAILED_ATTEMPT_RETRY_SECONDS = 120.0
@@ -153,6 +154,44 @@ def _original_market_priority(market: Mapping) -> int:
                     "currencies", "currency", "crypto"}:
         return 2
     return 3
+
+
+def _original_diverse_candidates(markets: list[dict], slots: int) -> list[dict]:
+    """Keep priority groups but avoid filling a batch with one market series.
+
+    Catalog hints affect order only; fresh executable quotes still decide.
+    Missing hints do not disqualify single-sided markets.
+    """
+    def quote_quality(market: dict) -> int:
+        try:
+            bid = float(market["yes_bid_dollars"] if market.get("yes_bid_dollars") is not None
+                        else dollars(market.get("yes_bid")))
+            ask = float(market["yes_ask_dollars"] if market.get("yes_ask_dollars") is not None
+                        else dollars(market.get("yes_ask")))
+        except (TypeError, ValueError, OverflowError):
+            return 1
+        if 0 < bid <= ask < 1 and ask - bid <= 0.08:
+            return 0
+        return 2
+
+    if slots <= 0:
+        return []
+    selected = []
+    for priority in sorted({_original_market_priority(m) for m in markets}):
+        group = [m for m in markets if _original_market_priority(m) == priority]
+        group.sort(key=quote_quality)  # stable within equally useful catalog hints
+        by_series: dict[str, list[dict]] = {}
+        for market in group:
+            ticker = str(market.get("ticker") or "")
+            series = str(market.get("series_ticker") or ticker.split("-", 1)[0])
+            by_series.setdefault(series, []).append(market)
+        for round_index in range(max((len(rows) for rows in by_series.values()), default=0)):
+            for rows in by_series.values():
+                if round_index < len(rows):
+                    selected.append(rows[round_index])
+                    if len(selected) >= slots:
+                        return selected[:slots]
+    return selected[:slots]
 
 
 def _original_candle_lane(markets: list[dict], attempted: dict[str, float],
@@ -417,6 +456,18 @@ def _market_remaining_minutes(market: dict, observed_at: float) -> float | None:
 
 
 def _contract_threshold(market: dict) -> float | None:
+    # Direct price-direction contracts may expose the opening reference level
+    # in structured strike metadata, not in the display title.
+    ticker = str(market.get("ticker") or "")
+    if (directional_crypto_series(market, ticker) is not None
+            and str(market.get("strike_type") or "").lower() in
+            {"greater", "greater_or_equal", "greater_than", "greater_than_or_equal"}):
+        try:
+            floor = float(market["floor_strike"])
+            if math.isfinite(floor) and floor > 0:
+                return floor
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
     text = " ".join(str(market.get(key) or "") for key in ("title", "subtitle", "yes_sub_title"))
     match = re.search(r"(?:above|below|over|under|at least|at most|greater than|less than)\s*\$?([0-9][0-9,]*(?:\.\d+)?)", text, re.I)
     if not match:
@@ -495,6 +546,7 @@ class ExecutionEngine:
         }
         self._original_coverage_last_started: float | None = None
         self._original_coverage_reviewed: dict[str, float] = {}
+        self._original_two_sided_reviewed: dict[str, float] = {}
         self._original_coverage_attempted: dict[str, float] = {}
         self._original_candle_sampled: dict[str, float] = {}
         self._copy_b_rotation_offset = 0
@@ -1343,6 +1395,10 @@ class ExecutionEngine:
             ticker: seen for ticker, seen in self._original_coverage_reviewed.items()
             if now - seen < ORIGINAL_COVERAGE_REPORT_WINDOW_SECONDS
         }
+        self._original_two_sided_reviewed = {
+            ticker: seen for ticker, seen in self._original_two_sided_reviewed.items()
+            if now - seen < ORIGINAL_COVERAGE_REPORT_WINDOW_SECONDS
+        }
         for market in states:
             if (_market_domain(market) == "financial"
                     and not market.meta.get("_paper_position_only")
@@ -1350,6 +1406,27 @@ class ExecutionEngine:
                 if market.yes_bid is not None or market.yes_ask is not None:
                     self._original_recently_reviewed[market.ticker] = now
                     self._original_coverage_reviewed[market.ticker] = now
+                    if market.yes_bid is not None and market.yes_ask is not None:
+                        self._original_two_sided_reviewed[market.ticker] = now
+
+    def _original_late_entry_skip_reason(self, market: MarketState, book: Book,
+                                        clock: float, utc_now: dt.datetime) -> str | None:
+        # A reserved direct 15-minute candle lane already fetches a new minute
+        # snapshot every 60s; do not discard every second fresh observation
+        # solely because the general coverage deduplication window is 120s.
+        review_window = (60.0 if _original_market_priority(market.meta) == 0
+                         and directional_crypto_series(market.meta, market.ticker) is not None
+                         else ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS)
+        if clock - self._original_recently_reviewed.get(market.ticker, -1e9) < review_window:
+            return "recently_reviewed"
+        cached = self._copy_b_shared_quotes.get(market.ticker)
+        if cached is None or cached[0] is not book:
+            return "quote_missing_or_replaced"
+        if clock - cached[1] > CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS:
+            return "quote_stale"
+        if not market_accepts_entries(market.meta, utc_now):
+            return "market_no_longer_open"
+        return None
 
     def _review_original_supplemental(self, states: list[MarketState],
                                       books: dict[str, Book], context: Context,
@@ -1433,7 +1510,7 @@ class ExecutionEngine:
             label = "Original coverage"
             metrics["markets_selected"] = 0
             self._mark_original_reviewed([])
-            metrics["unique_two_sided_markets_last_5m"] = len(self._original_coverage_reviewed)
+            metrics["unique_two_sided_markets_last_5m"] = len(self._original_two_sided_reviewed)
             metrics["coverage_target_last_5m"] = 200
         else:
             metrics = self._aggressive_scan_metrics if aggressive else self._copy_b_scan_metrics
@@ -1573,7 +1650,10 @@ class ExecutionEngine:
         candidate_slots = max(0, market_limit - len(required))
         lane_tickers = {str(m.get('ticker')) for m in candle_lane}
         remaining = [m for m in remaining if str(m.get('ticker')) not in lane_tickers]
-        markets = required + candle_lane + remaining[:max(0, candidate_slots-len(candle_lane))]
+        remaining_slots = max(0, candidate_slots-len(candle_lane))
+        candidates = (_original_diverse_candidates(remaining, remaining_slots) if original
+                      else remaining[:remaining_slots])
+        markets = required + candle_lane + candidates
         if original:
             metrics["markets_selected"] = len(markets)
             metrics["last_scan_candle_lane_selected"] = len(candle_lane)
@@ -1613,30 +1693,65 @@ class ExecutionEngine:
         fresh_two_sided_quote_books = 0
         fresh_one_sided_quote_books = 0
         late_entry_gate_skips = 0
+        late_entry_reasons = Counter()
+        quote_error_types = Counter()
         # Multiple contracts on the same underlying share identical external
         # candle/spot snapshots during this scan. Read/analyze each asset once.
         underlying_candle_cache: dict[str, list[dict]] = {}
         underlying_report_cache: dict[str, dict] = {}
         spot_cache: dict[str, float | None] = {}
         asset_cache_hits = 0
-        for market in markets:
-            ticker = str(market.get("ticker") or "")
-            if not ticker:
-                continue
+        # The API client's shared pacing/backoff still controls request rate.
+        # Overlap at most four of the same ten selected requests; serialized
+        # waits previously aged the first quotes beyond the 15-second guard.
+        async def read_quote(ticker: str):
             try:
                 book, reused = await self._shared_entry_quote(
                     ticker, ORDERBOOK_REQUEST_TIMEOUT_SECONDS,
                 )
-                shared_reused += int(reused)
-                fresh_quotes += int(not reused)
+                stamp = dt.datetime.now(dt.UTC)
+                cached = self._copy_b_shared_quotes.get(ticker)
+                if cached is not None and cached[0] is book:
+                    stamp -= dt.timedelta(seconds=max(0.0, time.monotonic() - cached[1]))
+                return book, reused, stamp
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if isinstance(exc, KalshiAPIError) and exc.status == 429:
-                    raise
-                quote_errors += 1
-                log.debug("fast-scanner quote unavailable for %s (%s)", ticker, type(exc).__name__)
+                return exc
+
+        if original:
+            semaphore = asyncio.Semaphore(ORIGINAL_COVERAGE_QUOTE_CONCURRENCY)
+            async def bounded_read(ticker):
+                async with semaphore:
+                    return await read_quote(ticker)
+            selected_tickers = [str(m.get("ticker") or "") for m in markets if m.get("ticker")]
+            quote_results = dict(zip(selected_tickers, await asyncio.gather(*(
+                bounded_read(ticker) for ticker in selected_tickers
+            ))))
+            # Cache shared asset inputs from the earliest observation so no
+            # later quote's context can leak backward into an earlier one.
+            def observation_order(market):
+                result = quote_results.get(str(market.get("ticker") or ""))
+                return result[2] if isinstance(result, tuple) else dt.datetime.max.replace(tzinfo=dt.UTC)
+            markets = sorted(markets, key=observation_order)
+        else:
+            quote_results = {}
+        for market in markets:
+            ticker = str(market.get("ticker") or "")
+            if not ticker:
                 continue
+            result = quote_results[ticker] if original else await read_quote(ticker)
+            if isinstance(result, Exception):
+                if isinstance(result, KalshiAPIError) and result.status == 429:
+                    raise result
+                quote_errors += 1
+                quote_error_types[type(result).__name__] += 1
+                log.debug("fast-scanner quote unavailable for %s (%s)", ticker, type(result).__name__)
+                continue
+            book, reused, quote_observed_at = result
+            observed_at = quote_observed_at if original else now
+            shared_reused += int(reused)
+            fresh_quotes += int(not reused)
             if book.best_bid is None or book.best_ask is None:
                 incomplete_books += 1
             quote_skip_reason = _original_quote_skip_reason(book)
@@ -1653,26 +1768,32 @@ class ExecutionEngine:
 
             market = copy.deepcopy(market)
             if original and _record_original_fast_candle(
-                    self.conn, market, book, int(time.time()), reused=reused,
+                    self.conn, market, book, int(observed_at.timestamp()), reused=reused,
                     throttled=self.storage_monitor.collection_throttled):
                 self._original_candle_sampled[ticker] = time.monotonic()
                 metrics["last_scan_candles_recorded"] += 1
             recent_candles = state.recent_live_candles(
-                self.conn, int(now.timestamp()) - 4 * 3600, ticker=ticker,
+                self.conn, int(observed_at.timestamp()) - 4 * 3600, ticker=ticker,
             ).get(ticker, [])
+            if original:
+                recent_candles = [
+                    row for row in recent_candles
+                    if int(row.get("end_ts") or 0) + 60 * int(row.get("period_minutes") or 1)
+                    <= observed_at.timestamp()
+                ]
             asset = _crypto_asset_for_market(market)
             if asset:
                 if asset in underlying_candle_cache:
                     asset_cache_hits += 1
                 else:
                     underlying_candle_cache[asset] = _historical_crypto_candles(
-                        self.conn, asset, int(now.timestamp()), hours=24,
+                        self.conn, asset, int(observed_at.timestamp()), hours=24,
                     )
                     underlying_report_cache[asset] = analyze_candles(
-                        underlying_candle_cache[asset], observed_at=now.timestamp(),
+                        underlying_candle_cache[asset], observed_at=observed_at.timestamp(),
                     )
                     spot_cache[asset] = _fresh_crypto_spot_for_asset(
-                        self.conn, asset, int(now.timestamp()),
+                        self.conn, asset, int(observed_at.timestamp()),
                     )
             spot = spot_cache.get(asset or "")
             underlying_candles = underlying_candle_cache.get(asset or "", [])
@@ -1681,9 +1802,9 @@ class ExecutionEngine:
                 market.get("volume_24h_fp") or market.get("volume_fp") or market.get("volume")
             )
             features = extract_market_features(
-                book, recent_candles, observed_at=now.timestamp(), spot=spot,
+                book, recent_candles, observed_at=observed_at.timestamp(), spot=spot,
                 market_volume=volume, threshold=_contract_threshold(market),
-                remaining_minutes=_market_remaining_minutes(market, now.timestamp()),
+                remaining_minutes=_market_remaining_minutes(market, observed_at.timestamp()),
                 underlying_candles=underlying_candles,
                 underlying_candle_report=underlying_report,
                 category=str(market.get("_paper_category") or market.get("category") or "unknown"),
@@ -1691,8 +1812,15 @@ class ExecutionEngine:
             features["underlying_asset"] = asset
             features["active_model_yes_probability"] = predict_yes(active_model, features)
             market["_paper_intelligence"] = features
+            if (original and not reused and not self.storage_monitor.collection_throttled
+                    and _original_market_priority(market) == 0
+                    and directional_crypto_series(market, ticker) is not None
+                    and market_supports_learning_observation(market)
+                    and market_accepts_entries(market, observed_at)):
+                record_feature_sample(self.conn, ticker, features, observed_at.isoformat(),
+                                      event_ticker=market.get("event_ticker"))
             states.append(MarketState(
-                ticker=ticker, ts=now, yes_bid=book.best_bid, yes_ask=book.best_ask,
+                ticker=ticker, ts=observed_at, yes_bid=book.best_bid, yes_ask=book.best_ask,
                 last=_f(market.get("last_price_dollars")),
                 volume=_copy_b_market_number(market.get("volume_fp") or market.get("volume")),
                 open_interest=_copy_b_market_number(
@@ -1717,6 +1845,8 @@ class ExecutionEngine:
                     "last_scan_fresh_entry_quotes": 0,
                     "last_scan_one_sided_books": 0,
                     "last_scan_late_entry_gate_skips": 0,
+                    "last_scan_late_entry_gate_reasons": {},
+                    "last_scan_quote_error_types": dict(quote_error_types),
                 })
             metrics.update({
                 "financial_markets_available": len(eligible), "markets_evaluated": 0,
@@ -1732,29 +1862,33 @@ class ExecutionEngine:
                 metrics, sort_keys=True, separators=(",", ":"),
             ))
             return quote_errors
+        scan_context = load_context(self.conn)
         if original:
-            # An asynchronous fetch can outlive its quote or another scan may
-            # have already reviewed the ticker. Never trade on either case.
+            # Recheck AFTER loading context, not before a potentially expensive
+            # database read. A stale quote is never made eligible by overlap.
             clock = time.monotonic()
-            states_before_entry_gate = len(states)
-            states = [m for m in states
-                      if clock - self._original_recently_reviewed.get(m.ticker, -1e9)
-                      >= ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS
-                      and self._copy_b_shared_quotes.get(m.ticker, (None, 0))[0] is books[m.ticker]
-                      and clock - self._copy_b_shared_quotes[m.ticker][1] <= CHAMPION_COPY_B_SHARED_QUOTE_MAX_AGE_SECONDS
-                      and market_accepts_entries(m.meta, dt.datetime.now(dt.UTC))]
-            late_entry_gate_skips = states_before_entry_gate - len(states)
+            utc_now = dt.datetime.now(dt.UTC)
+            chosen = []
+            for market in states:
+                reason = self._original_late_entry_skip_reason(
+                    market, books[market.ticker], clock, utc_now,
+                )
+                if reason is None:
+                    chosen.append(market)
+                else:
+                    late_entry_reasons[reason] += 1
+            late_entry_gate_skips = len(states) - len(chosen)
+            states = chosen
             books = {m.ticker: books[m.ticker] for m in states}
         # Use the same fee, liquidity, probability, candlestick, loss-streak and
         # exposure checks as Copy B's regular competition pass.
-        scan_context = load_context(self.conn)
         report = self.competition.run(
             states, books, scan_context, self.strategies, active_model,
             engine_names=(engine_name,), include_audits=False,
         ) if states else {}
         if original:
             self._mark_original_reviewed(states)
-            metrics["unique_two_sided_markets_last_5m"] = len(self._original_coverage_reviewed)
+            metrics["unique_two_sided_markets_last_5m"] = len(self._original_two_sided_reviewed)
             metrics["coverage_target_last_5m"] = 200
         elapsed = asyncio.get_running_loop().time() - started
         cpu_seconds = time.process_time() - cpu_started
@@ -1769,6 +1903,8 @@ class ExecutionEngine:
                 "last_scan_fresh_entry_quotes": fresh_entry_quote_books,
                 "last_scan_one_sided_books": fresh_one_sided_quote_books,
                 "last_scan_late_entry_gate_skips": late_entry_gate_skips,
+                "last_scan_late_entry_gate_reasons": dict(late_entry_reasons),
+                "last_scan_quote_error_types": dict(quote_error_types),
             })
         metrics.update({
             "runs": metrics["runs"] + 1,

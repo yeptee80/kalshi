@@ -293,6 +293,49 @@ def _log_settlement_hold(conn: sqlite3.Connection, position: dict, ticker: str, 
     )
 
 
+def _original_learning_queue(conn: sqlite3.Connection, now_ts: float,
+                             limit: int = 64) -> list[str]:
+    """Bounded expired Original-only research lane; no extra API budget."""
+    return [str(row[0]) for row in conn.execute(
+        "WITH candidates AS (SELECT DISTINCT ticker FROM bot_competition_experiments "
+        "INDEXED BY idx_competition_experiments_pending_ticker "
+        "WHERE engine='original_champion' AND status='pending' AND entry_fill_price IS NOT NULL "
+        "UNION SELECT ticker FROM bot_market_feature_samples WHERE result IS NULL "
+        "AND (ticker LIKE 'KXBTC15M-%' OR ticker LIKE 'KXETH15M-%' "
+        "OR ticker LIKE 'KXSOL15M-%' OR ticker LIKE 'KXZEC15M-%')) "
+        "SELECT m.ticker FROM candidates c JOIN markets m ON m.ticker=c.ticker WHERE "
+        "(julianday(COALESCE(m.close_time,m.expiration_time))<=julianday(?,'unixepoch') "
+        "OR lower(COALESCE(m.status,'')) IN ('closed','settled','finalized','determined','resolved')) "
+        "ORDER BY CASE WHEN upper(m.series_ticker) IN "
+        "('KXBTC15M','KXETH15M','KXSOL15M','KXZEC15M') THEN 0 ELSE 1 END, "
+        "julianday(COALESCE(m.close_time,m.expiration_time)) DESC,m.ticker LIMIT ?",
+        (now_ts, limit),
+    )]
+
+
+def _settle_competition_observations(conn: sqlite3.Connection, ticker: str,
+                                    result: str, scalar_value: float | None) -> int:
+    """Label hypothetical observations from the same verified terminal response.
+
+    Does not modify balances, positions or trade history. Preserve previously
+    resolved observations, and use the arena's existing payout convention.
+    """
+    if result not in DECISIVE and not (result == SCALAR_RESULT and scalar_value is not None):
+        return 0
+    yes_payout = (1.0 if result == "yes" else 0.0 if result == "no" else
+                  0.5 if result == "void" else scalar_value)
+    cur = conn.execute(
+        "UPDATE bot_competition_experiments SET market_result=?,"
+        "hold_exit_price=CASE WHEN side='yes' THEN ? ELSE 1-? END,"
+        "hold_net=(CASE WHEN side='yes' THEN ? ELSE 1-? END)-entry_fill_price-entry_fee,"
+        "status='settled',resolved_at=? WHERE ticker=? AND status='pending' "
+        "AND entry_fill_price IS NOT NULL AND side IN ('yes','no')",
+        (result, yes_payout, yes_payout, yes_payout, yes_payout, state.now_iso(), ticker),
+    )
+    conn.commit()
+    return max(0, cur.rowcount)
+
+
 async def settle_open_positions(
     client, conn: sqlite3.Connection, mode: str, *,
     max_positions: int = SETTLEMENT_MAX_MARKETS_PER_PASS,
@@ -313,15 +356,17 @@ async def settle_open_positions(
     positions = state.get_positions(conn, mode)
     shadow_tickers = set(pending_shadow_tickers(conn))
     progress = _load_settlement_progress(conn)
-    active_tickers = set(positions) | shadow_tickers
-    progress = {ticker: row for ticker, row in progress.items() if ticker in active_tickers}
     now_ts = time.time()
+    learning_tickers = _original_learning_queue(conn, now_ts)
+    # Keep retry state for the bounded lane as well as existing positions/shadows.
+    active_tickers = set(positions) | shadow_tickers | set(learning_tickers)
+    progress = {ticker: row for ticker, row in progress.items() if ticker in active_tickers}
     # Settlements release actual paper collateral and must not be starved by
     # the much larger shadow-observation queue. Prioritize open-account
     # positions, then preserve the terminal/expired/active ordering within
     # each group. Shadow validation still rotates through subsequent passes.
     tickers = sorted(
-        set(positions) | shadow_tickers,
+        active_tickers,
         key=lambda ticker: (ticker not in positions,
                             *_market_priority(conn, ticker, now_ts)),
     )
@@ -338,7 +383,19 @@ async def settle_open_positions(
             deferred += 1
             continue
         due_tickers.append(ticker)
-    due_tickers = due_tickers[:max(1, int(max_positions))]
+    budget = max(1, int(max_positions))
+    funded = [t for t in due_tickers if t in positions][:budget]
+    remaining = budget - len(funded)
+    due_set = set(due_tickers)
+    # Reserve at most a third of the existing lookup budget for recent
+    # recovery labels. Actual open positions always go first; ordinary
+    # shadow settlement gets the remainder and unused reserve.
+    lane = [t for t in learning_tickers if t in due_set and t not in positions]
+    reserved = lane[:min(remaining, max(1, budget // 3))]
+    picked = set(funded) | set(reserved)
+    due_tickers = funded + reserved + [
+        t for t in due_tickers if t not in picked
+    ][:remaining - len(reserved)]
 
     get_market = getattr(client, "get_market", None)
     fetch_tickers = [ticker for ticker in due_tickers
@@ -362,6 +419,9 @@ async def settle_open_positions(
         fetched = {ticker: (market, error) for ticker, market, error in
                    await asyncio.gather(*(fetch_one(ticker) for ticker in fetch_tickers))}
     pass_stats = {"positions_seen": len(positions), "shadow_markets_seen": len(shadow_tickers),
+                  "original_learning_markets_seen": len(learning_tickers),
+                  "original_learning_selected": len(reserved),
+                  "competition_observations_resolved": 0,
                   "attempted": len(due_tickers), "deferred_backoff": deferred,
                   "lookups": len(fetch_tickers), "timeouts": 0, "settled": 0,
                   "trapped_cost_basis": round(state.total_exposure(conn, mode), 4)}
@@ -444,10 +504,17 @@ async def settle_open_positions(
         except Exception:
             validations = 0
             log.exception("settle: external signal validation failed for %s", ticker)
-        if settled_shadow or validations:
-            log.info("paper observation resolution: %s shadow=%d external_validations=%d",
-                     ticker, settled_shadow, validations)
+        try:
+            settled_experiments = _settle_competition_observations(conn, ticker, result, scalar_value)
+        except Exception:
+            settled_experiments = 0
+            log.exception("settle: competition observation update failed for %s", ticker)
+        pass_stats["competition_observations_resolved"] += settled_experiments
+        if settled_shadow or validations or settled_experiments:
+            log.info("paper observation resolution: %s shadow=%d competition=%d external_validations=%d",
+                     ticker, settled_shadow, settled_experiments, validations)
         if pos is None:
+            progress.pop(ticker, None)
             continue
         qty, avg, strategy = pos["contracts"], pos["avg_price"], pos["strategy"]
         cost_basis, payout, pnl = _payout(qty, avg, result, scalar_value)

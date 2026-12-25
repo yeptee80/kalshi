@@ -186,8 +186,9 @@ class CrossMarketCandles(Strategy):
             return []
         sibling_mean = sum(sibling_moves) / len(sibling_moves)
         mid = state.mid
-        if mid is None:
-            # With one executable side, use that fresh YES quote as the anchor.
+        if mid is None or (self.exact_lookback and (state.yes_bid is None or state.yes_ask is None)):
+            # MarketState.mid falls back to a catalog last trade when a side
+            # is missing. Original must instead anchor to the fresh quote.
             mid = state.yes_bid if state.yes_bid is not None else state.yes_ask
 
         if (state.yes_ask is not None
