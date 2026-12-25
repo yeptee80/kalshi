@@ -19,7 +19,9 @@ def _quadratic_fee(rate: float, price: float, contracts: float, multiplier: floa
         return 0.0
     raw = rate * multiplier * contracts * price * (1.0 - price)
     # Kalshi rounds up to the next cent
-    return math.ceil(raw * 100.0) / 100.0
+    # Avoid adding a spurious cent when binary floating point represents an
+    # exact fee such as $0.56 as 0.5600000000000001.
+    return math.ceil(raw * 100.0 - 1e-9) / 100.0
 
 
 def taker_fee(price: float, contracts: float, multiplier: float = 1.0) -> float:

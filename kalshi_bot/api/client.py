@@ -1,24 +1,22 @@
-"""Kalshi Trade API v2 client.
+"""Public Kalshi market-data client for the paper-only bot.
 
-Market-data endpoints are public; portfolio/order endpoints require RSA-PSS
-request signing (KALSHI-ACCESS-* headers). Prices are parsed from the
-``*_dollars`` string fields the API now returns alongside legacy cent ints.
+Portfolio and order endpoints are deliberately inaccessible. Prices are
+parsed from the ``*_dollars`` string fields alongside legacy cent integers.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
+import email.utils
+import datetime as dt
 import time
 from pathlib import Path
 from typing import Any
 
 import httpx
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-PROD_BASE = "https://api.elections.kalshi.com/trade-api/v2"
-PROD_BASE_NEW = "https://external-api.kalshi.com/trade-api/v2"  # canonical since May 2026
+PROD_BASE = "https://external-api.kalshi.com/trade-api/v2"
+PROD_BASE_NEW = PROD_BASE
 DEMO_BASE = "https://external-api.demo.kalshi.co/trade-api/v2"
 
 
@@ -37,46 +35,36 @@ class KalshiClient:
         api_key_id: str | None = None,
         private_key_path: Path | str | None = None,
         base_url: str = PROD_BASE,
-        requests_per_second: float = 8.0,
+        requests_per_second: float = 3.0,
+        retry_base_seconds: float = 0.5,
+        retry_max_seconds: float = 20.0,
+        request_timeout_seconds: float = 10.0,
     ):
+        if api_key_id or private_key_path:
+            raise RuntimeError(
+                "REFUSED: credentials are not accepted by this paper-only client"
+            )
         self.base_url = base_url.rstrip("/")
-        self.api_key_id = api_key_id
-        self._private_key: rsa.RSAPrivateKey | None = None
-        if private_key_path:
-            key_file = Path(private_key_path).expanduser()
-            if key_file.exists():
-                self._private_key = serialization.load_pem_private_key(
-                    key_file.read_bytes(), password=None
-                )
-        self._client = httpx.AsyncClient(timeout=30.0)
-        self._min_interval = 1.0 / requests_per_second
+        # Ignore ambient proxy variables: this client only reads public market data,
+        # and some runtimes inject SOCKS proxies without the optional socksio package.
+        timeout = max(1.0, float(request_timeout_seconds))
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout, connect=min(5.0, timeout), pool=min(5.0, timeout)),
+            trust_env=False,
+        )
+        self._min_interval = 1.0 / max(0.1, requests_per_second)
+        self._retry_base_seconds = max(0.001, retry_base_seconds)
+        self._retry_max_seconds = max(self._retry_base_seconds, retry_max_seconds)
         self._last_request = 0.0
+        self._backoff_until = 0.0
+        self.request_stats = {
+            "requests": 0, "successful_responses": 0, "rate_limited": 0,
+            "retries": 0, "timeouts": 0,
+        }
         self._throttle_lock = asyncio.Lock()
 
     async def aclose(self) -> None:
         await self._client.aclose()
-
-    # -- auth ---------------------------------------------------------------
-
-    def _sign(self, method: str, path: str) -> dict[str, str]:
-        if not (self.api_key_id and self._private_key):
-            return {}
-        ts = str(int(time.time() * 1000))
-        # Signature covers the path WITHOUT the query string.
-        msg = f"{ts}{method}{'/trade-api/v2' + path}".encode()
-        sig = self._private_key.sign(
-            msg,
-            padding.PSS(
-                mgf=padding.MGF1(hashes.SHA256()),
-                salt_length=padding.PSS.DIGEST_LENGTH,
-            ),
-            hashes.SHA256(),
-        )
-        return {
-            "KALSHI-ACCESS-KEY": self.api_key_id,
-            "KALSHI-ACCESS-SIGNATURE": base64.b64encode(sig).decode(),
-            "KALSHI-ACCESS-TIMESTAMP": ts,
-        }
 
     # -- transport ----------------------------------------------------------
 
@@ -87,24 +75,80 @@ class KalshiClient:
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if method.upper() != "GET" or path.startswith("/portfolio/"):
+            raise RuntimeError(
+                "REFUSED: this paper-only client permits public market-data GETs only"
+            )
+        url = self.base_url + path
+        last_response = None
+        for attempt in range(4):
+            await self._wait_for_slot()
+            try:
+                resp = await self._client.request(
+                    method, url, params=params, json=json
+                )
+                self.request_stats["requests"] += 1
+            except httpx.TimeoutException:
+                self.request_stats["timeouts"] += 1
+                if attempt == 3:
+                    raise
+                self.request_stats["retries"] += 1
+                await self._set_backoff(attempt)
+                continue
+            except httpx.TransportError:
+                if attempt == 3:
+                    raise
+                self.request_stats["retries"] += 1
+                await self._set_backoff(attempt)
+                continue
+            last_response = resp
+            if resp.status_code == 429 or resp.status_code >= 500:
+                self.request_stats["retries"] += int(attempt < 3)
+                if resp.status_code == 429:
+                    self.request_stats["rate_limited"] += 1
+                retry_after = self._retry_after_seconds(resp)
+                await self._set_backoff(attempt, retry_after)
+                if attempt < 3:
+                    continue
+                break
+            if resp.status_code >= 400:
+                raise KalshiAPIError(resp.status_code, resp.text)
+            self.request_stats["successful_responses"] += 1
+            return resp.json()
+        if last_response is not None:
+            raise KalshiAPIError(last_response.status_code, last_response.text)
+        raise KalshiAPIError(503, "request failed after retries")
+
+    async def _wait_for_slot(self) -> None:
+        """One shared pacing gate and Retry-After backoff for every endpoint."""
         async with self._throttle_lock:
-            wait = self._min_interval - (time.monotonic() - self._last_request)
-            if wait > 0:
+            now = time.monotonic()
+            wait = max(self._backoff_until - now, self._min_interval - (now - self._last_request), 0.0)
+            if wait:
                 await asyncio.sleep(wait)
             self._last_request = time.monotonic()
 
-        url = self.base_url + path
-        for attempt in range(4):
-            resp = await self._client.request(
-                method, url, params=params, json=json, headers=self._sign(method, path)
-            )
-            if resp.status_code == 429 or resp.status_code >= 500:
-                await asyncio.sleep(0.5 * 2**attempt)
-                continue
-            if resp.status_code >= 400:
-                raise KalshiAPIError(resp.status_code, resp.text)
-            return resp.json()
-        raise KalshiAPIError(resp.status_code, resp.text)
+    async def _set_backoff(self, attempt: int, retry_after: float | None = None) -> None:
+        exponential = min(self._retry_max_seconds, self._retry_base_seconds * (2 ** attempt))
+        delay = min(self._retry_max_seconds, max(exponential, retry_after or 0.0))
+        async with self._throttle_lock:
+            self._backoff_until = max(self._backoff_until, time.monotonic() + delay)
+
+    @staticmethod
+    def _retry_after_seconds(resp: httpx.Response) -> float | None:
+        value = resp.headers.get("Retry-After")
+        if not value:
+            return None
+        try:
+            return max(0.0, float(value))
+        except ValueError:
+            try:
+                retry_at = email.utils.parsedate_to_datetime(value)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=dt.UTC)
+                return max(0.0, (retry_at - dt.datetime.now(dt.UTC)).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                return None
 
     # -- public market data ---------------------------------------------------
 
@@ -137,14 +181,36 @@ class KalshiClient:
             params["cursor"] = cursor
         return await self._request("GET", "/events", params=params)
 
+    async def get_multivariate_events(
+        self,
+        *,
+        collection_ticker: str | None = None,
+        with_nested_markets: bool = True,
+        limit: int = 200,
+        cursor: str | None = None,
+    ) -> dict:
+        """Read listed combo markets only. This method cannot create or quote combos."""
+        params: dict[str, Any] = {"limit": limit}
+        if collection_ticker:
+            params["collection_ticker"] = collection_ticker
+        if with_nested_markets:
+            params["with_nested_markets"] = "true"
+        if cursor:
+            params["cursor"] = cursor
+        return await self._request("GET", "/events/multivariate", params=params)
+
     async def get_markets(
         self,
         series_ticker: str | None = None,
         event_ticker: str | None = None,
         status: str | None = None,
         tickers: list[str] | None = None,
+        min_close_ts: int | None = None,
+        max_close_ts: int | None = None,
         limit: int = 100,
         cursor: str | None = None,
+        *,
+        mve_filter: str | None = None,
     ) -> dict:
         params: dict[str, Any] = {"limit": limit}
         if series_ticker:
@@ -155,8 +221,14 @@ class KalshiClient:
             params["status"] = status
         if tickers:
             params["tickers"] = ",".join(tickers)
+        if min_close_ts is not None:
+            params["min_close_ts"] = min_close_ts
+        if max_close_ts is not None:
+            params["max_close_ts"] = max_close_ts
         if cursor:
             params["cursor"] = cursor
+        if mve_filter is not None:
+            params["mve_filter"] = mve_filter
         return await self._request("GET", "/markets", params=params)
 
     async def get_market(self, ticker: str) -> dict:
@@ -274,24 +346,7 @@ class KalshiClient:
         post_only: bool = False,
         reduce_only: bool = False,
     ) -> dict:
-        """Create Order V2 (legacy /portfolio/orders was deprecated Jun 2026)."""
-        body: dict[str, Any] = {
-            "ticker": ticker,
-            "side": side,
-            "count": f"{count:.2f}",
-            "price": f"{price:.4f}",
-            "time_in_force": time_in_force,
-            "self_trade_prevention_type": "maker",
-        }
-        if client_order_id:
-            body["client_order_id"] = client_order_id
-        if expiration_time:
-            body["expiration_time"] = expiration_time
-        if post_only:
-            body["post_only"] = True
-        if reduce_only:
-            body["reduce_only"] = True
-        return await self._request("POST", "/portfolio/events/orders", json=body)
+        raise RuntimeError("REFUSED: real or demo orders are disabled in this paper-only bot")
 
     async def cancel_order(self, order_id: str) -> dict:
-        return await self._request("DELETE", f"/portfolio/events/orders/{order_id}")
+        raise RuntimeError("REFUSED: exchange orders are disabled in this paper-only bot")

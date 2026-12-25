@@ -2,6 +2,7 @@
 execution engine."""
 
 from kalshi_bot.strategies.base import Strategy
+from kalshi_bot.strategies.cross_market_candles import CrossMarketCandles
 from kalshi_bot.strategies.cumulative_momentum import CumulativeMomentum
 from kalshi_bot.strategies.expiry_convergence import ExpiryConvergence
 from kalshi_bot.strategies.inplay_favorite import InPlayFavorite
@@ -15,6 +16,7 @@ from kalshi_bot.strategies.theta_harvest import ThetaHarvest
 from kalshi_bot.strategies.weather_edge import WeatherEdge
 
 STRATEGIES: dict[str, type[Strategy]] = {
+    "cross_market_candles": CrossMarketCandles,
     "cumulative_momentum": CumulativeMomentum,
     "expiry_convergence": ExpiryConvergence,
     "inplay_favorite": InPlayFavorite,

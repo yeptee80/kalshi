@@ -21,11 +21,14 @@ from __future__ import annotations
 from kalshi_bot.backtest.fees import taker_fee
 from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
 
-# sports moneylines behave differently (in-play close); exclude by prefix
-EXCLUDED_PREFIXES = (
-    "KXMLB", "KXATP", "KXWTA", "KXUFC", "KXWNBA", "KXNBA", "KXNFL", "KXNHL",
-    "KXBTC", "KXETH",  # crypto brackets are bot-priced; no measured tail edge
-)
+# Only categories and horizons with documented historical tail calibration
+# can emit live or shadow signals. Missing categories fail closed.
+CALIBRATED_MAX_HOURS = {
+    "politics": 24.0,
+    "economics": 1.0,
+    "weather": 24.0,
+    "climate and weather": 24.0,
+}
 
 
 class TailSeller(Strategy):
@@ -43,6 +46,7 @@ class TailSeller(Strategy):
         contracts: int = 25,
         max_per_event: int = 3,      # >=2 is safe: max one bracket/event loses
         max_per_series: int = 6,
+        max_loss_dollars: float = 10.0,
     ):
         self.min_premium = min_premium
         self.max_tail_ask = max_tail_ask
@@ -52,6 +56,7 @@ class TailSeller(Strategy):
         self.contracts = contracts
         self.max_per_event = max_per_event
         self.max_per_series = max_per_series
+        self.max_loss_dollars = max(0.0, float(max_loss_dollars))
 
     @staticmethod
     def _series_key(t: str) -> str:
@@ -61,17 +66,26 @@ class TailSeller(Strategy):
     def generate_signals(self, state: MarketState, ctx: Context) -> list[Signal]:
         if ctx.positions.get(state.ticker):
             return []
-        series = state.meta.get("series_ticker", "") or state.ticker
-        if any(series.startswith(p) or state.ticker.startswith(p)
-               for p in EXCLUDED_PREFIXES):
+        category = (state.meta.get("category")
+                    or state.meta.get("market_category")
+                    or state.meta.get("market_category_name")
+                    or state.meta.get("_paper_category")
+                    or "")
+        category_key = " ".join(str(category).casefold().replace("_", " ").split())
+        calibrated_horizon = CALIBRATED_MAX_HOURS.get(category_key)
+        if calibrated_horizon is None:
             return []
         htc = state.hours_to_close()
-        if htc is None or htc > self.max_hours_to_close or htc < 0:
+        horizon = min(self.max_hours_to_close, calibrated_horizon)
+        if htc is None or htc > horizon or htc < 0:
             return []
         bid, ask = state.yes_bid, state.yes_ask
-        if bid is None or ask is None:
+        if bid is None or not self.min_premium <= bid <= self.max_tail_ask:
             return []
-        if bid < self.min_premium or ask > self.max_tail_ask:
+        # The executable NO ask is the complement of the YES bid. A missing
+        # YES ask must not erase that one-sided quote; when present, it still
+        # confirms the contract remains inside the observed tail band.
+        if ask is not None and ask > self.max_tail_ask:
             return []
 
         event = state.meta.get("event_ticker") or state.ticker.rsplit("-", 1)[0]
@@ -89,10 +103,76 @@ class TailSeller(Strategy):
         edge = bid - self.assumed_tail_prob - taker_fee(no_price, 1)
         if edge < self.min_net_edge:
             return []
+        # Bound settlement loss (stake plus entry fee) rather than using the
+        # same 25-contract lot at 90c and 97c NO prices. This keeps qualified
+        # opportunities eligible while reducing the dollar loss on a tail hit.
+        risk_per_contract = no_price + taker_fee(no_price, 1)
+        risk_limited_contracts = min(
+            self.contracts,
+            int(self.max_loss_dollars / risk_per_contract) if risk_per_contract > 0 else 0,
+        )
+        if risk_limited_contracts < 1:
+            return []
         return [Signal(
-            ticker=state.ticker, side="no", contracts=self.contracts,
+            ticker=state.ticker, side="no", contracts=risk_limited_contracts,
             fair_value=self.assumed_tail_prob,
             limit_price=self.min_premium,  # yes-price floor for the fill
             reason=f"tail no@{no_price:.2f} bid={bid:.2f} htc={htc:.0f}h",
+            strategy=self.name,
+        )]
+
+
+# Entry scope in the original 159-win / 9-loss checkpoint, before the
+# single-sided quote change. This implementation is registered only in the
+# unfiltered shadow set; it can never submit a paper order.
+HISTORICAL_EXCLUDED_PREFIXES = (
+    "KXMLB", "KXATP", "KXWTA", "KXUFC", "KXWNBA", "KXNBA", "KXNFL", "KXNHL",
+    "KXBTC", "KXETH",
+)
+
+
+class TailSellerCheckpointShadow(TailSeller):
+    """Faithful checkpoint entry rules, evaluated as a one-contract shadow."""
+
+    name = "tail_seller_checkpoint_shadow"
+
+    def generate_signals(self, state: MarketState, ctx: Context) -> list[Signal]:
+        if ctx.positions.get(state.ticker):
+            return []
+        series = state.meta.get("series_ticker", "") or state.ticker
+        if any(series.startswith(prefix) or state.ticker.startswith(prefix)
+               for prefix in HISTORICAL_EXCLUDED_PREFIXES):
+            return []
+        hours_to_close = state.hours_to_close()
+        if (hours_to_close is None or hours_to_close > self.max_hours_to_close
+                or hours_to_close < 0):
+            return []
+        bid, ask = state.yes_bid, state.yes_ask
+        if bid is None or ask is None:
+            return []
+        if bid < self.min_premium or ask > self.max_tail_ask:
+            return []
+
+        event = state.meta.get("event_ticker") or state.ticker.rsplit("-", 1)[0]
+        same_event = sum(
+            1 for ticker, quantity in ctx.positions.items()
+            if quantity and ticker.startswith(event + "-")
+        )
+        same_series = sum(
+            1 for ticker, quantity in ctx.positions.items()
+            if quantity and self._series_key(ticker) == self._series_key(state.ticker)
+        )
+        if same_event >= self.max_per_event or same_series >= self.max_per_series:
+            return []
+
+        no_price = 1 - bid
+        edge = bid - self.assumed_tail_prob - taker_fee(no_price, 1)
+        if edge < self.min_net_edge:
+            return []
+        return [Signal(
+            ticker=state.ticker, side="no", contracts=self.contracts,
+            fair_value=self.assumed_tail_prob,
+            limit_price=self.min_premium,
+            reason=f"checkpoint tail no@{no_price:.2f} bid={bid:.2f} htc={hours_to_close:.0f}h",
             strategy=self.name,
         )]
