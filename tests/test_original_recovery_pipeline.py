@@ -88,6 +88,25 @@ class OriginalRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await settle.settle_open_positions(client,self.conn,"paper",max_positions=1)
         self.assertEqual(client.calls,[expired])
 
+    async def test_feature_only_queue_covers_every_direct_crypto_series(self):
+        from kalshi_bot.execution.intelligence import record_feature_sample
+        from kalshi_bot.strategies.cross_market_candles import DIRECTIONAL_CRYPTO_15M_SERIES
+        expected = {series + "-FEATURE-1" for series in DIRECTIONAL_CRYPTO_15M_SERIES}
+        for ticker in sorted(expected | {"KXCRYPTOLEAD15M-FEATURE-1", "KXBTC15M-ACTIVE-2"}):
+            self._market(ticker, expired=ticker != "KXBTC15M-ACTIVE-2")
+            record_feature_sample(self.conn, ticker, {"observation_allowed": True},
+                                  self.now.isoformat())
+        self.assertEqual(set(settle._original_learning_queue(self.conn, self.now.timestamp())), expected)
+        before = self.conn.execute("SELECT engine,cash,realized_net FROM bot_competition_accounts ORDER BY engine").fetchall()
+        class Client:
+            async def get_market(inner, ticker):
+                return {"ticker": ticker, "status": "determined", "result": "no"}
+        await settle.settle_open_positions(Client(), self.conn, "paper", max_positions=12)
+        labeled = self.conn.execute("SELECT ticker FROM bot_market_feature_samples WHERE result='no'").fetchall()
+        self.assertEqual({row[0] for row in labeled}, expected)
+        after = self.conn.execute("SELECT engine,cash,realized_net FROM bot_competition_accounts ORDER BY engine").fetchall()
+        self.assertEqual(before, after)
+
     async def test_scanner_diversifies_without_expanding_budget_and_keeps_crypto_priority(self):
         markets = [{"ticker": f"KXBTC-TEST-{i}", "series_ticker": "KXBTC", "_paper_category": "Crypto",
                     "yes_bid_dollars": "0.00", "yes_ask_dollars": "0.01"} for i in range(30)]
