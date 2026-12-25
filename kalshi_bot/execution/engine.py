@@ -156,6 +156,44 @@ def _original_market_priority(market: Mapping) -> int:
     return 3
 
 
+def _original_diverse_candidates(markets: list[dict], slots: int) -> list[dict]:
+    """Keep priority groups but avoid filling a batch with one market series.
+
+    Catalog hints affect order only; fresh executable quotes still decide.
+    Missing hints do not disqualify single-sided markets.
+    """
+    def quote_quality(market: dict) -> int:
+        try:
+            bid = float(market["yes_bid_dollars"] if market.get("yes_bid_dollars") is not None
+                        else dollars(market.get("yes_bid")))
+            ask = float(market["yes_ask_dollars"] if market.get("yes_ask_dollars") is not None
+                        else dollars(market.get("yes_ask")))
+        except (TypeError, ValueError, OverflowError):
+            return 1
+        if 0 < bid <= ask < 1 and ask - bid <= 0.08:
+            return 0
+        return 2
+
+    if slots <= 0:
+        return []
+    selected = []
+    for priority in sorted({_original_market_priority(m) for m in markets}):
+        group = [m for m in markets if _original_market_priority(m) == priority]
+        group.sort(key=quote_quality)  # stable within equally useful catalog hints
+        by_series: dict[str, list[dict]] = {}
+        for market in group:
+            ticker = str(market.get("ticker") or "")
+            series = str(market.get("series_ticker") or ticker.split("-", 1)[0])
+            by_series.setdefault(series, []).append(market)
+        for round_index in range(max((len(rows) for rows in by_series.values()), default=0)):
+            for rows in by_series.values():
+                if round_index < len(rows):
+                    selected.append(rows[round_index])
+                    if len(selected) >= slots:
+                        return selected[:slots]
+    return selected[:slots]
+
+
 def _original_candle_lane(markets: list[dict], attempted: dict[str, float],
                           sampled: dict[str, float], clock: float,
                           slots: int) -> list[dict]:
@@ -418,6 +456,18 @@ def _market_remaining_minutes(market: dict, observed_at: float) -> float | None:
 
 
 def _contract_threshold(market: dict) -> float | None:
+    # Direct price-direction contracts may expose the opening reference level
+    # in structured strike metadata, not in the display title.
+    ticker = str(market.get("ticker") or "")
+    if (directional_crypto_series(market, ticker) is not None
+            and str(market.get("strike_type") or "").lower() in
+            {"greater", "greater_or_equal", "greater_than", "greater_than_or_equal"}):
+        try:
+            floor = float(market["floor_strike"])
+            if math.isfinite(floor) and floor > 0:
+                return floor
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
     text = " ".join(str(market.get(key) or "") for key in ("title", "subtitle", "yes_sub_title"))
     match = re.search(r"(?:above|below|over|under|at least|at most|greater than|less than)\s*\$?([0-9][0-9,]*(?:\.\d+)?)", text, re.I)
     if not match:
@@ -1361,7 +1411,13 @@ class ExecutionEngine:
 
     def _original_late_entry_skip_reason(self, market: MarketState, book: Book,
                                         clock: float, utc_now: dt.datetime) -> str | None:
-        if clock - self._original_recently_reviewed.get(market.ticker, -1e9) < ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS:
+        # A reserved direct 15-minute candle lane already fetches a new minute
+        # snapshot every 60s; do not discard every second fresh observation
+        # solely because the general coverage deduplication window is 120s.
+        review_window = (60.0 if _original_market_priority(market.meta) == 0
+                         and directional_crypto_series(market.meta, market.ticker) is not None
+                         else ORIGINAL_SUPPLEMENTAL_COVERAGE_WINDOW_SECONDS)
+        if clock - self._original_recently_reviewed.get(market.ticker, -1e9) < review_window:
             return "recently_reviewed"
         cached = self._copy_b_shared_quotes.get(market.ticker)
         if cached is None or cached[0] is not book:
@@ -1594,7 +1650,10 @@ class ExecutionEngine:
         candidate_slots = max(0, market_limit - len(required))
         lane_tickers = {str(m.get('ticker')) for m in candle_lane}
         remaining = [m for m in remaining if str(m.get('ticker')) not in lane_tickers]
-        markets = required + candle_lane + remaining[:max(0, candidate_slots-len(candle_lane))]
+        remaining_slots = max(0, candidate_slots-len(candle_lane))
+        candidates = (_original_diverse_candidates(remaining, remaining_slots) if original
+                      else remaining[:remaining_slots])
+        markets = required + candle_lane + candidates
         if original:
             metrics["markets_selected"] = len(markets)
             metrics["last_scan_candle_lane_selected"] = len(candle_lane)
@@ -1753,6 +1812,13 @@ class ExecutionEngine:
             features["underlying_asset"] = asset
             features["active_model_yes_probability"] = predict_yes(active_model, features)
             market["_paper_intelligence"] = features
+            if (original and not reused and not self.storage_monitor.collection_throttled
+                    and _original_market_priority(market) == 0
+                    and directional_crypto_series(market, ticker) is not None
+                    and market_supports_learning_observation(market)
+                    and market_accepts_entries(market, observed_at)):
+                record_feature_sample(self.conn, ticker, features, observed_at.isoformat(),
+                                      event_ticker=market.get("event_ticker"))
             states.append(MarketState(
                 ticker=ticker, ts=observed_at, yes_bid=book.best_bid, yes_ask=book.best_ask,
                 last=_f(market.get("last_price_dollars")),

@@ -14,7 +14,6 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Any
 
-from river import linear_model, optim, preprocessing
 
 MIN_FORWARD_SAMPLES = 32
 MIN_VALIDATION_SAMPLES = 12
@@ -65,6 +64,8 @@ def _features(fair_yes: float, quote_mid: float | None, context: dict,
 
 
 def _new_model():
+    # Original-only production never constructs the retired Technical Quant model.
+    from river import linear_model, optim, preprocessing
     return preprocessing.StandardScaler() | linear_model.LogisticRegression(
         optimizer=optim.SGD(0.05), l2=0.01,
     )

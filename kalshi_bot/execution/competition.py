@@ -31,7 +31,9 @@ from kalshi_bot.execution.technical_memory import (
 from kalshi_bot.execution.util import Book, market_accepts_entries, market_close_time, now_iso, parse_market_datetime
 from kalshi_bot.strategies import STRATEGIES
 from kalshi_bot.strategies.base import Context, MarketState, Signal, Strategy
-from kalshi_bot.strategies.cross_market_candles import CrossMarketCandles, CrossMarketCandleEarlyResearch
+from kalshi_bot.strategies.cross_market_candles import (
+    CrossMarketCandles, CrossMarketCandleEarlyResearch, directional_crypto_series,
+)
 from kalshi_bot.strategies.tail_seller import TailSellerCheckpointShadow
 
 log = logging.getLogger("kalshi_bot.competition")
@@ -1907,7 +1909,8 @@ class CompetitionArena:
                     active_model: dict | None, approved_master: set[str],
                     candle_effects: Counter | None = None, *,
                     use_learning: bool = True,
-                    relax_strategy_filters: bool = False) -> list[tuple]:
+                    relax_strategy_filters: bool = False,
+                    early_strategy_allowed: bool | None = None) -> list[tuple]:
         proposals = []
         for strategy in strategy_set:
             features = market.meta.get("_paper_intelligence") or {}
@@ -2048,20 +2051,29 @@ class CompetitionArena:
         # Underlying bars exist before the contract opens. Use the already
         # validated probability model, not an invented momentum-to-probability
         # mapping. Both executable sides still pass the normal portfolio gates.
-        if (engine == ORIGINAL_PROTECTED_BENCHMARK and use_learning
-                and self._loss_streak(engine, "early_underlying_momentum") < STRATEGY_LOSS_STREAK_PAUSE):
+        if (engine == ORIGINAL_PROTECTED_BENCHMARK
+                and (not use_learning or (early_strategy_allowed if early_strategy_allowed is not None
+                     else self._loss_streak(engine, "early_underlying_momentum") < STRATEGY_LOSS_STREAK_PAUSE))):
             features = market.meta.get("_paper_intelligence") or {}
             remaining = market.hours_to_close()
             if (market.meta.get("_paper_market_type") == "15_minute"
+                    and directional_crypto_series(market.meta, market.ticker) is not None
                     and remaining is not None and 0 < remaining <= 0.25
                     and features.get("entry_allowed") is True
                     and features.get("underlying_asset")
                     and features.get("spot_threshold_distance_pct") is not None):
                 moves = [features.get(f"spot_momentum_{minutes}m") for minutes in (1, 2, 4)]
-                probability = predict_yes(active_model, features)
+                # A retained but disabled model may generate hypothetical
+                # observations, never funded signals. This lets the same
+                # setup collect fresh official labels while validation is
+                # disabled instead of starving the recovery loop.
+                probability = (predict_yes(active_model, features) if use_learning
+                               else predict_yes(active_model, features, allow_ineligible=True))
                 if (probability is not None and moves[0] is not None and moves[1] is not None
                         and moves[0] * moves[1] > 0):
                     for side in ("yes", "no"):
+                        if _entry_price(book, side) is None:
+                            continue
                         review = review_candidate(
                             side=side, strategy_yes_probability=probability,
                             model_yes_probability=probability, book=book,
@@ -2069,10 +2081,11 @@ class CompetitionArena:
                             require_validated_model_for_expensive_contract=True,
                             require_validated_model_for_high_confidence=True,
                         )
-                        if review["allowed"]:
+                        if review["allowed"] or not use_learning:
                             proposals.append((Signal(
                                 market.ticker, side, 1, probability,
-                                reason=f"validated model with fresh underlying 1/2/4m momentum {moves}",
+                                reason=(f"validated model with fresh underlying 1/2/4m momentum {moves}"
+                                        if use_learning else f"shadow model recovery observation; momentum {moves}"),
                                 strategy="early_underlying_momentum",
                             ), probability, probability, False))
         # Keep Adaptive's direct model candidate in independent research only.
@@ -2088,7 +2101,6 @@ class CompetitionArena:
                 # This is an explicit model strategy, not a copied signal from
                 # another competitor. It is independently reviewed on both
                 # contracts using current executable depth and fee estimates.
-                from kalshi_bot.strategies.base import Signal
                 for side in ("yes", "no"):
                     proposals.append((
                         Signal(market.ticker, side, 5, model_probability,
@@ -3225,6 +3237,16 @@ class CompetitionArena:
                             continue
                     active_strategies.append(strategy)
                 sets[engine] = active_strategies
+            early_strategy_allowed = True
+            if engine == ORIGINAL_PROTECTED_BENCHMARK:
+                early_streak = self._loss_streak(engine, "early_underlying_momentum")
+                if early_streak >= STRATEGY_LOSS_STREAK_PAUSE:
+                    evidence = self._original_loss_recovery_holdout("early_underlying_momentum")
+                    early_strategy_allowed = evidence["positive_holdout"]
+                    if not early_strategy_allowed:
+                        summary[engine]["paused_after_loss_streak"]["early_underlying_momentum"] = {
+                            "consecutive_losses": early_streak, "shadow_holdout": evidence,
+                        }
             ctx = copy.copy(context)
             ctx.positions = {ticker: contracts for ticker, contracts in self.conn.execute(
                 "SELECT ticker,contracts FROM bot_competition_trades WHERE engine=? AND status='open'",
@@ -3329,6 +3351,7 @@ class CompetitionArena:
                 for sig, fair, model_probability, original_strategy_validated in self._candidates(
                     engine, market, book, sets[engine], ctx, active_model, approved_master,
                     summary[engine]["candlestick_effects"],
+                    early_strategy_allowed=early_strategy_allowed,
                 ):
                     summary[engine]["signals"] += 1
                     side_levels = book.asks if sig.side == "yes" else book.bids
