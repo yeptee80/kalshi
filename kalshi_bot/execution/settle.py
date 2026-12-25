@@ -41,6 +41,7 @@ from kalshi_bot.execution.external_validation import validate_resolved_market
 from kalshi_bot.execution.intelligence import resolve_feature_sample
 from kalshi_bot.execution.shadow import pending_shadow_tickers, settle_shadow_trades
 from kalshi_bot.execution.util import market_close_time
+from kalshi_bot.strategies.cross_market_candles import DIRECTIONAL_CRYPTO_15M_SERIES
 
 log = logging.getLogger("kalshi_bot.settle")
 
@@ -296,20 +297,23 @@ def _log_settlement_hold(conn: sqlite3.Connection, position: dict, ticker: str, 
 def _original_learning_queue(conn: sqlite3.Connection, now_ts: float,
                              limit: int = 64) -> list[str]:
     """Bounded expired Original-only research lane; no extra API budget."""
+    # Match the very same direct crypto families sampled by the fast scanner.
+    # A hard-coded four-asset subset stranded newer feature-only observations.
+    supported = sorted(DIRECTIONAL_CRYPTO_15M_SERIES)
+    slots = ",".join("?" for _ in supported)
     return [str(row[0]) for row in conn.execute(
         "WITH candidates AS (SELECT DISTINCT ticker FROM bot_competition_experiments "
         "INDEXED BY idx_competition_experiments_pending_ticker "
         "WHERE engine='original_champion' AND status='pending' AND entry_fill_price IS NOT NULL "
         "UNION SELECT ticker FROM bot_market_feature_samples WHERE result IS NULL "
-        "AND (ticker LIKE 'KXBTC15M-%' OR ticker LIKE 'KXETH15M-%' "
-        "OR ticker LIKE 'KXSOL15M-%' OR ticker LIKE 'KXZEC15M-%')) "
+        f"AND upper(substr(ticker,1,instr(ticker,'-')-1)) IN ({slots})) "
         "SELECT m.ticker FROM candidates c JOIN markets m ON m.ticker=c.ticker WHERE "
         "(julianday(COALESCE(m.close_time,m.expiration_time))<=julianday(?,'unixepoch') "
         "OR lower(COALESCE(m.status,'')) IN ('closed','settled','finalized','determined','resolved')) "
-        "ORDER BY CASE WHEN upper(m.series_ticker) IN "
-        "('KXBTC15M','KXETH15M','KXSOL15M','KXZEC15M') THEN 0 ELSE 1 END, "
+        "ORDER BY CASE WHEN upper(COALESCE(NULLIF(m.series_ticker,''),"
+        f"substr(m.ticker,1,instr(m.ticker,'-')-1))) IN ({slots}) THEN 0 ELSE 1 END, "
         "julianday(COALESCE(m.close_time,m.expiration_time)) DESC,m.ticker LIMIT ?",
-        (now_ts, limit),
+        (*supported, now_ts, *supported, limit),
     )]
 
 
